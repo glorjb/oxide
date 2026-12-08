@@ -46,3 +46,7 @@ tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.12", features = ["v4", "serde"] }
 wry = "0.50"
+
+# The chat importer decompresses Codex's zstd logs; unoptimized this takes ~1 min in dev.
+[profile.dev.package.ruzstd]
+opt-level = 3

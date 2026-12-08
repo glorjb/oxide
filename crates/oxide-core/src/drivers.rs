@@ -180,9 +180,8 @@ impl CliAgentDriver {
         }
         if !req.history.is_empty() {
             out.push_str("Previous conversation turns for context:\n");
-            for turn in req.history.iter().rev().take(6).rev() {
-                let snippet: String = turn.content.chars().take(600).collect();
-                out.push_str(&format!("[{}]: {}\n", turn.role.to_uppercase(), snippet));
+            for (role, text) in history_window(&req.history, 12_000, 2_500) {
+                out.push_str(&format!("[{}]: {}\n", role.to_uppercase(), text));
             }
             out.push_str("\nCurrent request:\n");
         }
@@ -701,8 +700,8 @@ impl AgentDriver for OpenAiCompatDriver {
         );
 
         let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": system_prompt })];
-        for h in req.history.iter().rev().take(12).rev() {
-            messages.push(json!({ "role": h.role, "content": h.content }));
+        for (role, text) in history_window(&req.history, 24_000, 4_000) {
+            messages.push(json!({ "role": role, "content": text }));
         }
         messages.push(json!({ "role": "user", "content": req.prompt }));
 
@@ -1017,6 +1016,32 @@ fn smart_fallback_title(prompt: &str) -> String {
     } else {
         words.join(" ")
     }
+}
+
+/// The most recent history that fits in `budget` characters, oldest first, each message
+/// cut to `per_message` characters. Lets a driver pick up a long (or imported) chat with
+/// as much recent context as fits instead of a fixed handful of turns.
+pub fn history_window(
+    history: &[HistoryMessage],
+    budget: usize,
+    per_message: usize,
+) -> Vec<(String, String)> {
+    let mut picked = Vec::new();
+    let mut used = 0usize;
+    for h in history.iter().rev() {
+        let mut text: String = h.content.chars().take(per_message).collect();
+        if h.content.chars().count() > per_message {
+            text.push_str(" …");
+        }
+        let cost = text.chars().count();
+        if used + cost > budget && !picked.is_empty() {
+            break;
+        }
+        used += cost;
+        picked.push((h.role.clone(), text));
+    }
+    picked.reverse();
+    picked
 }
 
 /// Codex models for the picker: the last model that actually worked for this account

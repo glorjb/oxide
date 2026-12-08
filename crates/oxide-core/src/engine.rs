@@ -2,7 +2,8 @@ use chrono::Utc;
 use oxide_protocol::{
     ApprovalDecision, ApprovalRequest, AutonomyMode, CreateSessionRequest, DetectedPort,
     DriverKind, ExtensionsCatalog, GateKind, McpServerConfig, MemoryEntry, OxideEvent,
-    ProviderSettings, QuotaSnapshot, SendPromptRequest, Session, SessionStatus, SessionUsage,
+    ImportCandidate, ImportKey, ImportReport, ImportRequest, ProviderSettings, QuotaSnapshot,
+    SendPromptRequest, Session, SessionStatus, SessionUsage,
     TaskStatus, TaskStep, TimelineEntry, VoiceConfig, Workspace,
 };
 use std::collections::HashMap;
@@ -124,6 +125,129 @@ impl OxideEngine {
         Ok(updated)
     }
 
+    /// Sets or clears a session's custom sidebar group.
+    pub async fn set_group(&self, id: Uuid, group: Option<String>) -> OxideResult<Session> {
+        let group = group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        let mut sessions = self.sessions.write().await;
+        let sess = sessions
+            .get_mut(&id)
+            .ok_or(OxideError::SessionNotFound(id))?;
+        sess.group = group;
+        let updated = sess.clone();
+        drop(sessions);
+        self.store.save_session(&updated)?;
+        self.emit(OxideEvent::SessionUpdated {
+            session: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    /// Lists chats other apps saved on this machine, marking ones already imported.
+    pub async fn import_scan(&self) -> Vec<ImportCandidate> {
+        let Some(home) = user_home() else {
+            return Vec::new();
+        };
+        let chats = tokio::task::spawn_blocking(move || crate::import::scan_all(&home))
+            .await
+            .unwrap_or_default();
+        let known = self.imported_index().await;
+        chats
+            .iter()
+            .map(|c| {
+                let prior = known.get(&(c.app.to_string(), c.external_id.clone()));
+                ImportCandidate {
+                    app: c.app.to_string(),
+                    external_id: c.external_id.clone(),
+                    title: c.title.clone(),
+                    project_dir: c.project_dir.clone(),
+                    path: c.path.clone(),
+                    messages: c.messages.len(),
+                    updated_at: c.updated_at,
+                    imported_as: prior.map(|p| p.0),
+                    stale: prior.is_some_and(|p| p.1 < c.mtime_ms),
+                }
+            })
+            .collect()
+    }
+
+    /// `(app, external_id)` → (session id, source mtime) for every imported session.
+    async fn imported_index(&self) -> HashMap<(String, String), (Uuid, i64)> {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .filter_map(|s| {
+                let src = s.source.as_ref()?;
+                Some(((src.app.clone(), src.external_id.clone()), (s.id, src.source_mtime)))
+            })
+            .collect()
+    }
+
+    /// Imports the requested chats. A chat imported before is updated in place when its
+    /// source changed; turns added in OXIDE since then are kept after the imported ones.
+    /// No per-session events are sent (an import can be hundreds of chats): clients reload
+    /// the session list when this returns.
+    pub async fn import_chats(&self, req: ImportRequest) -> OxideResult<ImportReport> {
+        let Some(home) = user_home() else {
+            return Err(OxideError::InvalidInput("no home directory".into()));
+        };
+        let chats = tokio::task::spawn_blocking(move || crate::import::scan_all(&home))
+            .await
+            .unwrap_or_default();
+        self.import_parsed(chats, req).await
+    }
+
+    pub async fn import_parsed(
+        &self,
+        chats: Vec<crate::import::ParsedChat>,
+        req: ImportRequest,
+    ) -> OxideResult<ImportReport> {
+        let wanted: std::collections::HashSet<ImportKey> = req.items.into_iter().collect();
+        let known = self.imported_index().await;
+        let mut report = ImportReport::default();
+
+        for chat in chats {
+            let key = ImportKey {
+                app: chat.app.to_string(),
+                external_id: chat.external_id.clone(),
+            };
+            if !req.all && !wanted.contains(&key) {
+                continue;
+            }
+            match known.get(&(key.app.clone(), key.external_id.clone())) {
+                Some((_, mtime)) if *mtime >= chat.mtime_ms => report.unchanged += 1,
+                Some((id, _)) => {
+                    let mut sessions = self.sessions.write().await;
+                    let Some(sess) = sessions.get_mut(id) else { continue };
+                    let fresh = crate::import::to_session(&chat);
+                    let kept_from = sess.source.as_ref().map_or(0, |s| s.entries);
+                    let mut timeline = fresh.timeline;
+                    timeline.extend(sess.timeline.iter().skip(kept_from).cloned());
+                    sess.timeline = timeline;
+                    sess.source = fresh.source;
+                    sess.updated_at = sess.updated_at.max(fresh.updated_at);
+                    let updated = sess.clone();
+                    drop(sessions);
+                    if let Err(e) = self.store.save_session(&updated) {
+                        report.failed.push(format!("{}: {e}", chat.title));
+                        continue;
+                    }
+                    report.updated += 1;
+                }
+                None => {
+                    let session = crate::import::to_session(&chat);
+                    if let Err(e) = self.store.save_session(&session) {
+                        report.failed.push(format!("{}: {e}", chat.title));
+                        continue;
+                    }
+                    self.sessions.write().await.insert(session.id, session);
+                    report.created += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Copies a session's timeline up to (and including) `upto_entry_id` into a new session.
     /// The fork starts with no CLI resume id, so CLI drivers replay the copied history.
     pub async fn fork_session(&self, id: Uuid, upto_entry_id: Uuid) -> OxideResult<Session> {
@@ -147,6 +271,8 @@ impl OxideEngine {
             archived: false,
             pinned: false,
             forked_from: Some(src.id),
+            source: None,
+            group: src.group.clone(),
             title_generated: true,
             cli_session_id: None,
             thinking_text: None,
@@ -252,6 +378,8 @@ impl OxideEngine {
             archived: false,
             pinned: false,
             forked_from: None,
+            source: None,
+            group: None,
             title_generated: has_custom_name,
             cli_session_id: None,
             thinking_text: None,
@@ -424,7 +552,7 @@ impl OxideEngine {
             .await
             .insert(session_id, cancel.clone());
 
-        let (turn, repo_path, driver_kind, model, history, cli_session_id, autonomy, needs_title) = {
+        let (turn, repo_path, driver_kind, model, history, cli_session_id, autonomy, needs_title, import_note) = {
             let mut sessions = self.sessions.write().await;
             let sess = sessions
                 .get_mut(&session_id)
@@ -508,6 +636,12 @@ impl OxideEngine {
                 sess.cli_session_id.clone(),
                 sess.autonomy,
                 !sess.title_generated,
+                sess.source.as_ref().map(|src| {
+                    format!(
+                        "This conversation was started in {} and imported into OXIDE. The turns below are its history; continue from where it left off.",
+                        crate::import::app_label(&src.app)
+                    )
+                }),
             )
         };
 
@@ -521,6 +655,11 @@ impl OxideEngine {
                 .map(|m| format!("- {}: {}", m.key, m.value))
                 .collect();
             format!("Project Memory:\n{}", lines.join("\n"))
+        };
+        let memory_context = match import_note {
+            Some(note) if memory_context.is_empty() => note,
+            Some(note) => format!("{note}\n\n{memory_context}"),
+            None => memory_context,
         };
 
         // Inject attached file contents so every driver (CLI, Groq, Local) can read attached files
@@ -1279,6 +1418,67 @@ mod tests {
             .await
             .expect("resolve");
         assert_eq!(rx.await.expect("decision"), ApprovalDecision::ApproveOnce);
+    }
+
+    #[tokio::test]
+    async fn reimport_updates_in_place_and_keeps_oxide_turns() {
+        use crate::import::{MsgKind, ParsedChat, ParsedMsg};
+        let engine = OxideEngine::new(OxideStore::open_in_memory().unwrap(), None).unwrap();
+        let msg = |kind, text: &str| ParsedMsg { kind, text: text.into(), at: Utc::now() };
+        let mut chat = ParsedChat {
+            app: crate::import::APP_CLAUDE,
+            external_id: "ext-1".into(),
+            title: "Imported".into(),
+            project_dir: String::new(),
+            path: "x.jsonl".into(),
+            mtime_ms: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            model: Some("sonnet".into()),
+            messages: vec![msg(MsgKind::User, "hi"), msg(MsgKind::Assistant, "hello")],
+        };
+        let all = ImportRequest { items: vec![], all: true };
+        let r = engine.import_parsed(vec![chat.clone()], all.clone()).await.unwrap();
+        assert_eq!((r.created, r.updated), (1, 0));
+        let id = engine.list_sessions().await[0].id;
+        let s = engine.get_session(id).await.unwrap();
+        assert_eq!(s.driver, DriverKind::ClaudeCli);
+        assert_eq!(s.timeline.len(), 2);
+
+        // A turn added in OXIDE after the import.
+        {
+            let mut sessions = engine.sessions.write().await;
+            let sess = sessions.get_mut(&id).unwrap();
+            sess.timeline.push(TimelineEntry::UserPrompt {
+                id: Uuid::new_v4(),
+                turn: 2,
+                text: "continued in oxide".into(),
+                attachments: vec![],
+                created_at: Utc::now(),
+            });
+        }
+
+        // Unchanged source: nothing happens.
+        let r = engine.import_parsed(vec![chat.clone()], all.clone()).await.unwrap();
+        assert_eq!(r.unchanged, 1);
+
+        // The source app added a turn: same session, new imported turns, OXIDE turn kept last.
+        chat.mtime_ms = 2;
+        chat.messages.push(msg(MsgKind::User, "more"));
+        let r = engine.import_parsed(vec![chat], all).await.unwrap();
+        assert_eq!((r.created, r.updated), (0, 1));
+        assert_eq!(engine.list_sessions().await.len(), 1);
+        let s = engine.get_session(id).await.unwrap();
+        let texts: Vec<String> = s
+            .timeline
+            .iter()
+            .filter_map(|e| match e {
+                TimelineEntry::UserPrompt { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["hi", "more", "continued in oxide"]);
+        assert_eq!(s.source.unwrap().entries, 3);
     }
 
     #[tokio::test]

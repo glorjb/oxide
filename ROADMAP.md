@@ -16,11 +16,14 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Real usage data: Codex `rate_limits` from rollout logs (LIVE), Claude 5h blocks estimated from local JSONL (EST), Gemini daily reset at Pacific midnight, manual calibration (MAN) with staleness.
 - Codex default model = the last model that actually answered (config.toml may name one the plan can't use).
 
-## ⏳ Chunk 2 — Universal chat importer + "Continue Anywhere"
-- Rust parsers in `oxide-core::import`: Claude Code (`~/.claude/projects/*/*.jsonl`), Codex (`~/.codex/sessions/**/rollout-*.jsonl`), Gemini CLI / Antigravity (`~/.gemini/…`), OpenCode (its storage dir). Each parser is tolerant (skips unknown records) and tested against fixture files.
-- Imported sessions keep `source_app`, `source_path`, `project_dir`; re-import is idempotent (keyed by source id + mtime).
-- Sidebar grouping: by Source App, by Project Folder, or Custom Groups (user-defined, drag to assign). Rename/merge project folders.
-- Continue Anywhere: any imported chat can be resumed on any driver; history is replayed into the prompt (CLI drivers) or the message list (API drivers).
+## ✅ Chunk 2 — Universal chat importer + "Continue Anywhere"
+- `oxide-core::import` reads, read-only: Claude Code (`~/.claude/projects/*/*.jsonl`), Codex (`~/.codex/sessions/**/rollout-*.jsonl[.zst]`, titles from `session_index.jsonl`), Antigravity (`conversation_summaries.db` search index: user/agent text per step), Gemini CLI (`~/.gemini/tmp/<project>/chats/*.json`), OpenCode (`opencode.db`). Harness noise (slash-command echoes, environment blocks, reviewer/subagent threads) is skipped; tool calls keep a one-line summary; messages over 20k chars are cut.
+- Parsed per file in parallel and cached by mtime (DBs by db + WAL mtime): ~8 s first scan of ~220 chats in release, ~0.1 s after.
+- Imported sessions carry `source {app, external_id, path, project_dir, source_mtime, entries}`. Re-import is idempotent and updates in place; turns added in OXIDE after the imported ones are kept.
+- Session list ships imported timelines lazily (`timeline_lazy`), so hundreds of imported chats stay a ~200 KB list.
+- Sidebar: group by RECENT / APP / PROJECT / CUSTOM (collapsible, remembered); `⌗` moves a chat to a custom group. Import dialog with per-app filters, folder grouping, NEW TURNS badges, RE-SYNC on the chat banner.
+- Continue Anywhere: any driver continues an imported chat; drivers now send as much recent history as fits a character budget (12k CLI / 24k API) instead of a fixed 6/12 turns, with a note naming the source app.
+- Later: native resume (`claude --resume <id>`, `codex resume`) when the chat continues on its own app's driver in its own folder.
 
 ## ⏳ Chunk 3 — Real terminal + agent browser
 - `TERM`: live PTY (`portable-pty`) streamed over the authenticated WebSocket, multiple tabs, resize, scrollback; xterm.js-style renderer vendored locally.

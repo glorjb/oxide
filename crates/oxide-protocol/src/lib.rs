@@ -192,6 +192,12 @@ pub struct Session {
     /// Session this one was forked from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<Uuid>,
+    /// Where this chat came from when it was imported from another app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ImportSource>,
+    /// User-defined sidebar group ("Custom Groups" view).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default)]
     pub title_generated: bool,
     #[serde(default)]
@@ -282,6 +288,75 @@ pub enum QuotaSource {
     Manual,
     #[default]
     Unknown,
+}
+
+/// Provenance of an imported chat. Re-importing the same `(app, external_id)` updates the
+/// existing OXIDE session instead of creating a duplicate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportSource {
+    /// `claude_code`, `codex`, `antigravity`, `gemini_cli` or `opencode`.
+    pub app: String,
+    /// The chat's id inside that app.
+    pub external_id: String,
+    /// File or database the chat was read from.
+    pub path: String,
+    /// Project folder the chat ran in ("" when the app did not record one).
+    pub project_dir: String,
+    /// Source modification time (Unix ms) at the last import.
+    pub source_mtime: i64,
+    /// Timeline entries that came from the import; entries after these were added in OXIDE
+    /// and survive a re-import.
+    #[serde(default)]
+    pub entries: usize,
+    pub imported_at: DateTime<Utc>,
+}
+
+/// One importable chat as listed by `GET /api/import/scan`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportCandidate {
+    pub app: String,
+    pub external_id: String,
+    pub title: String,
+    pub project_dir: String,
+    pub path: String,
+    pub messages: usize,
+    pub updated_at: DateTime<Utc>,
+    /// OXIDE session already holding this chat, if imported before.
+    #[serde(default)]
+    pub imported_as: Option<Uuid>,
+    /// The source changed since it was imported.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ImportRequest {
+    /// `(app, external_id)` pairs to import; empty with `all = true` imports everything.
+    #[serde(default)]
+    pub items: Vec<ImportKey>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ImportKey {
+    pub app: String,
+    pub external_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ImportReport {
+    pub created: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetGroupRequest {
+    /// Group name; empty or absent clears it.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

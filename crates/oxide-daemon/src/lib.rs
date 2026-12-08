@@ -11,7 +11,8 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
 use oxide_protocol::{
-    CreateSessionRequest, ForkSessionRequest, ProviderSettings, ResolveApprovalRequest,
+    CreateSessionRequest, ForkSessionRequest, ImportRequest, ProviderSettings,
+    SetGroupRequest, ResolveApprovalRequest,
     RetryTurnRequest, SendPromptRequest,
     SwitchDriverRequest, UpdateAutonomyRequest, UpsertMemoryRequest, VoiceConfig,
 };
@@ -106,6 +107,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/archive", post(toggle_archive))
         .route("/sessions/{id}/pin", post(toggle_pin))
+        .route("/sessions/{id}/group", post(set_group))
+        .route("/import/scan", get(import_scan))
+        .route("/import", post(import_chats))
         .route("/sessions/{id}/fork", post(fork_session))
         .route("/sessions/{id}/retry", post(retry_turn))
         .route("/sessions/{id}/prompt", post(send_prompt))
@@ -225,8 +229,47 @@ async fn health(State(st): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
+/// Imported chats can be long, so the list carries their timelines only on request
+/// (`GET /sessions/{id}`): those entries come back with `timeline: []`,
+/// `timeline_lazy: true` and `timeline_len`.
 async fn list_sessions(State(st): State<AppState>) -> impl IntoResponse {
-    Json(st.engine.list_sessions().await)
+    let sessions = st.engine.list_sessions().await;
+    let out: Vec<serde_json::Value> = sessions
+        .into_iter()
+        .map(|mut s| {
+            let lazy = s.source.is_some();
+            let len = s.timeline.len();
+            if lazy {
+                s.timeline.clear();
+            }
+            let mut v = serde_json::to_value(&s).unwrap_or_default();
+            if lazy && let Some(obj) = v.as_object_mut() {
+                obj.insert("timeline_lazy".into(), true.into());
+                obj.insert("timeline_len".into(), len.into());
+            }
+            v
+        })
+        .collect();
+    Json(out)
+}
+
+async fn set_group(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SetGroupRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.set_group(id, req.group).await?))
+}
+
+async fn import_scan(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.import_scan().await)
+}
+
+async fn import_chats(
+    State(st): State<AppState>,
+    Json(req): Json<ImportRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.import_chats(req).await?))
 }
 
 async fn create_session(

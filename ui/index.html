@@ -184,6 +184,10 @@
     .md h1, .md h2, .md h3 { margin: 12px 0 6px; font-size: 1.08em; } .md h1 { font-size: 1.2em; }
     .md ul, .md ol { margin: 4px 0 8px 20px; } .md li { margin: 2px 0; }
     .md a { color: var(--primary); }
+    .md .tbl { overflow-x: auto; margin: 8px 0; }
+    .md table { border-collapse: collapse; font-size: 12px; min-width: 50%; }
+    .md th, .md td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+    .md th { color: var(--primary); font-weight: 700; background: color-mix(in srgb, var(--primary) 6%, transparent); }
     .md blockquote { margin: 6px 0; padding-left: 10px; border-left: 2px solid var(--border); color: var(--muted); }
     .code { margin: 10px 0; border: 1px var(--border-style) var(--border); border-radius: calc(var(--r) + 2px); background: var(--bg); overflow: hidden; }
     .code-head { display: flex; justify-content: space-between; align-items: center; padding: 3px 6px 3px 10px; font-family: var(--font-mono); font-size: 10px; color: var(--muted); border-bottom: 1px var(--border-style) var(--border); background: color-mix(in srgb, var(--card) 65%, var(--bg)); letter-spacing: .05em; }
@@ -205,6 +209,26 @@
     /* ---------- Sidebar ---------- */
     .search { width: 100%; padding: 5px 8px; font-size: 11px; }
     .fleet-label { font-size: 9px; letter-spacing: .1em; color: var(--muted); margin: 6px 2px 4px; }
+    .fleet-group { width: 100%; display: flex; align-items: center; gap: 6px; font-size: 9px; letter-spacing: .1em; color: var(--muted); margin: 8px 0 4px; padding: 2px; text-transform: uppercase; text-align: left; }
+    .fleet-group:hover { color: var(--fg); }
+    .fleet-group .chev { display: inline-block; transition: transform 160ms var(--ease); }
+    .fleet-group.closed .chev { transform: rotate(-90deg); }
+    .fleet-group .gname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .fleet-group-body { display: flex; flex-direction: column; gap: 6px; }
+    /* Row actions appear on hover (and on the open chat); a pinned star always shows. */
+    .session-btn:not(:hover):not(.active) .s-actions > button:not(.star.on) { display: none; }
+    .src-badge { font-size: 9px; padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); }
+    .group-seg { display: flex; gap: 2px; font-size: 9px; }
+    .group-seg button { flex: 1; padding: 2px 0; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); letter-spacing: .06em; }
+    .group-seg button.on { border-color: var(--primary); color: var(--primary); }
+    .imp-modal { max-width: 760px !important; display: flex; flex-direction: column; max-height: calc(100vh - 120px); }
+    .imp-apps { display: flex; gap: 4px; flex-wrap: wrap; }
+    .imp-list { overflow-y: auto; padding: 4px 12px 10px; flex: 1; min-height: 120px; }
+    .imp-row { display: grid; grid-template-columns: 18px 1fr auto auto auto; gap: 8px; align-items: center; padding: 5px 6px; border-radius: 4px; font-size: 11px; cursor: pointer; }
+    .imp-row:hover { background: color-mix(in srgb, var(--primary) 7%, transparent); }
+    .imp-row .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .imp-proj { font-size: 9px; letter-spacing: .08em; color: var(--muted); margin: 10px 0 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .import-banner { border: 1px dashed var(--border); border-radius: var(--r); padding: 8px 10px; font-size: 11px; line-height: 1.6; }
     .star { color: var(--muted); font-size: 12px; } .star.on { color: var(--warning); }
     .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); margin-right: 5px; vertical-align: 1px; }
     .dot.thinking, .dot.running { background: var(--primary); animation: pulseDot 1s ease-in-out infinite; }
@@ -301,6 +325,10 @@
           <button class="pill" id="filter-archived" style="flex:1; padding:3px;" onclick="state.showArchived=true; renderFleet();">ARCHIVED</button>
         </div>
         <input id="fleet-search" class="search" placeholder="Search chats…  Ctrl+F" oninput="state.search=this.value; renderFleet();" onkeydown="if(event.key==='Escape'){this.value=''; state.search=''; renderFleet(); this.blur();}" />
+        <div style="display:flex; gap:4px; align-items:center;">
+          <div id="group-seg" class="group-seg" style="flex:1;" title="Group chats by"></div>
+          <button class="pill" style="padding:1px 6px; font-size:10px;" onclick="openImport()" title="Import chats from Claude Code, Codex, Antigravity, Gemini CLI, OpenCode">⇩ IMPORT</button>
+        </div>
       </div>
       <div id="fleet-list" class="scroll"></div>
       <button id="usage-dock" class="usage-btn mono" onclick="toggleUsagePopover(event)" title="Subscription usage & resets"></button>
@@ -406,6 +434,47 @@
     </div>
   </div>
 
+  <!-- IMPORT CHATS MODAL -->
+  <div id="import-overlay" class="cmd-overlay mono" onclick="if(event.target===this) closeImport()">
+    <div class="cmd-modal surface imp-modal">
+      <div style="padding:12px; border-bottom:1px var(--border-style) var(--border); display:flex; flex-direction:column; gap:8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong style="color:var(--primary);">⇩ IMPORT CHATS</strong>
+          <button class="pill" onclick="closeImport()">ESC</button>
+        </div>
+        <div class="muted" style="font-size:11px; line-height:1.5;">Read-only: OXIDE copies chats these apps saved on this PC and never changes them. Imported chats can be continued on any driver; importing again picks up new turns.</div>
+        <div id="imp-apps" class="imp-apps"></div>
+        <input id="imp-search" class="search" placeholder="Filter by title or folder…" oninput="state.importFilter=this.value; renderImport();" />
+      </div>
+      <div id="imp-list" class="imp-list"></div>
+      <div style="padding:10px 12px; border-top:1px var(--border-style) var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px;">
+        <div class="row" style="gap:6px;">
+          <button class="pill" onclick="importSelectShown(true)">SELECT SHOWN</button>
+          <button class="pill" onclick="importSelectShown(false)">CLEAR</button>
+          <span id="imp-count" class="muted"></span>
+        </div>
+        <div class="row" style="gap:6px;">
+          <button class="pill" onclick="runImport(true)" title="Import every chat not imported yet and refresh changed ones">IMPORT ALL NEW</button>
+          <button id="imp-go" class="pill pill-primary" onclick="runImport(false)">IMPORT SELECTED</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CUSTOM GROUP MODAL -->
+  <div id="group-overlay" class="cmd-overlay mono" onclick="if(event.target===this) closeGroupModal()">
+    <div class="cmd-modal surface" style="max-width:380px; padding:16px; display:flex; flex-direction:column; gap:10px;">
+      <strong>MOVE TO GROUP</strong>
+      <input id="group-input" class="search" list="group-names" placeholder="Group name (empty = no group)" onkeydown="if(event.key==='Enter') saveGroup(); if(event.key==='Escape') closeGroupModal();" />
+      <datalist id="group-names"></datalist>
+      <div id="group-chips" style="display:flex; flex-wrap:wrap; gap:4px;"></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button class="pill" onclick="closeGroupModal()">CANCEL</button>
+        <button class="pill pill-primary" onclick="saveGroup()">SAVE</button>
+      </div>
+    </div>
+  </div>
+
   <div id="usage-popover" class="popover mono" role="dialog" aria-label="Subscription usage"></div>
   <div id="toast" class="toast mono"></div>
 </div>
@@ -504,8 +573,19 @@
     rightCollapsed: savedPrefs.rightCollapsed ?? false,
     search: '',
     editingEntry: null,
-    usageOpen: false
+    usageOpen: false,
+    groupBy: savedPrefs.groupBy || 'recent',
+    collapsedGroups: savedPrefs.collapsedGroups || {},
+    importScan: null,
+    importSel: new Set(),
+    importFilter: '',
+    importApp: 'all',
+    importBusy: false,
+    groupTarget: null
   };
+
+  const APP_LABEL = { claude_code: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', gemini_cli: 'Gemini CLI', opencode: 'OpenCode' };
+  const appLabel = a => APP_LABEL[a] || a || 'OXIDE';
 
   const DRIVER_LABEL = {
     claude_cli: 'CLAUDE CODE', codex_cli: 'CODEX', gemini_cli: 'GEMINI CLI', open_code_cli: 'OPENCODE',
@@ -596,7 +676,9 @@
       if (!state.sessions.length) {
         await createNewSession();
       } else {
+        state.sessions.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
         state.activeId = state.sessions[0].id;
+        await ensureTimeline(state.sessions[0]);
       }
       await loadFiles(activeSession()?.repo_path || health.cwd || '.');
       renderAll();
@@ -936,6 +1018,8 @@
         defaultAutonomy: state.defaultAutonomy,
         autoWorktree: state.autoWorktree,
         uiMode: state.uiMode,
+        groupBy: state.groupBy,
+        collapsedGroups: state.collapsedGroups,
         leftCollapsed: state.leftCollapsed,
         rightCollapsed: state.rightCollapsed
       }));
@@ -1373,7 +1457,7 @@
       if (state.activeWorkspacePath && norm(s.repo_path) !== norm(state.activeWorkspacePath)) return false;
       if (q) {
         const said = (s.timeline || []).map(e => e.type === 'user_prompt' || e.type === 'assistant_message' ? e.text : '').join(' ');
-        const hay = [s.name, driverLabel(s.driver), s.model, cleanPath(s.repo_path), said].join(' ').toLowerCase();
+        const hay = [s.name, driverLabel(s.driver), s.model, cleanPath(s.repo_path), said, s.group || '', s.source ? appLabel(s.source.app) + ' ' + cleanPath(s.source.project_dir) : ''].join(' ').toLowerCase();
         if (!q.split(/\s+/).every(t => hay.includes(t))) return false;
       }
       return true;
@@ -1383,14 +1467,15 @@
       <div class="session-btn ${s.id === state.activeId ? 'active' : ''}" style="cursor:pointer;" onclick="selectSession('${s.id}')">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
           <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.name)}"><span class="dot ${esc(s.status)}"></span>${esc(s.name)}</strong>
-          <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+          <div class="s-actions" style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
             <button class="star ${s.pinned ? 'on' : ''}" onclick="togglePin('${s.id}', event)" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${s.pinned ? '★' : '☆'}</button>
+            <button onclick="openGroupModal('${s.id}', event)" title="Move to a custom group" style="color:var(--muted); font-size:11px;">⌗</button>
             <button onclick="toggleArchiveSession('${s.id}', event)" title="${s.archived ? 'Restore from archive' : 'Archive chat'}" style="color:var(--muted); font-size:11px;">${s.archived ? '↩' : '◫'}</button>
             <button onclick="requestDeleteSession('${s.id}', event)" title="Delete chat" style="color:var(--muted); font-size:12px;">×</button>
           </div>
         </div>
         <div class="muted" style="font-size:10px; margin-top:4px; display:flex; justify-content:space-between; gap:6px;">
-          <span>${esc(driverLabel(s.driver))}${s.forked_from ? ' · ⑂' : ''}</span>
+          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.source && state.groupBy !== 'app' ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))}">⇩ ${esc(appLabel(s.source.app))}</span> ` : s.source ? '⇩ ' : ''}${esc(driverLabel(s.driver))}${s.forked_from ? ' · ⑂' : ''}${s.group && state.groupBy !== 'custom' ? ' · ⌗' + esc(s.group) : ''}</span>
           <span>${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' · $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
         </div>
       </div>`;
@@ -1398,9 +1483,29 @@
     const pinned = visible.filter(s => s.pinned);
     const rest = visible.filter(s => !s.pinned);
     const box = document.getElementById('fleet-list');
-    box.innerHTML = (pinned.length ? `<div class="fleet-label">★ PINNED</div>${pinned.map(item).join('')}<div class="fleet-label">CHATS</div>` : '')
-      + rest.map(item).join('')
-      || `<div class="muted" style="font-size:11px; padding:8px;">${q ? 'No chats match “' + esc(q) + '”.' : `No ${state.showArchived ? 'archived' : 'active'} chats here.`}</div>`;
+    renderGroupSeg();
+    const empty = `<div class="muted" style="font-size:11px; padding:8px;">${q ? 'No chats match “' + esc(q) + '”.' : `No ${state.showArchived ? 'archived' : 'active'} chats here.`}</div>`;
+    const pinnedHtml = pinned.length ? `<div class="fleet-label">★ PINNED</div>${pinned.map(item).join('')}` : '';
+    if (state.groupBy === 'recent') {
+      box.innerHTML = (pinned.length ? pinnedHtml + '<div class="fleet-label">CHATS</div>' : '') + rest.map(item).join('') || empty;
+    } else {
+      const groups = new Map();
+      for (const s of rest) {
+        const g = groupKeyOf(s);
+        if (!groups.has(g.key)) groups.set(g.key, { ...g, items: [] });
+        groups.get(g.key).items.push(s);
+      }
+      // Real groups by most recent activity; the catch-all bucket goes last.
+      const ordered = [...groups.values()].sort((a, b) => (a.last - b.last) || (new Date(b.items[0].updated_at) - new Date(a.items[0].updated_at)));
+      const gid = k => state.groupBy + ':' + k;
+      box.innerHTML = pinnedHtml + ordered.map(g => {
+        const closed = !q && state.collapsedGroups[gid(g.key)];
+        return `<button class="fleet-group ${closed ? 'closed' : ''}" onclick="toggleGroup(${jsArg(gid(g.key))})" title="${esc(g.title)}">
+            <span class="chev">▾</span><span class="gname">${esc(g.label)}</span><span>${g.items.length}</span>
+          </button>
+          ${closed ? '' : `<div class="fleet-group-body">${g.items.map(item).join('')}</div>`}`;
+      }).join('') || empty;
+    }
 
     document.getElementById('top-mcp-pill').textContent = `MCP:${state.mcps.filter(m => m.enabled).length}`;
     renderUsageDock();
@@ -1412,6 +1517,177 @@
     if (state.settingsOpen) toggleSettings();
     renderAll();
     bounceEl('timeline', 'anim-panel');
+    const s = state.sessions.find(x => x.id === id);
+    if (s?.timeline_lazy) ensureTimeline(s).then(() => { if (state.activeId === id) renderAll(); });
+  }
+
+  /** Imported chats arrive without their timeline; fetch it the first time one is opened. */
+  async function ensureTimeline(s) {
+    if (!s || !s.timeline_lazy || s._loading) return;
+    s._loading = true;
+    try {
+      const full = await api(`/api/sessions/${s.id}`);
+      const idx = state.sessions.findIndex(x => x.id === s.id);
+      if (idx >= 0) state.sessions[idx] = full;
+    } catch (e) { toast('Could not load chat: ' + e.message); s._loading = false; }
+  }
+
+  /* ===== GROUPING ===== */
+  const GROUP_MODES = [['recent', 'RECENT'], ['app', 'APP'], ['project', 'PROJECT'], ['custom', 'CUSTOM']];
+  function renderGroupSeg() {
+    const el = document.getElementById('group-seg');
+    if (!el) return;
+    el.innerHTML = GROUP_MODES.map(([k, l]) => `<button class="${state.groupBy === k ? 'on' : ''}" onclick="setGroupBy('${k}')">${l}</button>`).join('');
+  }
+  function setGroupBy(mode) { state.groupBy = mode; persistPrefs(); renderFleet(); }
+  function toggleGroup(id) {
+    if (state.collapsedGroups[id]) delete state.collapsedGroups[id]; else state.collapsedGroups[id] = true;
+    persistPrefs(); renderFleet();
+  }
+  function projectOf(s) { return cleanPath((s.source && s.source.project_dir) || s.repo_path || ''); }
+  function groupKeyOf(s) {
+    if (state.groupBy === 'app') {
+      const a = s.source ? s.source.app : 'oxide';
+      return { key: a, label: s.source ? appLabel(a) : 'OXIDE (native)', title: '', last: 0 };
+    }
+    if (state.groupBy === 'project') {
+      const dir = projectOf(s);
+      if (!dir || dir === '.') return { key: '', label: 'No folder', title: '', last: 1 };
+      const parts = dir.split(/[\\/]+/).filter(Boolean);
+      return { key: dir.toLowerCase().replace(/\\/g, '/'), label: parts.slice(-1)[0] || dir, title: dir, last: 0 };
+    }
+    const g = (s.group || '').trim();
+    return g ? { key: g.toLowerCase(), label: g, title: '', last: 0 } : { key: '', label: 'Ungrouped', title: '', last: 1 };
+  }
+
+  function knownGroups() {
+    return [...new Set(state.sessions.map(s => (s.group || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  }
+  function openGroupModal(id, ev) {
+    ev?.stopPropagation();
+    const s = state.sessions.find(x => x.id === id);
+    if (!s) return;
+    state.groupTarget = id;
+    const input = document.getElementById('group-input');
+    input.value = s.group || '';
+    const groups = knownGroups();
+    document.getElementById('group-names').innerHTML = groups.map(g => `<option value="${esc(g)}"></option>`).join('');
+    document.getElementById('group-chips').innerHTML = groups.map(g => `<button class="pill" onclick="document.getElementById('group-input').value=${jsArg(g)}; saveGroup();">⌗ ${esc(g)}</button>`).join('');
+    document.getElementById('group-overlay').classList.add('open');
+    setTimeout(() => { input.focus(); input.select(); }, 30);
+  }
+  function closeGroupModal() { document.getElementById('group-overlay').classList.remove('open'); state.groupTarget = null; }
+  async function saveGroup() {
+    const id = state.groupTarget;
+    if (!id) return;
+    const group = document.getElementById('group-input').value.trim();
+    try {
+      const updated = await api(`/api/sessions/${id}/group`, { method: 'POST', body: JSON.stringify({ group: group || null }) });
+      const idx = state.sessions.findIndex(s => s.id === id);
+      if (idx >= 0) state.sessions[idx] = { ...updated, timeline_lazy: false };
+      closeGroupModal();
+      if (group && state.groupBy === 'recent') state.groupBy = 'custom';
+      persistPrefs();
+      renderFleet();
+      toast(group ? `Moved to ⌗ ${group}` : 'Removed from group');
+    } catch (e) { toast('Group error: ' + e.message); }
+  }
+
+  /* ===== IMPORT ===== */
+  async function openImport() {
+    document.getElementById('import-overlay').classList.add('open');
+    state.importSel = new Set();
+    state.importScan = null;
+    renderImport();
+    try {
+      state.importScan = await api('/api/import/scan');
+    } catch (e) {
+      state.importScan = [];
+      toast('Scan failed: ' + e.message);
+    }
+    renderImport();
+  }
+  function closeImport() { document.getElementById('import-overlay').classList.remove('open'); }
+  const impKey = c => c.app + '\u0001' + c.external_id;
+  function importShown() {
+    const q = (state.importFilter || '').trim().toLowerCase();
+    return (state.importScan || []).filter(c =>
+      (state.importApp === 'all' || c.app === state.importApp) &&
+      (!q || q.split(/\s+/).every(t => (c.title + ' ' + cleanPath(c.project_dir) + ' ' + appLabel(c.app)).toLowerCase().includes(t))));
+  }
+  function renderImport() {
+    const list = document.getElementById('imp-list');
+    const apps = document.getElementById('imp-apps');
+    const scan = state.importScan;
+    if (!scan) {
+      apps.innerHTML = '';
+      list.innerHTML = `<div class="muted" style="padding:24px; text-align:center; line-height:1.8;"><span class="live-braille" style="color:var(--primary);">⠋</span> Scanning Claude Code, Codex, Antigravity, Gemini CLI and OpenCode…<br><span style="font-size:10px;">The first scan reads every saved chat and can take a few seconds.</span></div>`;
+      document.getElementById('imp-count').textContent = '';
+      return;
+    }
+    const counts = {};
+    scan.forEach(c => counts[c.app] = (counts[c.app] || 0) + 1);
+    apps.innerHTML = [['all', 'ALL', scan.length], ...Object.keys(APP_LABEL).filter(a => counts[a]).map(a => [a, appLabel(a).toUpperCase(), counts[a]])]
+      .map(([k, l, n]) => `<button class="pill ${state.importApp === k ? 'pill-primary' : ''}" onclick="state.importApp='${k}'; renderImport();">${esc(l)} <span class="muted">${n}</span></button>`).join('')
+      + (Object.keys(APP_LABEL).some(a => !counts[a]) ? `<span class="muted" style="font-size:10px; align-self:center;" title="Nothing found on this PC for: ${esc(Object.keys(APP_LABEL).filter(a => !counts[a]).map(appLabel).join(', '))}">· none from ${Object.keys(APP_LABEL).filter(a => !counts[a]).map(appLabel).join(', ')}</span>` : '');
+    const shown = importShown();
+    if (!shown.length) {
+      list.innerHTML = `<div class="muted" style="padding:24px; text-align:center;">${scan.length ? 'Nothing matches this filter.' : 'No chats from supported apps were found on this PC.'}</div>`;
+    } else {
+      const byProj = new Map();
+      for (const c of shown) {
+        const k = cleanPath(c.project_dir) || '(no folder)';
+        if (!byProj.has(k)) byProj.set(k, []);
+        byProj.get(k).push(c);
+      }
+      list.innerHTML = [...byProj.entries()].map(([proj, items]) => `
+        <div class="imp-proj" title="${esc(proj)}">▸ ${esc(proj)} · ${items.length}</div>
+        ${items.map(c => {
+          const k = impKey(c);
+          const status = c.imported_as ? (c.stale ? '<span class="pill" style="color:var(--warn,#f5a524); padding:0 4px; font-size:9px;">NEW TURNS</span>' : '<span class="muted" style="font-size:9px;">IMPORTED</span>') : '';
+          return `<label class="imp-row">
+            <input type="checkbox" ${state.importSel.has(k) ? 'checked' : ''} onchange="toggleImportSel(${jsArg(k)}, this.checked)" />
+            <span class="t" title="${esc(c.title)}">${esc(c.title)}</span>
+            <span class="src-badge">${esc(appLabel(c.app))}</span>
+            <span class="muted" style="font-size:10px;">${c.messages} msg · ${relTime(c.updated_at)}</span>
+            <span style="min-width:62px; text-align:right;">${status}</span>
+          </label>`;
+        }).join('')}`).join('');
+    }
+    const fresh = scan.filter(c => !c.imported_as || c.stale).length;
+    document.getElementById('imp-count').textContent = `${state.importSel.size} selected · ${fresh} new or changed`;
+    document.getElementById('imp-go').disabled = !state.importSel.size || state.importBusy;
+  }
+  function toggleImportSel(k, on) {
+    if (on) state.importSel.add(k); else state.importSel.delete(k);
+    renderImport();
+  }
+  function importSelectShown(on) {
+    for (const c of importShown()) { const k = impKey(c); if (on) state.importSel.add(k); else state.importSel.delete(k); }
+    renderImport();
+  }
+  async function runImport(all) {
+    if (state.importBusy) return;
+    const items = all ? [] : (state.importScan || []).filter(c => state.importSel.has(impKey(c))).map(c => ({ app: c.app, external_id: c.external_id }));
+    if (!all && !items.length) return;
+    state.importBusy = true;
+    const btn = document.getElementById('imp-go');
+    btn.textContent = 'IMPORTING…';
+    try {
+      const r = await api('/api/import', { method: 'POST', body: JSON.stringify({ items, all }) });
+      state.sessions = await api('/api/sessions');
+      state.sessions.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+      if (state.groupBy === 'recent') state.groupBy = 'app';
+      persistPrefs();
+      closeImport();
+      renderAll();
+      toast(`Imported ${r.created} new · updated ${r.updated} · ${r.unchanged} unchanged${r.failed.length ? ' · ' + r.failed.length + ' failed' : ''}`);
+    } catch (e) {
+      toast('Import failed: ' + e.message);
+    } finally {
+      state.importBusy = false;
+      btn.textContent = 'IMPORT SELECTED';
+    }
   }
 
   function renderHeader() {
@@ -1424,7 +1700,8 @@
       <div class="row" style="min-width:0;">
         ${leftBtn}
         <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(s.name)}</strong>
-        <span class="badge drv">${esc(driverLabel(s.driver))} · ${esc(s.model)}</span>
+        <span class="badge drv">${esc(driverLabel(s.driver))}${s.model ? ' · ' + esc(s.model) : ''}</span>
+        ${s.source ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))} · ${esc(cleanPath(s.source.path))}">⇩ ${esc(appLabel(s.source.app))}</span>` : ''}
         ${s.status === 'thinking' || s.status === 'running' ? '<span class="pill pill-primary blink">● THINKING</span>' : ''}
       </div>
       <div class="row muted" style="font-size:11px;">
@@ -1488,6 +1765,11 @@
     const el = document.getElementById('timeline');
     for (const k of [...COPY_STORE.keys()]) if (k.startsWith('code:')) COPY_STORE.delete(k);
     codeBlockSeq = 0;
+    if (s && s.timeline_lazy) {
+      el.innerHTML = `<div class="muted mono" style="margin:auto;"><span class="live-braille" style="color:var(--primary);">⠋</span> Loading ${s.timeline_len || ''} entries…</div>`;
+      lastRenderedSession = null;
+      return;
+    }
     if (!s || !s.timeline.length) {
       el.innerHTML = `<div class="muted mono anim-in" style="margin:auto; text-align:center; max-width:440px; line-height:1.7;">
         <div style="color:var(--fg); font-weight:700; margin-bottom:6px; font-size:15px;">What are we building?</div>
@@ -1508,7 +1790,12 @@
       return fresh ? 'anim-in' : '';
     };
 
-    el.innerHTML = s.timeline.map((item, idx) => {
+    const banner = s.source ? `<div class="import-banner mono muted">
+        ⇩ Imported from <strong style="color:var(--fg);">${esc(appLabel(s.source.app))}</strong>${s.source.project_dir ? ' · ' + esc(cleanPath(s.source.project_dir)) : ''} · ${s.source.entries} entries.
+        Continue anywhere: pick any driver below and send — the recent history goes along as context.
+        <button class="pill" style="padding:0 6px; font-size:10px;" onclick="reimportActive()" title="Pull in turns added in ${esc(appLabel(s.source.app))} since the import">↻ RE-SYNC</button>
+      </div>` : '';
+    el.innerHTML = banner + s.timeline.map((item, idx) => {
       const key = entryKey(item);
       if (item.type === 'user_prompt') {
         COPY_STORE.set(key, item.text);
@@ -1563,12 +1850,13 @@
         const long = (item.output || '').length > 600;
         return `<details class="box ${anim(key)}" style="padding:8px 10px; font-size:12px;" ${long ? '' : ''}>
           <summary class="mono" style="cursor:pointer; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><span style="color:${item.ok === false ? 'var(--error)' : 'var(--primary)'}; font-weight:700;">${item.ok === false ? '✕' : '▸'} ${esc(item.tool_name)}</span> <span class="muted">${esc(item.detail)}</span></summary>
-          <pre class="mono muted" style="margin-top:6px; white-space:pre-wrap; word-break:break-word; max-height:320px; overflow:auto;">${esc(item.output)}</pre>
+          ${item.output ? `<pre class="mono muted" style="margin-top:6px; white-space:pre-wrap; word-break:break-word; max-height:320px; overflow:auto;">${esc(item.output)}</pre>` : `<div class="mono muted" style="margin-top:6px; font-size:11px; white-space:pre-wrap; word-break:break-word;">${esc(item.detail)}${s.source ? ' · output not imported' : ''}</div>`}
         </details>`;
       }
       if (item.type === 'assistant_message') {
         COPY_STORE.set(key, item.text);
-        const drv = item.driver ? driverLabel(item.driver) : null;
+        const importedTurn = !item.driver && s.source && idx < (s.source.entries || 0);
+        const drv = item.driver ? driverLabel(item.driver) : importedTurn ? appLabel(s.source.app).toUpperCase() : null;
         return `<div class="msg box surface ${anim(key)}" style="padding:12px;">
           <div class="mono muted" style="font-size:11px; display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
             <span class="row" style="gap:6px; min-width:0;">
@@ -1696,6 +1984,19 @@
     const text = ta?.value.trim();
     if (!text) return;
     retryTurn(turn, text);
+  }
+
+  async function reimportActive() {
+    const s = activeSession();
+    if (!s?.source) return;
+    try {
+      const r = await api('/api/import', { method: 'POST', body: JSON.stringify({ items: [{ app: s.source.app, external_id: s.source.external_id }] }) });
+      const full = await api(`/api/sessions/${s.id}`);
+      const idx = state.sessions.findIndex(x => x.id === s.id);
+      if (idx >= 0) state.sessions[idx] = full;
+      renderAll();
+      toast(r.updated ? 'Pulled in new turns' : 'Already up to date');
+    } catch (e) { toast('Re-sync failed: ' + e.message); }
   }
 
   async function togglePin(id, ev) {
@@ -2109,9 +2410,22 @@
     let html = '', para = [], list = null;
     const flushPara = () => { if (para.length) { html += `<p>${para.map(inlineMd).join('<br/>')}</p>`; para = []; } };
     const flushList = () => { if (list) { html += `<${list.tag}>${list.items.map(i => `<li>${inlineMd(i)}</li>`).join('')}</${list.tag}>`; list = null; } };
-    for (const line of lines) {
+    const cells = l => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       let m;
       if (!line.trim()) { flushPara(); flushList(); continue; }
+      // GitHub table: header row, then a |---|:---:| separator row.
+      if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] || '')) {
+        flushPara(); flushList();
+        const head = cells(line);
+        const rows = [];
+        i += 2;
+        while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
+        i--;
+        html += `<div class="tbl"><table><thead><tr>${head.map(c => `<th>${inlineMd(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${inlineMd(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+        continue;
+      }
       if ((m = line.match(/^(#{1,3})\s+(.*)$/))) { flushPara(); flushList(); html += `<h${m[1].length}>${inlineMd(m[2])}</h${m[1].length}>`; continue; }
       if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) { flushPara(); if (list?.tag !== 'ul') { flushList(); list = { tag: 'ul', items: [] }; } list.items.push(m[1]); continue; }
       if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { flushPara(); if (list?.tag !== 'ol') { flushList(); list = { tag: 'ol', items: [] }; } list.items.push(m[1]); continue; }
@@ -2143,6 +2457,11 @@
 
   const CMD_ITEMS = [
     { label: 'NEW SESSION', hint: '^N', run: () => createNewSession() },
+    { label: 'IMPORT CHATS (CLAUDE, CODEX, ANTIGRAVITY…)', hint: 'IMPORT', run: () => openImport() },
+    { label: 'GROUP CHATS BY APP', hint: 'GROUP', run: () => setGroupBy('app') },
+    { label: 'GROUP CHATS BY PROJECT FOLDER', hint: 'GROUP', run: () => setGroupBy('project') },
+    { label: 'GROUP CHATS BY CUSTOM GROUP', hint: 'GROUP', run: () => setGroupBy('custom') },
+    { label: 'UNGROUPED (RECENT FIRST)', hint: 'GROUP', run: () => setGroupBy('recent') },
     { label: 'SWITCH TO SIMPLE MODE', hint: 'Ctrl+\\', run: () => setUiMode('simple') },
     { label: 'SWITCH TO PRO MODE', hint: 'Ctrl+\\', run: () => setUiMode('pro') },
     { label: 'SEARCH CHATS', hint: '^F', run: () => { const f = document.getElementById('fleet-search'); f.focus(); } },
@@ -2215,7 +2534,7 @@
     if ((e.metaKey || e.ctrlKey) && e.key === '\\') { e.preventDefault(); setUiMode(state.uiMode === 'simple' ? 'pro' : 'simple'); }
     if (e.key === 'Escape') {
       const overlayOpen = document.querySelector('.cmd-overlay.open') || state.usageOpen;
-      closeCmd(); closeDeleteModal(); closeUsagePopover();
+      closeCmd(); closeDeleteModal(); closeUsagePopover(); closeImport(); closeGroupModal();
       const s = activeSession();
       if (!overlayOpen && !state.editingEntry && s && (s.status === 'thinking' || s.status === 'running')) stopActiveSession();
     }

@@ -398,6 +398,8 @@ mod tests {
             archived: false,
             pinned: false,
             forked_from: None,
+            source: None,
+            group: None,
             title_generated: false,
             cli_session_id: None,
             thinking_text: None,
