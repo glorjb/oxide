@@ -35,7 +35,7 @@ pub struct OxideEngine {
     cancellations: RwLock<HashMap<Uuid, CancellationToken>>,
     pending_gates: RwLock<HashMap<Uuid, oneshot::Sender<ApprovalDecision>>>,
     events_tx: broadcast::Sender<OxideEvent>,
-    pc_control_armed: RwLock<bool>,
+    pc: Arc<crate::pc::PcControl>,
     browser: Arc<crate::browser::AgentBrowser>,
 }
 
@@ -49,16 +49,22 @@ impl OxideEngine {
         let (events_tx, _) = broadcast::channel(512);
         let oxide_home = oxide_home.unwrap_or_else(default_oxide_home);
         let browser = Arc::new(crate::browser::AgentBrowser::new(&oxide_home));
+        let pc = Arc::new(crate::pc::PcControl::new(events_tx.clone()));
         Ok(Arc::new(Self {
             store: Arc::new(store),
             browser,
+            pc,
             oxide_home,
             sessions: RwLock::new(map),
             cancellations: RwLock::new(HashMap::new()),
             pending_gates: RwLock::new(HashMap::new()),
             events_tx,
-            pc_control_armed: RwLock::new(false),
         }))
+    }
+
+    /// PC control (screen, mouse, keyboard). Off until the user arms it.
+    pub fn pc(&self) -> Arc<crate::pc::PcControl> {
+        Arc::clone(&self.pc)
     }
 
     /// The shared agent browser (started on first use).
@@ -771,6 +777,7 @@ impl OxideEngine {
                     autonomy,
                     gate_checker: Some(gate_checker),
                     browser: Some(self.browser()),
+                    pc: Some(self.pc()),
                 },
                 Some(stream_tx),
                 cancel,
@@ -1191,19 +1198,15 @@ impl OxideEngine {
 
     /// Global emergency kill-switch for PC Control skill.
     pub async fn halt_pc_control(&self, reason: impl Into<String>) {
-        *self.pc_control_armed.write().await = false;
-        self.emit(OxideEvent::PcControlHalted {
-            reason: reason.into(),
-        });
+        self.pc.halt(reason);
     }
 
     pub async fn set_pc_control_armed(&self, armed: bool) -> bool {
-        *self.pc_control_armed.write().await = armed;
-        armed
+        self.pc.set_armed(armed)
     }
 
     pub async fn is_pc_control_armed(&self) -> bool {
-        *self.pc_control_armed.read().await
+        self.pc.is_armed()
     }
 }
 

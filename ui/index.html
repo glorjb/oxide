@@ -232,6 +232,12 @@
     .web-view:focus { border-color: var(--primary); }
     .web-view img { width: 100%; height: 100%; display: block; object-fit: contain; user-select: none; -webkit-user-drag: none; }
     .web-view .web-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; font-size: 11px; color: var(--muted); }
+    #pc-kill-btn.armed { animation: pcPulse 1.4s ease-in-out infinite; }
+    @keyframes pcPulse { 0%,100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--error) 60%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
+    .pc-view { position: relative; width: 100%; border: 1px var(--border-style) var(--border); border-radius: var(--r); overflow: hidden; background: #111; min-height: 120px; }
+    .pc-view img { width: 100%; display: block; user-select: none; -webkit-user-drag: none; }
+    .pc-view.live { cursor: crosshair; border-color: var(--warning); }
+    .pc-layers { font-size: 11px; line-height: 1.7; margin: 8px 0 0 16px; }
     .imp-modal { max-width: 760px !important; display: flex; flex-direction: column; max-height: calc(100vh - 120px); }
     .imp-apps { display: flex; gap: 4px; flex-wrap: wrap; }
     .imp-list { overflow-y: auto; padding: 4px 12px 10px; flex: 1; min-height: 120px; }
@@ -676,6 +682,7 @@
         api('/api/models'), api('/api/mcps'), api('/api/voice'), api('/api/memory'), api('/api/extensions'), api('/api/ports')
       ]);
       state.pcArmed = health.pc_control_armed;
+      updatePcBadge();
       state.sessions = sessions;
       state.workspaces = workspaces;
       state.quotas = quotas;
@@ -732,6 +739,7 @@
         renderPorts();
       } else if (msg.event === 'pc_control_halted') {
         state.pcArmed = false;
+        updatePcBadge();
         toast('PC CONTROL HALTED: ' + msg.reason);
         if (state.settingsOpen) renderSettings();
       }
@@ -958,6 +966,7 @@
   async function haltPcControl() {
     await api('/api/pc-control/halt', { method: 'POST' });
     state.pcArmed = false;
+    updatePcBadge();
     toast('GLOBAL PC CONTROL HALTED');
     if (state.settingsOpen) renderSettings();
   }
@@ -965,8 +974,45 @@
   async function togglePcArm() {
     const res = await api('/api/pc-control/arm', { method: 'POST', body: JSON.stringify({ armed: !state.pcArmed }) });
     state.pcArmed = res.armed;
+    updatePcBadge();
     renderSettings();
-    toast('PC Control -> ' + (state.pcArmed ? 'ARMED (GATED)' : 'DISARMED'));
+    toast(state.pcArmed ? 'PC control ON — agents can see the screen; every action still asks at GATE: ASK' : 'PC control OFF');
+  }
+
+  function updatePcBadge() {
+    const b = document.getElementById('pc-kill-btn');
+    if (!b) return;
+    b.classList.toggle('armed', !!state.pcArmed);
+    b.title = state.pcArmed ? 'PC control is ON — click to halt it now (or move the mouse to the top-left corner)' : 'PC control is off. Kill switch.';
+  }
+
+  /* Live view of the user's own screen in Settings → PC CONTROL. */
+  const PCV = { timer: null, busy: false, w: 0, h: 0 };
+  async function pcRefresh() {
+    const img = document.getElementById('pc-shot');
+    if (!img || PCV.busy) return;
+    PCV.busy = true;
+    try {
+      const shot = await api('/api/pc-control/screen');
+      img.src = 'data:image/jpeg;base64,' + shot.jpeg_b64;
+      PCV.w = shot.width; PCV.h = shot.height;
+      const info = document.getElementById('pc-info');
+      if (info) info.textContent = `${shot.screen_width}×${shot.screen_height} screen · shown at ${shot.width}×${shot.height} (agents use these coordinates)`;
+    } catch (e) { toast('Screen capture failed: ' + e.message); pcLive(false); }
+    finally { PCV.busy = false; }
+  }
+  function pcLive(on) {
+    clearInterval(PCV.timer); PCV.timer = null;
+    if (on) { pcRefresh(); PCV.timer = setInterval(() => { if (!document.getElementById('pc-shot')) return pcLive(false); pcRefresh(); }, 1500); }
+    const btn = document.getElementById('pc-live-btn');
+    if (btn) btn.textContent = on ? '■ STOP LIVE' : '● LIVE';
+  }
+  async function pcClickView(e) {
+    if (!state.pcArmed || !PCV.w) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width * PCV.w, y = (e.clientY - r.top) / r.height * PCV.h;
+    try { await api('/api/pc-control/action', { method: 'POST', body: JSON.stringify({ type: 'click', x, y, button: e.button === 2 ? 'right' : 'left' }) }); setTimeout(pcRefresh, 250); }
+    catch (err) { toast(err.message); }
   }
 
   async function addMemoryEntry() {
@@ -2515,14 +2561,35 @@
           <button class="pill pill-primary" style="align-self:flex-start; padding:7px 14px;" onclick="saveVoiceForm()">SAVE VOICE CONFIG</button>
         </div>`;
     } else if (state.settingsTab === 'mcp') {
+      pcLive(false);
       body.innerHTML = `
         <h3 style="margin-bottom:12px;">04 / MCP SERVERS & PC CONTROL GATE</h3>
-        <div class="box surface" style="padding:12px; margin-bottom:14px; border-color:${state.pcArmed ? 'var(--warning)' : 'var(--border)'}; display:flex; justify-content:space-between; align-items:center;">
-          <div>
-            <strong>OPT-IN PC CONTROL SKILL</strong>
-            <div class="muted" style="font-size:11px; margin-top:4px;">Window-scoped desktop automation with global ■ HALT PC kill switch.</div>
+        <div class="box surface" style="padding:12px; margin-bottom:14px; border-color:${state.pcArmed ? 'var(--warning)' : 'var(--border)'};">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+            <div>
+              <strong>${state.pcArmed ? '● PC CONTROL IS ON' : '○ PC CONTROL IS OFF'}</strong>
+              <div class="muted" style="font-size:11px; margin-top:4px;">Lets agents on API drivers see your main screen and use the mouse and keyboard.</div>
+            </div>
+            <button class="pill ${state.pcArmed ? 'pill-danger' : 'pill-primary'}" onclick="togglePcArm()">${state.pcArmed ? 'TURN OFF' : 'TURN ON'}</button>
           </div>
-          <button class="pill ${state.pcArmed ? 'pill-danger' : 'pill-primary'}" onclick="togglePcArm()">${state.pcArmed ? 'DISARM' : 'ARM (GATED)'}</button>
+          <ul class="pc-layers muted">
+            <li>Off by default, and off again every time OXIDE restarts.</li>
+            <li>Every click, keystroke and scroll asks for approval at <b>GATE: ASK</b> and <b>AUTO-EDIT</b>. Only <b>FULL AUTO</b> skips that.</li>
+            <li>Stop it instantly: <b>■ HALT PC</b> at the top, or move your mouse into the <b>top-left corner</b> of the screen.</li>
+          </ul>
+        </div>
+        <div class="box" style="padding:12px; margin-bottom:14px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong>YOUR SCREEN</strong>
+            <span class="row" style="gap:4px;">
+              <button class="act" onclick="pcRefresh()">↻ SNAPSHOT</button>
+              <button class="act" id="pc-live-btn" onclick="pcLive(!PCV.timer)">● LIVE</button>
+            </span>
+          </div>
+          <div class="pc-view ${state.pcArmed ? 'live' : ''}" onclick="pcClickView(event)" oncontextmenu="event.preventDefault(); pcClickView(event)" title="${state.pcArmed ? 'Click to click on your PC (right-click for a right click)' : 'Preview only — turn PC control on to click through'}">
+            <img id="pc-shot" alt="" />
+          </div>
+          <div id="pc-info" class="muted" style="font-size:10px; margin-top:6px;">Press SNAPSHOT to see what an agent would see.</div>
         </div>
         ${state.mcps.map(m => `
           <div class="box" style="padding:12px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">

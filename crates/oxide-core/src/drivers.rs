@@ -117,6 +117,8 @@ pub struct DriverRequest {
     pub gate_checker: Option<GateChecker>,
     /// The shared agent browser, for the `browser_*` tools.
     pub browser: Option<Arc<crate::browser::AgentBrowser>>,
+    /// PC control, for the `pc_*` tools (offered only while the user has it armed).
+    pub pc: Option<Arc<crate::pc::PcControl>>,
 }
 
 #[derive(Debug, Clone)]
@@ -567,6 +569,155 @@ fn native_tool_definitions() -> Value {
     ])
 }
 
+/// The `pc_*` tools. Offered to the model only while PC control is armed.
+fn pc_tool_definitions() -> Value {
+    let xy = json!({
+        "x": { "type": "number", "description": "x in screenshot pixels" },
+        "y": { "type": "number", "description": "y in screenshot pixels" }
+    });
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_screenshot",
+                "description": "See the user's primary screen. Returns its size; the image is attached after the tool results (needs a vision model). Coordinates for the other pc_* tools are pixels of this image.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_windows",
+                "description": "List the open windows (title, app, focused, position and size in screenshot pixels). Works with any model.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_click",
+                "description": "Click on the user's screen.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x": xy["x"], "y": xy["y"],
+                        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                        "double": { "type": "boolean" }
+                    },
+                    "required": ["x", "y"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_type",
+                "description": "Type text into whatever has keyboard focus on the user's PC.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_key",
+                "description": "Press a key or combo on the user's PC, e.g. enter, esc, tab, ctrl+s, alt+tab, ctrl+shift+t, win.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "combo": { "type": "string" } },
+                    "required": ["combo"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_scroll",
+                "description": "Scroll the mouse wheel by notches (positive = down), optionally at x, y.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "dy": { "type": "integer" }, "x": xy["x"], "y": xy["y"] },
+                    "required": ["dy"]
+                }
+            }
+        }
+    ])
+}
+
+/// Runs a `pc_*` tool: (detail, output, ok, screenshot as base64 JPEG).
+async fn execute_pc_tool(
+    pc: Option<&Arc<crate::pc::PcControl>>,
+    name: &str,
+    args_json: &str,
+) -> (String, String, bool, Option<String>) {
+    let Some(pc) = pc else {
+        return (name.into(), "PC control is not available here.".into(), false, None);
+    };
+    let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
+    let num = |k: &str| args.get(k).and_then(|v| v.as_f64());
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let res = match name {
+        "pc_screenshot" => {
+            return match pc.screenshot().await {
+                Ok(shot) => (
+                    format!("{}x{}", shot.width, shot.height),
+                    format!(
+                        "Screenshot taken: {}x{} pixels (screen {}x{}). The image is attached below.",
+                        shot.width, shot.height, shot.screen_width, shot.screen_height
+                    ),
+                    true,
+                    Some(shot.jpeg_b64),
+                ),
+                Err(e) => (name.into(), e.to_string(), false, None),
+            };
+        }
+        "pc_windows" => pc.windows().await.map(|w| {
+            let lines: Vec<String> = w
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{}{} [{}] at {},{} size {}x{}{}",
+                        if w.focused { "* " } else { "" },
+                        w.title,
+                        w.app,
+                        w.x,
+                        w.y,
+                        w.width,
+                        w.height,
+                        if w.minimized { " (minimized)" } else { "" }
+                    )
+                })
+                .collect();
+            (format!("{} windows", w.len()), lines.join("\n"))
+        }),
+        "pc_click" => match (num("x"), num("y")) {
+            (Some(x), Some(y)) => {
+                let double = args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
+                pc.click(x, y, &s("button"), double).await.map(|m| (format!("{x:.0},{y:.0}"), m))
+            }
+            _ => Err(crate::pc::PcError::Other("pc_click needs x and y".into())),
+        },
+        "pc_type" => {
+            let text = s("text");
+            pc.type_text(&text).await.map(|m| (crate::import::truncate_chars(&text, 60), m))
+        }
+        "pc_key" => pc.key(&s("combo")).await.map(|m| (s("combo"), m)),
+        "pc_scroll" => {
+            let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+            let at = num("x").zip(num("y"));
+            pc.scroll(dy, at).await.map(|m| (dy.to_string(), m))
+        }
+        _ => return (name.into(), format!("unknown tool {name}"), false, None),
+    };
+    match res {
+        Ok((detail, output)) => (detail, output, true, None),
+        Err(e) => (name.into(), e.to_string(), false, None),
+    }
+}
+
 /// Runs a `browser_*` tool. Returns (detail, output, ok) like `execute_native_tool`.
 async fn execute_browser_tool(
     browser: Option<&Arc<crate::browser::AgentBrowser>>,
@@ -802,12 +953,19 @@ impl AgentDriver for OpenAiCompatDriver {
             None
         };
 
-        let tools = native_tool_definitions();
+        let mut tools = native_tool_definitions();
+        if let (Some(pc), Some(list)) = (&req.pc, tools.as_array_mut())
+            && pc.is_armed()
+            && let Some(pc_tools) = pc_tool_definitions().as_array()
+        {
+            list.extend(pc_tools.iter().cloned());
+        }
         let repo_root = PathBuf::from(&req.repo_path);
         let mut total_in = 0u64;
         let mut total_out = 0u64;
         let mut tool_steps = 0usize;
 
+        let mut last_shot: Option<usize> = None;
         // Native Rust agentic tool-calling loop (up to 8 tool iterations per turn)
         for step in 0..8 {
             if let Some(tx) = &stream_tx {
@@ -866,6 +1024,7 @@ impl AgentDriver for OpenAiCompatDriver {
                     "tool_calls": calls
                 }));
 
+                let mut screenshot: Option<String> = None;
                 for call in calls {
                     tool_steps += 1;
 
@@ -880,6 +1039,11 @@ impl AgentDriver for OpenAiCompatDriver {
                             AutonomyMode::Ask | AutonomyMode::AutoEdit,
                             "browser_open" | "browser_click" | "browser_type",
                         ) => Some(GateKind::BrowserAction),
+                        // Seeing the screen was allowed by arming; acting on it asks each time.
+                        (
+                            AutonomyMode::Ask | AutonomyMode::AutoEdit,
+                            "pc_click" | "pc_type" | "pc_key" | "pc_scroll",
+                        ) => Some(GateKind::PcControl),
                         _ => None,
                     };
                     if let (Some(gate_kind), Some(checker)) = (needs_gate, &req.gate_checker) {
@@ -909,7 +1073,15 @@ impl AgentDriver for OpenAiCompatDriver {
                     }
 
                     let t0 = Instant::now();
-                    let (detail, output, ok) = if call.function.name.starts_with("browser_") {
+                    let (detail, output, ok) = if call.function.name.starts_with("pc_") {
+                        let (d, o, ok, shot) =
+                            execute_pc_tool(req.pc.as_ref(), &call.function.name, &call.function.arguments)
+                                .await;
+                        if shot.is_some() {
+                            screenshot = shot;
+                        }
+                        (d, o, ok)
+                    } else if call.function.name.starts_with("browser_") {
                         execute_browser_tool(
                             req.browser.as_ref(),
                             &call.function.name,
@@ -934,6 +1106,21 @@ impl AgentDriver for OpenAiCompatDriver {
                         "role": "tool",
                         "tool_call_id": call.id,
                         "content": output
+                    }));
+                }
+                // Tool results are text-only, so the latest screenshot follows as an image
+                // message. Older screenshots are dropped to keep the request small.
+                if let Some(jpeg) = screenshot.take() {
+                    if let Some(old) = last_shot.take().and_then(|i| messages.get_mut(i)) {
+                        *old = json!({ "role": "user", "content": "(earlier screenshot removed)" });
+                    }
+                    last_shot = Some(messages.len());
+                    messages.push(json!({
+                        "role": "user",
+                        "content": [
+                            { "type": "text", "text": "Screenshot from pc_screenshot:" },
+                            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{jpeg}") } }
+                        ]
                     }));
                 }
                 continue;

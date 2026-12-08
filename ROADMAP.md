@@ -30,9 +30,13 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - **Agent browser:** `oxide-core::browser` drives headless Edge/Chrome over CDP with its own profile (`~/.oxide/browser-profile`, no personal logins), DevTools bound to 127.0.0.1, only http(s) pages. API-driver agents get `browser_open` / `browser_read` / `browser_click` / `browser_type`; open, click and type go through the Execution Gate (`BrowserAction`) in ASK and AUTO-EDIT. WEB tab shows a live screencast you can click, scroll and type into; STOP kills the process.
 - Later: expose the browser and terminal to CLI drivers (Claude Code, Codex) as an OXIDE MCP server; pop-out/fullscreen web view.
 
-## ⏳ Chunk 4 — PC control (opt-in)
-- Screen/window capture (`xcap`) + mouse/keyboard (`enigo`) exposed as agent tools.
-- Every action passes the Execution Gate unless the session is armed; optional window-scoped lock (agent may only touch one app); global `Ctrl+Shift+Esc` and `■ HALT PC` kill switch; on-screen "agent is driving" overlay; action log.
+## ✅ Chunk 4 — PC control (opt-in)
+- `oxide-core::pc`: primary-screen capture (`xcap`, JPEG scaled to ≤1280 wide), window list, mouse/keyboard/scroll (`enigo`). Coordinates are screenshot pixels, mapped back to the screen (DPI-safe).
+- Agent tools for API drivers, offered only while armed: `pc_screenshot` (image attached for vision models), `pc_windows` (text, any model), `pc_click`, `pc_type`, `pc_key`, `pc_scroll`. Input tools ask at the Execution Gate in ASK and AUTO-EDIT.
+- Off by default and never remembered across restarts. Kill switches: `■ HALT PC` (pulses while armed), `POST /api/pc-control/halt`, and the failsafe corner (mouse to top-left disarms within 150 ms, also checked before each action). Input is serialized so agents never interleave keystrokes.
+- Daemon: `GET /api/pc-control`, `GET /api/pc-control/screen`, `POST /api/pc-control/action` (the user's own remote view; same armed + failsafe rules, ready for the phone).
+- Settings → PC CONTROL: on/off, the safety rules in plain words, live view of the screen (click-through while on).
+- Later: window-scoped lock (agent may only touch one app); pc tools for CLI drivers via the planned OXIDE MCP server.
 
 ## ⏳ Chunk 5 — Remote access infrastructure (no site/APK yet)
 - Paired devices: QR pairing payload (daemon URL + one-time code + daemon public key) → per-device scoped token, listed/revocable in Settings.

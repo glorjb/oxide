@@ -152,7 +152,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/git/diff", get(git_diff))
         .route("/shell/run", post(shell_run))
         .route("/pc-control/halt", post(halt_pc_control))
-        .route("/pc-control/arm", post(arm_pc_control));
+        .route("/pc-control/arm", post(arm_pc_control))
+        .route("/pc-control", get(pc_status))
+        .route("/pc-control/screen", get(pc_screen))
+        .route("/pc-control/action", post(pc_action));
 
     Router::new()
         .nest("/api", api)
@@ -775,6 +778,53 @@ async fn arm_pc_control(
 ) -> impl IntoResponse {
     let armed = st.engine.set_pc_control_armed(req.armed).await;
     Json(serde_json::json!({ "armed": armed }))
+}
+
+async fn pc_status(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.pc().status().await)
+}
+
+fn pc_err(e: oxide_core::pc::PcError) -> Response {
+    let status = match e {
+        oxide_core::pc::PcError::NotArmed | oxide_core::pc::PcError::Failsafe => StatusCode::CONFLICT,
+        oxide_core::pc::PcError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+}
+
+/// The user's own view of their screen (the settings preview, later the phone).
+async fn pc_screen(State(st): State<AppState>) -> Response {
+    match st.engine.pc().preview().await {
+        Ok(shot) => Json(shot).into_response(),
+        Err(e) => pc_err(e),
+    }
+}
+
+/// Input from the user's own remote view. Same rules as the agent: only while armed,
+/// and the failsafe corner still halts.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PcAction {
+    Click { x: f64, y: f64, #[serde(default)] button: String, #[serde(default)] double: bool },
+    Move { x: f64, y: f64 },
+    Type { text: String },
+    Key { combo: String },
+    Scroll { dy: i32, x: Option<f64>, y: Option<f64> },
+}
+
+async fn pc_action(State(st): State<AppState>, Json(a): Json<PcAction>) -> Response {
+    let pc = st.engine.pc();
+    let res = match a {
+        PcAction::Click { x, y, button, double } => pc.click(x, y, &button, double).await,
+        PcAction::Move { x, y } => pc.move_to(x, y).await,
+        PcAction::Type { text } => pc.type_text(&text).await,
+        PcAction::Key { combo } => pc.key(&combo).await,
+        PcAction::Scroll { dy, x, y } => pc.scroll(dy, x.zip(y)).await,
+    };
+    match res {
+        Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => pc_err(e),
+    }
 }
 
 async fn browser_state(State(st): State<AppState>) -> impl IntoResponse {
