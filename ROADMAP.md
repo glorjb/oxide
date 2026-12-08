@@ -38,11 +38,13 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Settings → PC CONTROL: on/off, the safety rules in plain words, live view of the screen (click-through while on).
 - Later: window-scoped lock (agent may only touch one app); pc tools for CLI drivers via the planned OXIDE MCP server.
 
-## ⏳ Chunk 5 — Remote access infrastructure (no site/APK yet)
-- Paired devices: QR pairing payload (daemon URL + one-time code + daemon public key) → per-device scoped token, listed/revocable in Settings.
-- Bind config: loopback (default) / LAN / Tailscale; extra allowed hosts feed the auth guard; TLS when not loopback.
-- Protocol v1 for remote clients: event log sync (`GET /api/sync/events?since=<seq>`), outbox (`POST /api/outbox` for queued prompts), push hooks (ntfy / FCM relay) for gate approvals and "task finished".
-- Versioned OpenAPI/JSON schema generated from `oxide-protocol`, so the website and APK are thin clients.
+## ✅ Chunk 5 — Remote access infrastructure (no site/APK yet)
+- Protocol written down in `docs/REMOTE.md`.
+- Paired devices: QR with addresses + TLS fingerprint + one-time code (10 chars, 5 min, single use, rate-limited) → per-device token stored as a SHA-256 hash, scoped `chat` or `full`, revocable in Settings → 07.
+- Remote listener: OFF (default) / TAILSCALE (binds the 100.x address only) / LAN. HTTPS with a self-signed cert devices pin by fingerprint. Serves the API only, device tokens only; the owner token and the UI page never leave loopback. Mode changes apply live.
+- Sync: `GET /api/sync/events?since=` (seq-numbered log of 2000 events, `boot_id` + `reset` for restarts); outbox `POST /api/outbox` delivers each `client_msg_id` once.
+- Push before the app exists: ntfy topic for "needs approval" / "finished" / "error" / "PC control halted" (titles only).
+- Later: OpenAPI/JSON schema export from `oxide-protocol`; FCM relay; Wake-on-LAN helper; E2E-encrypted mailbox relay.
 
 ## ⏳ Chunk 6 — Quality-of-life extras (from your list)
 - API keys in the OS keychain (`keyring`) instead of SQLite.

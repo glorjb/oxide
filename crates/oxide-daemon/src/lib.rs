@@ -22,6 +22,7 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 pub mod auth;
+pub mod remote;
 pub mod term;
 pub use auth::AuthConfig;
 
@@ -32,6 +33,7 @@ pub struct AppState {
     pub auth: AuthConfig,
     pub ui_dir: PathBuf,
     pub terms: Arc<term::TermManager>,
+    pub remote: Arc<remote::RemoteHub>,
 }
 
 struct ApiError(OxideError);
@@ -155,7 +157,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pc-control/arm", post(arm_pc_control))
         .route("/pc-control", get(pc_status))
         .route("/pc-control/screen", get(pc_screen))
-        .route("/pc-control/action", post(pc_action));
+        .route("/pc-control/action", post(pc_action))
+        .route("/pair", post(pair_device))
+        .route("/devices", get(list_devices))
+        .route("/devices/pair", post(start_pairing))
+        .route("/devices/{id}", axum::routing::delete(revoke_device))
+        .route("/remote", get(remote_status).put(update_remote))
+        .route("/sync/events", get(sync_events))
+        .route("/outbox", post(outbox_send));
 
     Router::new()
         .nest("/api", api)
@@ -211,17 +220,28 @@ pub async fn spawn_daemon(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
 
-    let auth = AuthConfig::generate();
+    let remote = Arc::new(remote::RemoteHub::load(&home));
+    let auth = AuthConfig::generate().with_devices(Arc::clone(&remote.devices));
     auth.persist(&home.join("daemon.token"))?;
     std::fs::write(home.join("daemon.url"), format!("http://{bound}"))?;
+    remote.spawn_recorder(engine.subscribe());
 
     let state = AppState {
         engine,
         started_at: Instant::now(),
-        auth,
+        auth: auth.clone(),
         ui_dir,
         terms: Arc::default(),
+        remote: Arc::clone(&remote),
     };
+    // Remote access stays as the user left it (off unless they turned it on).
+    let cfg = remote.config();
+    if cfg.mode != remote::RemoteMode::Off {
+        let st = remote.apply(cfg, &auth, state.clone()).await;
+        if let Some(e) = st.error {
+            tracing::warn!("remote access not started: {e}");
+        }
+    }
     let app = build_router(state);
 
     let handle = tokio::spawn(async move {
@@ -827,6 +847,102 @@ async fn pc_action(State(st): State<AppState>, Json(a): Json<PcAction>) -> Respo
     }
 }
 
+/* ===== Remote access: pairing, devices, sync, outbox ===== */
+
+#[derive(Deserialize)]
+struct PairRequest {
+    code: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    platform: String,
+}
+
+/// A device trades a one-time code for its token. No token needed (the code is the secret).
+async fn pair_device(State(st): State<AppState>, Json(req): Json<PairRequest>) -> Response {
+    match st.remote.redeem(&req.code, &req.device_name, &req.platform) {
+        Ok((device, token)) => Json(serde_json::json!({
+            "device": device,
+            "token": token,
+            "boot_id": st.remote.boot_id(),
+        }))
+        .into_response(),
+        Err(e) => {
+            let status = match e {
+                remote::PairError::BadCode => StatusCode::UNAUTHORIZED,
+                remote::PairError::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            };
+            (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+        }
+    }
+}
+
+async fn list_devices(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.remote.devices.list())
+}
+
+#[derive(Deserialize)]
+struct StartPairingRequest {
+    scope: auth::Scope,
+}
+
+async fn start_pairing(State(st): State<AppState>, Json(req): Json<StartPairingRequest>) -> Response {
+    match st.remote.new_pairing(req.scope) {
+        Ok(offer) => Json(offer).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn revoke_device(State(st): State<AppState>, Path(id): Path<Uuid>) -> StatusCode {
+    if st.remote.devices.revoke(id) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+async fn remote_status(State(st): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({ "config": st.remote.config(), "status": st.remote.status() }))
+}
+
+async fn update_remote(State(st): State<AppState>, Json(cfg): Json<remote::RemoteConfig>) -> impl IntoResponse {
+    let auth = st.auth.clone();
+    let hub = Arc::clone(&st.remote);
+    let status = hub.apply(cfg, &auth, st).await;
+    Json(serde_json::json!({ "config": hub.config(), "status": status }))
+}
+
+#[derive(Deserialize)]
+struct SyncQuery {
+    #[serde(default)]
+    since: u64,
+    limit: Option<usize>,
+}
+
+async fn sync_events(State(st): State<AppState>, Query(q): Query<SyncQuery>) -> impl IntoResponse {
+    Json(st.remote.events_since(q.since, q.limit.unwrap_or(500)))
+}
+
+#[derive(Deserialize)]
+struct OutboxMessage {
+    /// Chosen by the device; the same id is delivered once however often it is retried.
+    client_msg_id: String,
+    session_id: Uuid,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+async fn outbox_send(State(st): State<AppState>, Json(m): Json<OutboxMessage>) -> Result<Response, ApiError> {
+    if m.client_msg_id.trim().is_empty() || m.client_msg_id.len() > 128 {
+        return Err(ApiError(OxideError::InvalidInput("client_msg_id must be 1-128 characters".into())));
+    }
+    if !st.remote.outbox_first_time(&m.client_msg_id) {
+        return Ok(Json(serde_json::json!({ "status": "duplicate" })).into_response());
+    }
+    let session = st
+        .engine
+        .send_prompt(m.session_id, SendPromptRequest { text: m.text, attachments: m.attachments })
+        .await?;
+    Ok(Json(serde_json::json!({ "status": "accepted", "session": session })).into_response())
+}
+
 async fn browser_state(State(st): State<AppState>) -> impl IntoResponse {
     Json(st.engine.browser().state().await)
 }
@@ -1022,6 +1138,12 @@ mod tests {
 
     const TEST_TOKEN: &str = "test-token-0123456789";
 
+    fn test_home() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxide-daemon-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp home");
+        dir
+    }
+
     async fn spawn_test_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let store = OxideStore::open_in_memory().expect("in-memory store");
         let engine = OxideEngine::new(store, None).expect("engine");
@@ -1031,6 +1153,7 @@ mod tests {
             auth: AuthConfig::new(TEST_TOKEN),
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
+            remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1117,6 +1240,7 @@ mod tests {
             auth: AuthConfig::new(TEST_TOKEN),
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
+            remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1234,5 +1358,85 @@ mod tests {
         assert_eq!(del_status, StatusCode::NO_CONTENT);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn paired_device_gets_a_scoped_token_and_remote_refuses_the_owner_token() {
+        let home = test_home();
+        let hub = Arc::new(remote::RemoteHub::in_memory(&home));
+        let auth = AuthConfig::new(TEST_TOKEN).with_devices(Arc::clone(&hub.devices));
+        let store = OxideStore::open_in_memory().expect("in-memory store");
+        let engine = OxideEngine::new(store, Some(home.clone())).expect("engine");
+        hub.spawn_recorder(engine.subscribe());
+        let state = AppState {
+            engine,
+            started_at: Instant::now(),
+            auth: auth.clone(),
+            ui_dir: PathBuf::from("ui"),
+            terms: Arc::default(),
+            remote: Arc::clone(&hub),
+        };
+        let serve = |app: Router| async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = l.local_addr().expect("addr");
+            tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+            format!("http://{addr}")
+        };
+        let local = serve(build_router(state.clone())).await;
+        let state_for_tls = state.clone();
+        let remote = serve(build_router(AppState { auth: auth.for_remote(), ..state })).await;
+        let c = reqwest::Client::new();
+
+        // Owner starts pairing; the device redeems the code without a token.
+        let offer: serde_json::Value = c.post(format!("{local}/api/devices/pair")).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "scope": "chat" })).send().await.unwrap().json().await.unwrap();
+        let code = offer["code"].as_str().expect("code").to_string();
+        assert!(offer["qr_svg"].as_str().unwrap().contains("<svg"));
+        let paired: serde_json::Value = c.post(format!("{remote}/api/pair"))
+            .json(&serde_json::json!({ "code": code, "device_name": "Test phone", "platform": "android" }))
+            .send().await.unwrap().json().await.unwrap();
+        let token = paired["token"].as_str().expect("token").to_string();
+        let again = c.post(format!("{remote}/api/pair")).json(&serde_json::json!({ "code": code })).send().await.unwrap();
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED, "codes work once");
+
+        // Chat scope: chats yes, terminal/devices no.
+        let get = |base: &str, path: &str, t: &str| c.get(format!("{base}{path}")).bearer_auth(t.to_string()).send();
+        assert_eq!(get(&remote, "/api/sessions", &token).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(get(&remote, "/api/term", &token).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(get(&local, "/api/devices", &token).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(get(&local, "/api/devices", TEST_TOKEN).await.unwrap().status(), StatusCode::OK);
+
+        // The remote listener never takes the owner token and never serves the UI page.
+        assert_eq!(get(&remote, "/api/sessions", TEST_TOKEN).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(c.get(format!("{remote}/")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        // Outbox: the same message id is delivered once; the event shows up in the sync log.
+        let session: serde_json::Value = c.post(format!("{local}/api/sessions")).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "name": "Phone chat", "driver": "mock", "repo_path": "." }))
+            .send().await.unwrap().json().await.unwrap();
+        let sid = session["id"].as_str().expect("session id").to_string();
+        let msg = serde_json::json!({ "client_msg_id": "m-1", "session_id": sid, "text": "hello from the phone" });
+        let first: serde_json::Value = c.post(format!("{remote}/api/outbox")).bearer_auth(&token).json(&msg).send().await.unwrap().json().await.unwrap();
+        assert_eq!(first["status"], "accepted");
+        let second: serde_json::Value = c.post(format!("{remote}/api/outbox")).bearer_auth(&token).json(&msg).send().await.unwrap().json().await.unwrap();
+        assert_eq!(second["status"], "duplicate");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let page: serde_json::Value = get(&remote, "/api/sync/events?since=0", &token).await.unwrap().json().await.unwrap();
+        assert!(page["latest_seq"].as_u64().unwrap() >= 2, "{page}");
+        assert!(page["events"].as_array().unwrap().iter().any(|e| e["event"]["event"] == "session_created"), "{page}");
+
+        // The real remote listener speaks TLS with the pinned self-signed certificate.
+        let tls_addr = hub.serve_tls_for_test(&auth, state_for_tls).await.expect("tls listener");
+        let tls_client = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let r = tls_client.get(format!("https://{tls_addr}/api/sessions")).bearer_auth(&token).send().await.expect("https");
+        assert_eq!(r.status(), StatusCode::OK);
+        let plain = c.get(format!("http://{tls_addr}/api/sessions")).bearer_auth(&token).send().await;
+        assert!(plain.map(|r| !r.status().is_success()).unwrap_or(true), "plain HTTP is not served");
+
+        // Revoked devices are out immediately.
+        let id = paired["device"]["id"].as_str().unwrap();
+        c.delete(format!("{local}/api/devices/{id}")).bearer_auth(TEST_TOKEN).send().await.unwrap();
+        assert_eq!(get(&remote, "/api/sessions", &token).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(home);
     }
 }
