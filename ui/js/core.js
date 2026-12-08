@@ -110,7 +110,8 @@
     importFilter: '',
     importApp: 'all',
     importBusy: false,
-    groupTarget: null
+    groupTarget: null,
+    race: { open: false, running: false, merging: false, drivers: ['claude_cli', 'codex_cli'], prompt: '', results: [], judgeDriver: 'claude_cli' }
   };
 
   const APP_LABEL = { claude_code: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', gemini_cli: 'Gemini CLI', opencode: 'OpenCode' };
@@ -303,6 +304,7 @@
   const SLASH = { prompts: [], loadedFor: null, open: false, items: [], sel: 0 };
   const SLASH_BUILTINS = [
     { name: 'new', description: 'Start a new chat', run: () => createNewSession() },
+    { name: 'race', description: 'Race 2–4 drivers side by side and pick or merge', run: () => toggleRaceMode(true) },
     { name: 'compact', description: 'Summarize this chat to free up context', run: () => compactActiveSession() },
     { name: 'export', description: 'Export this chat as Markdown', run: () => exportReport() },
     { name: 'term', description: 'Open the terminal', run: () => { if (state.uiMode === 'simple') setUiMode('pro'); setInspector('term'); } },

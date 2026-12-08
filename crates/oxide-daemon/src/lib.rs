@@ -11,10 +11,9 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
 use oxide_protocol::{
-    CreateSessionRequest, ForkSessionRequest, ImportRequest, ProviderSettings,
-    SetGroupRequest, ResolveApprovalRequest,
-    RetryTurnRequest, SendPromptRequest,
-    SwitchDriverRequest, UpdateAutonomyRequest, UpsertMemoryRequest, VoiceConfig,
+    CreateSessionRequest, ForkSessionRequest, ImportRequest, ProviderSettings, RaceRequest,
+    RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest, SendPromptRequest,
+    SetGroupRequest, SwitchDriverRequest, UpdateAutonomyRequest, UpsertMemoryRequest, VoiceConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
@@ -126,6 +125,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/fork", post(fork_session))
         .route("/sessions/{id}/retry", post(retry_turn))
         .route("/sessions/{id}/prompt", post(send_prompt))
+        .route("/sessions/{id}/race", post(run_race))
+        .route("/sessions/{id}/race/resolve", post(resolve_race))
         .route("/sessions/{id}/stop", post(stop_session))
         .route("/sessions/{id}/driver", post(switch_driver))
         .route("/sessions/{id}/autonomy", post(set_autonomy))
@@ -480,6 +481,22 @@ async fn export_report(
 ) -> Result<impl IntoResponse, ApiError> {
     let md = st.engine.export_report(id).await?;
     Ok(Json(serde_json::json!({ "markdown": md })))
+}
+
+async fn run_race(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RaceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.run_race(id, req).await?))
+}
+
+async fn resolve_race(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RaceResolveRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.resolve_race(id, req).await?))
 }
 
 async fn resolve_gate(

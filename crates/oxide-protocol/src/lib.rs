@@ -382,6 +382,50 @@ pub struct RetryTurnRequest {
     pub text: Option<String>,
 }
 
+/// Send one prompt to 2–4 drivers in parallel and compare their answers side by side.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaceRequest {
+    pub text: String,
+    pub drivers: Vec<DriverKind>,
+    #[serde(default)]
+    pub models: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaceCandidateResult {
+    pub driver: DriverKind,
+    pub model: String,
+    pub reply_text: String,
+    pub duration_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaceResponse {
+    pub race_id: Uuid,
+    pub prompt: String,
+    pub results: Vec<RaceCandidateResult>,
+}
+
+/// Commit a race result into the chat either by picking a winner or asking a judge to merge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaceResolveRequest {
+    pub prompt: String,
+    /// `"pick"` or `"merge"`.
+    pub mode: String,
+    #[serde(default)]
+    pub winner_index: Option<usize>,
+    #[serde(default)]
+    pub judge_driver: Option<DriverKind>,
+    #[serde(default)]
+    pub judge_model: Option<String>,
+    pub results: Vec<RaceCandidateResult>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {

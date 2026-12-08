@@ -77,6 +77,10 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Added `DriverKind::Auto` (`AUTO (QUOTA-AWARE)`) with configurable `auto_fallback_order` (default: Claude → Codex → Antigravity → Gemini → Groq) in Settings → 00.
 - Picks the first connected driver with remaining quota (`> 2%` on all known windows and within monthly USD budget) and automatically fails over mid-chat when a driver reports a usage/rate limit, logging the switch directly in the timeline (`auto_router`).
 
+## ✅ Chunk D — Race / Council
+- Added `POST /api/sessions/{id}/race` and `POST /api/sessions/{id}/race/resolve` to run one prompt across 2–4 chosen drivers in parallel (`JoinSet`), returning per-driver replies, latency, tokens, and cost.
+- Reused `#split-pane` (available in both Simple and Pro modes via `⚔ RACE` or `/race`) to show the parallel answers side-by-side, pick a winner (`★ PICK WINNER`) to continue the chat, or invoke a chosen judge driver (`⚖ MERGE WITH JUDGE`) to synthesize a unified answer.
+
 ---
 
 ## How the APK can work while the PC is off

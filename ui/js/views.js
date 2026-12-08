@@ -418,19 +418,168 @@
     renderSplit();
   }
 
+  const RACE_DRIVERS = ['claude_cli', 'codex_cli', 'antigravity_cli', 'gemini_cli', 'open_code_cli', 'groq_api', 'local_server', 'open_ai_compatible', 'mock'];
+
+  function toggleRaceMode(force) {
+    state.race.open = typeof force === 'boolean' ? force : !state.race.open;
+    if (state.race.open) {
+      state.splitId = null;
+      if (!state._splitFoldedRight && innerWidth < 1700 && !state.rightCollapsed && state.uiMode === 'pro') {
+        state.rightCollapsed = true; state._splitFoldedRight = true; applyLayout();
+      }
+    } else if (state._splitFoldedRight) {
+      state._splitFoldedRight = false; state.rightCollapsed = false; applyLayout();
+    }
+    document.getElementById('race-btn')?.classList.toggle('pill-primary', state.race.open);
+    renderSplit();
+  }
+
+  function toggleRaceDriver(drv) {
+    const list = state.race.drivers;
+    const idx = list.indexOf(drv);
+    if (idx >= 0) {
+      if (list.length <= 2) { toast('Pick at least 2 drivers to race'); return; }
+      list.splice(idx, 1);
+    } else {
+      if (list.length >= 4) { toast('Maximum 4 drivers per race'); return; }
+      list.push(drv);
+    }
+    renderSplit();
+  }
+
+  async function startRace() {
+    const s = activeSession();
+    if (!s) return;
+    const mainInp = document.getElementById('prompt-input');
+    const raceInp = document.getElementById('race-prompt-in');
+    const text = (raceInp?.value || mainInp?.value || '').trim();
+    if (!text) { toast('Enter a prompt to race'); (raceInp || mainInp)?.focus(); return; }
+    if (state.race.drivers.length < 2 || state.race.drivers.length > 4) { toast('Select 2–4 drivers'); return; }
+    state.race.open = true;
+    state.race.running = true;
+    state.race.prompt = text;
+    state.race.results = [];
+    if (mainInp) mainInp.value = '';
+    renderSplit();
+    try {
+      const res = await api(`/api/sessions/${s.id}/race`, {
+        method: 'POST',
+        body: JSON.stringify({ text, drivers: state.race.drivers, models: [] })
+      });
+      state.race.results = res.results || [];
+      state.race.prompt = res.prompt || text;
+    } catch (e) {
+      toast('Race error: ' + e.message);
+    } finally {
+      state.race.running = false;
+      renderSplit();
+    }
+  }
+
+  async function resolveRace(mode, winnerIdx) {
+    const s = activeSession();
+    if (!s || !state.race.results.length) return;
+    if (mode === 'merge') { state.race.merging = true; renderSplit(); }
+    try {
+      const payload = {
+        prompt: state.race.prompt,
+        mode,
+        winner_index: mode === 'pick' ? winnerIdx : null,
+        judge_driver: mode === 'merge' ? state.race.judgeDriver : null,
+        judge_model: null,
+        results: state.race.results
+      };
+      const updated = await api(`/api/sessions/${s.id}/race/resolve`, { method: 'POST', body: JSON.stringify(payload) });
+      const idx = state.sessions.findIndex(x => x.id === updated.id);
+      if (idx >= 0) state.sessions[idx] = updated;
+      state.race.results = [];
+      state.race.prompt = '';
+      state.race.open = false;
+      document.getElementById('race-btn')?.classList.remove('pill-primary');
+      if (state._splitFoldedRight) { state._splitFoldedRight = false; state.rightCollapsed = false; applyLayout(); }
+      renderAll();
+      toast(mode === 'pick' ? 'Winner committed — continue chatting!' : 'Judge merged answers into chat!');
+    } catch (e) {
+      toast('Resolve error: ' + e.message);
+    } finally {
+      state.race.merging = false;
+      renderSplit();
+    }
+  }
+
   function renderSplit() {
     const pane = document.getElementById('split-pane');
-    const s = state.sessions.find(x => x.id === state.splitId);
     if (!pane) return;
+    const compose = pane.querySelector('.split-compose');
+    if (state.race.open) {
+      pane.classList.add('race-open');
+      pane.style.display = 'flex';
+      if (compose) compose.style.display = 'none';
+      const head = document.getElementById('split-head');
+      const tl = document.getElementById('split-tl');
+      const hasResults = state.race.results.length > 0;
+      head.innerHTML = `
+        <span><b>⚔ RACE / COUNCIL</b> <span class="muted">(${state.race.drivers.length} drivers)</span></span>
+        <span class="row" style="gap:6px; flex-shrink:0;">
+          ${hasResults ? `
+            <select class="pill" style="font-size:10px;" onchange="state.race.judgeDriver=this.value" title="Judge driver to merge answers">
+              ${RACE_DRIVERS.map(d => `<option value="${d}" ${state.race.judgeDriver === d ? 'selected' : ''}>JUDGE: ${esc(driverLabel(d))}</option>`).join('')}
+            </select>
+            <button class="pill pill-primary" ${state.race.merging ? 'disabled' : ''} onclick="resolveRace('merge')">${state.race.merging ? 'MERGING…' : '⚖ MERGE WITH JUDGE'}</button>
+          ` : ''}
+          <button class="act" onclick="toggleRaceMode(false)" title="Close Race / Council">×</button>
+        </span>`;
+      const chips = RACE_DRIVERS.map(d => {
+        const on = state.race.drivers.includes(d);
+        return `<button class="race-chip ${on ? 'on' : ''}" onclick="toggleRaceDriver('${d}')">${on ? '●' : '○'} ${esc(driverLabel(d))}</button>`;
+      }).join('');
+      let bodyHtml = `
+        <div class="race-bar">
+          <span class="muted" style="font-size:10px;">PICK 2–4:</span>
+          ${chips}
+        </div>
+        <div class="race-bar" style="gap:6px;">
+          <input id="race-prompt-in" style="flex:1; min-width:160px; padding:5px 8px; font-size:11px;" placeholder="Prompt to race across selected drivers (or uses main composer)…" value="${esc(state.race.prompt)}" onkeydown="if(event.key==='Enter'){event.preventDefault();startRace();}" />
+          <button class="pill pill-primary" ${state.race.running ? 'disabled' : ''} onclick="startRace()">${state.race.running ? 'RACING…' : '⚔ RUN RACE'}</button>
+        </div>`;
+      if (state.race.running) {
+        bodyHtml += `<div class="race-grid">${state.race.drivers.map(d => `
+          <div class="race-col">
+            <div class="race-col-head"><strong>${esc(driverLabel(d))}</strong><span class="muted"><span class="live-braille" style="color:var(--primary);">⠋</span> running…</span></div>
+            <div class="race-col-body muted">Waiting for response…</div>
+          </div>`).join('')}</div>`;
+      } else if (hasResults) {
+        bodyHtml += `<div class="race-grid">${state.race.results.map((r, i) => `
+          <div class="race-col">
+            <div class="race-col-head">
+              <strong>${esc(driverLabel(r.driver))}</strong>
+              <span class="muted">${esc(r.model)} · ${(r.duration_ms / 1000).toFixed(1)}s</span>
+            </div>
+            <div class="race-col-body md">${r.error ? `<span style="color:var(--error);">${esc(r.error)}</span>` : renderMd(r.reply_text)}</div>
+            <div class="race-col-foot">
+              <span class="muted">${(r.input_tokens + r.output_tokens).toLocaleString()} tok${r.estimated_usd > 0 ? ' · $' + r.estimated_usd.toFixed(4) : ''}</span>
+              ${r.error ? '' : `<button class="pill pill-primary" onclick="resolveRace('pick', ${i})">★ PICK WINNER</button>`}
+            </div>
+          </div>`).join('')}</div>`;
+      } else {
+        bodyHtml += `<div class="muted" style="padding:20px; text-align:center; font-size:11px;">Choose 2–4 drivers above and press <b>RUN RACE</b>. Compare answers side by side, then pick a winner to continue the chat or ask a judge to merge them.</div>`;
+      }
+      tl.innerHTML = bodyHtml;
+      return;
+    }
+
+    pane.classList.remove('race-open');
+    if (compose) compose.style.display = '';
+    const s = state.sessions.find(x => x.id === state.splitId);
     if (!s || state.splitId === state.activeId) { state.splitId = null; pane.style.display = 'none'; return; }
     pane.style.display = 'flex';
     const busy = s.status === 'thinking' || s.status === 'running';
     document.getElementById('split-head').innerHTML = `
-      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${busy ? '<span class="live-braille" style="color:var(--primary);">â ‹</span>' : 'â—«'} <b>${esc(s.name)}</b> <span class="muted">${esc(DRIVER_LABEL[s.driver] || s.driver)} Â· ${esc(String(s.status).replace(/_/g, ' '))}</span></span>
+      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${busy ? '<span class="live-braille" style="color:var(--primary);">⠋</span>' : '◫'} <b>${esc(s.name)}</b> <span class="muted">${esc(DRIVER_LABEL[s.driver] || s.driver)} · ${esc(String(s.status).replace(/_/g, ' '))}</span></span>
       <span class="row" style="gap:4px; flex-shrink:0;">
-        ${busy ? `<button class="act" onclick="api('/api/sessions/${s.id}/stop', {method:'POST'})" title="Stop this chat">â–  STOP</button>` : ''}
-        <button class="act" onclick="swapSplit()" title="Make this the main chat">â‡„ SWAP</button>
-        <button class="act" onclick="closeSplit()" title="Close split view">Ã—</button>
+        ${busy ? `<button class="act" onclick="api('/api/sessions/${s.id}/stop', {method:'POST'})" title="Stop this chat">■ STOP</button>` : ''}
+        <button class="act" onclick="swapSplit()" title="Make this the main chat">⇄ SWAP</button>
+        <button class="act" onclick="closeSplit()" title="Close split view">×</button>
       </span>`;
     renderSplitBody();
   }

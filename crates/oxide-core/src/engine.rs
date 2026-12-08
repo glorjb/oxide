@@ -3,8 +3,9 @@ use oxide_protocol::{
     ApprovalDecision, ApprovalRequest, AutonomyMode, CreateSessionRequest, DetectedPort,
     DriverKind, ExtensionsCatalog, GateKind, McpServerConfig, MemoryEntry, OxideEvent,
     ImportCandidate, ImportKey, ImportReport, ImportRequest, ProviderSettings, QuotaSnapshot,
-    SendPromptRequest, Session, SessionStatus, SessionUsage,
-    TaskStatus, TaskStep, TimelineEntry, VoiceConfig, Workspace,
+    RaceCandidateResult, RaceRequest, RaceResolveRequest, RaceResponse, SendPromptRequest,
+    Session, SessionStatus, SessionUsage, TaskStatus, TaskStep, TimelineEntry, VoiceConfig,
+    Workspace,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1498,6 +1499,358 @@ impl OxideEngine {
     pub async fn is_pc_control_armed(&self) -> bool {
         self.pc.is_armed()
     }
+
+    /// Run one prompt across 2–4 chosen drivers in parallel without mutating the timeline yet.
+    pub async fn run_race(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        req: RaceRequest,
+    ) -> OxideResult<RaceResponse> {
+        let prompt_text = req.text.trim().to_string();
+        if prompt_text.is_empty() {
+            return Err(OxideError::InvalidInput("race prompt cannot be empty".into()));
+        }
+        if req.drivers.len() < 2 || req.drivers.len() > 4 {
+            return Err(OxideError::InvalidInput(
+                "race requires between 2 and 4 drivers".into(),
+            ));
+        }
+
+        let (repo_path, autonomy, history) = {
+            let sessions = self.sessions.read().await;
+            let sess = sessions
+                .get(&session_id)
+                .ok_or(OxideError::SessionNotFound(session_id))?;
+            let hist = sess
+                .timeline
+                .iter()
+                .filter_map(|entry| match entry {
+                    TimelineEntry::UserPrompt { text, .. } => Some(HistoryMessage {
+                        role: "user".into(),
+                        content: text.clone(),
+                    }),
+                    TimelineEntry::AssistantMessage { text, .. } => Some(HistoryMessage {
+                        role: "assistant".into(),
+                        content: text.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (sess.repo_path.clone(), sess.autonomy, hist)
+        };
+
+        let memory_entries = self.store.list_memory(Some(&repo_path)).unwrap_or_default();
+        let memory_context: String = memory_entries
+            .into_iter()
+            .take(12)
+            .map(|m| format!("{} = {}", m.key, m.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let provider_cfg = self.get_provider_settings();
+        let quotas = if req.drivers.contains(&DriverKind::Auto) {
+            Some(self.get_quotas().await)
+        } else {
+            None
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, raw_driver) in req.drivers.iter().enumerate() {
+            let resolved_driver = if *raw_driver == DriverKind::Auto {
+                quotas
+                    .as_deref()
+                    .and_then(|q| {
+                        pick_auto_candidates(&provider_cfg.auto_fallback_order, q)
+                            .into_iter()
+                            .next()
+                    })
+                    .unwrap_or(DriverKind::ClaudeCli)
+            } else {
+                raw_driver.clone()
+            };
+            let requested_model = req
+                .models
+                .get(idx)
+                .and_then(|m| m.as_deref())
+                .filter(|m| !m.trim().is_empty() && *m != "default" && *m != "auto")
+                .map(str::to_string);
+            let effective_model = requested_model
+                .clone()
+                .unwrap_or_else(|| default_model_for(&resolved_driver));
+
+            let cfg_clone = provider_cfg.clone();
+            let prompt_clone = prompt_text.clone();
+            let history_clone = history.clone();
+            let repo_clone = repo_path.clone();
+            let mem_clone = memory_context.clone();
+            let browser = self.browser();
+            let pc = self.pc();
+            let mcp = self.mcp_access(session_id);
+
+            join_set.spawn(async move {
+                let started = std::time::Instant::now();
+                let driver = build_driver(&resolved_driver, &cfg_clone, Some(&effective_model));
+                let res = driver
+                    .execute(
+                        DriverRequest {
+                            prompt: prompt_clone,
+                            history: history_clone,
+                            model: effective_model.clone(),
+                            repo_path: repo_clone,
+                            memory_context: mem_clone,
+                            system_rules: None,
+                            cli_session_id: None,
+                            autonomy,
+                            gate_checker: None,
+                            browser: Some(browser),
+                            pc: Some(pc),
+                            mcp,
+                        },
+                        None,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let out = match res {
+                    Ok(resp) => RaceCandidateResult {
+                        driver: resolved_driver,
+                        model: effective_model,
+                        reply_text: resp.reply_text,
+                        duration_ms,
+                        input_tokens: resp.input_tokens,
+                        output_tokens: resp.output_tokens,
+                        estimated_usd: resp.estimated_usd,
+                        error: None,
+                    },
+                    Err(e) => RaceCandidateResult {
+                        driver: resolved_driver,
+                        model: effective_model,
+                        reply_text: String::new(),
+                        duration_ms,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        estimated_usd: 0.0,
+                        error: Some(e.to_string()),
+                    },
+                };
+                (idx, out)
+            });
+        }
+
+        let mut indexed = Vec::with_capacity(req.drivers.len());
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(pair) = joined {
+                indexed.push(pair);
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let results = indexed.into_iter().map(|(_, r)| r).collect();
+
+        Ok(RaceResponse {
+            race_id: Uuid::new_v4(),
+            prompt: prompt_text,
+            results,
+        })
+    }
+
+    /// Commit a race outcome into the session timeline — either by picking one winning
+    /// candidate or by asking a judge driver/model to merge the candidates.
+    pub async fn resolve_race(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        req: RaceResolveRequest,
+    ) -> OxideResult<Session> {
+        if req.results.is_empty() {
+            return Err(OxideError::InvalidInput(
+                "race resolve requires at least one candidate result".into(),
+            ));
+        }
+        let mode = req.mode.trim().to_lowercase();
+        if mode != "pick" && mode != "merge" {
+            return Err(OxideError::InvalidInput(
+                "race resolve mode must be 'pick' or 'merge'".into(),
+            ));
+        }
+
+        let (repo_path, autonomy, default_driver) = {
+            let sessions = self.sessions.read().await;
+            let sess = sessions
+                .get(&session_id)
+                .ok_or(OxideError::SessionNotFound(session_id))?;
+            (sess.repo_path.clone(), sess.autonomy, sess.driver.clone())
+        };
+
+        let (final_text, final_driver, final_model, in_tok, out_tok, est_usd, tool_note) =
+            if mode == "pick" {
+                let idx = req.winner_index.unwrap_or(0);
+                let winner = req.results.get(idx).ok_or_else(|| {
+                    OxideError::InvalidInput(format!("invalid winner_index {idx}"))
+                })?;
+                if let Some(err) = &winner.error {
+                    return Err(OxideError::InvalidInput(format!(
+                        "cannot pick errored candidate: {err}"
+                    )));
+                }
+                let peers: Vec<String> = req
+                    .results
+                    .iter()
+                    .map(|r| r.driver.display_name().to_string())
+                    .collect();
+                (
+                    winner.reply_text.clone(),
+                    winner.driver.clone(),
+                    winner.model.clone(),
+                    winner.input_tokens,
+                    winner.output_tokens,
+                    winner.estimated_usd,
+                    format!(
+                        "Picked {} ({}) from race [{}]",
+                        winner.driver.display_name(),
+                        winner.model,
+                        peers.join(" vs ")
+                    ),
+                )
+            } else {
+                let valid: Vec<&RaceCandidateResult> = req
+                    .results
+                    .iter()
+                    .filter(|r| r.error.is_none() && !r.reply_text.trim().is_empty())
+                    .collect();
+                if valid.is_empty() {
+                    return Err(OxideError::InvalidInput(
+                        "no successful race candidates to merge".into(),
+                    ));
+                }
+                let judge_driver = req.judge_driver.clone().unwrap_or_else(|| {
+                    if default_driver == DriverKind::Auto {
+                        valid[0].driver.clone()
+                    } else {
+                        default_driver
+                    }
+                });
+                let judge_model = req
+                    .judge_model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty() && *m != "default" && *m != "auto")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_model_for(&judge_driver));
+
+                let mut judge_prompt = format!(
+                    "You are acting as a council judge. Synthesize the best, most accurate unified answer to the user's prompt by combining the strongest insights from the candidate responses below and resolving any disagreements.\n\n## User Prompt\n{}\n",
+                    req.prompt
+                );
+                for (i, cand) in valid.iter().enumerate() {
+                    judge_prompt.push_str(&format!(
+                        "\n## Candidate {} — {} ({})\n{}\n",
+                        i + 1,
+                        cand.driver.display_name(),
+                        cand.model,
+                        cand.reply_text
+                    ));
+                }
+
+                let provider_cfg = self.get_provider_settings();
+                let driver = build_driver(&judge_driver, &provider_cfg, Some(&judge_model));
+                let resp = driver
+                    .execute(
+                        DriverRequest {
+                            prompt: judge_prompt,
+                            history: vec![],
+                            model: judge_model.clone(),
+                            repo_path: repo_path.clone(),
+                            memory_context: String::new(),
+                            system_rules: None,
+                            cli_session_id: None,
+                            autonomy,
+                            gate_checker: None,
+                            browser: Some(self.browser()),
+                            pc: Some(self.pc()),
+                            mcp: self.mcp_access(session_id),
+                        },
+                        None,
+                        CancellationToken::new(),
+                    )
+                    .await?;
+                let peers: Vec<String> = valid
+                    .iter()
+                    .map(|r| r.driver.display_name().to_string())
+                    .collect();
+                (
+                    resp.reply_text,
+                    judge_driver.clone(),
+                    judge_model.clone(),
+                    resp.input_tokens,
+                    resp.output_tokens,
+                    resp.estimated_usd,
+                    format!(
+                        "Merged {} answers [{}] using judge {} ({})",
+                        valid.len(),
+                        peers.join(", "),
+                        judge_driver.display_name(),
+                        judge_model
+                    ),
+                )
+            };
+
+        let mut sessions = self.sessions.write().await;
+        let sess = sessions
+            .get_mut(&session_id)
+            .ok_or(OxideError::SessionNotFound(session_id))?;
+
+        let turn = sess
+            .timeline
+            .iter()
+            .filter(|e| matches!(e, TimelineEntry::UserPrompt { .. }))
+            .count() as u32
+            + 1;
+
+        sess.timeline.push(TimelineEntry::UserPrompt {
+            id: Uuid::new_v4(),
+            turn,
+            text: req.prompt.clone(),
+            attachments: vec![],
+            created_at: Utc::now(),
+        });
+        sess.timeline.push(TimelineEntry::ToolCall {
+            id: Uuid::new_v4(),
+            tool_name: if mode == "pick" {
+                "race_winner".into()
+            } else {
+                "council_merge".into()
+            },
+            detail: tool_note,
+            output: String::new(),
+            duration_ms: 0,
+            ok: true,
+            created_at: Utc::now(),
+        });
+        sess.timeline.push(TimelineEntry::AssistantMessage {
+            id: Uuid::new_v4(),
+            turn,
+            text: final_text,
+            checkpoint_id: None,
+            created_at: Utc::now(),
+            driver: Some(final_driver.clone()),
+            model: Some(final_model.clone()),
+        });
+
+        sess.driver = final_driver;
+        sess.model = final_model;
+        sess.cli_session_id = None;
+        sess.status = SessionStatus::ReadyToReview;
+        sess.usage.input_tokens += in_tok;
+        sess.usage.output_tokens += out_tok;
+        sess.usage.estimated_usd += est_usd;
+        sess.updated_at = Utc::now();
+
+        let updated = sess.clone();
+        drop(sessions);
+
+        self.store.save_session(&updated)?;
+        self.emit(OxideEvent::SessionUpdated {
+            session: updated.clone(),
+        });
+        Ok(updated)
+    }
 }
 
 fn build_driver(
@@ -1851,5 +2204,100 @@ mod tests {
 
         // Pin toggles.
         assert!(engine.toggle_pin(sess.id).await.expect("pin").pinned);
+    }
+
+    #[tokio::test]
+    async fn race_runs_in_parallel_and_resolves_by_pick_and_judge_merge() {
+        let store = OxideStore::open_in_memory().expect("store");
+        let engine = OxideEngine::new(store, None).expect("engine");
+
+        let sess = engine
+            .create_session(CreateSessionRequest {
+                name: Some("race-test".into()),
+                repo_path: std::env::temp_dir().display().to_string(),
+                driver: DriverKind::Mock,
+                model: None,
+                autonomy: Some(AutonomyMode::Ask),
+                isolate_worktree: Some(false),
+            })
+            .await
+            .expect("create session");
+
+        // Reject fewer than 2 drivers.
+        let bad = engine
+            .run_race(
+                sess.id,
+                RaceRequest {
+                    text: "Compare approaches".into(),
+                    drivers: vec![DriverKind::Mock],
+                    models: vec![],
+                },
+            )
+            .await;
+        assert!(bad.is_err());
+
+        // Run 3 parallel candidates.
+        let race = engine
+            .run_race(
+                sess.id,
+                RaceRequest {
+                    text: "Design a lock-free ring buffer".into(),
+                    drivers: vec![DriverKind::Mock, DriverKind::Mock, DriverKind::Mock],
+                    models: vec![
+                        Some("sim-a".into()),
+                        Some("sim-b".into()),
+                        Some("sim-c".into()),
+                    ],
+                },
+            )
+            .await
+            .expect("race");
+        assert_eq!(race.results.len(), 3);
+        assert_eq!(race.results[0].model, "sim-a");
+        assert_eq!(race.results[1].model, "sim-b");
+        assert_eq!(race.results[2].model, "sim-c");
+        assert!(race.results.iter().all(|r| r.error.is_none() && !r.reply_text.is_empty()));
+
+        // Pick winner #1 -> commits UserPrompt + race_winner ToolCall + AssistantMessage.
+        let picked = engine
+            .resolve_race(
+                sess.id,
+                RaceResolveRequest {
+                    prompt: race.prompt.clone(),
+                    mode: "pick".into(),
+                    winner_index: Some(1),
+                    judge_driver: None,
+                    judge_model: None,
+                    results: race.results.clone(),
+                },
+            )
+            .await
+            .expect("pick winner");
+        assert_eq!(picked.model, "sim-b");
+        assert!(picked.timeline.iter().any(|e| matches!(
+            e,
+            TimelineEntry::ToolCall { tool_name, .. } if tool_name == "race_winner"
+        )));
+
+        // Judge merge -> commits UserPrompt + council_merge ToolCall + merged AssistantMessage.
+        let merged = engine
+            .resolve_race(
+                sess.id,
+                RaceResolveRequest {
+                    prompt: race.prompt,
+                    mode: "merge".into(),
+                    winner_index: None,
+                    judge_driver: Some(DriverKind::Mock),
+                    judge_model: Some("judge-sim".into()),
+                    results: race.results,
+                },
+            )
+            .await
+            .expect("judge merge");
+        assert_eq!(merged.model, "judge-sim");
+        assert!(merged.timeline.iter().any(|e| matches!(
+            e,
+            TimelineEntry::ToolCall { tool_name, .. } if tool_name == "council_merge"
+        )));
     }
 }
