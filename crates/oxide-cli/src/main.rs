@@ -9,6 +9,10 @@ struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:4096")]
     daemon: String,
 
+    /// API token (defaults to $OXIDE_TOKEN, then ~/.oxide/daemon.token written by the daemon)
+    #[arg(long, env = "OXIDE_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -49,10 +53,37 @@ fn parse_driver(s: &str) -> DriverKind {
     }
 }
 
+fn oxide_home() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("OXIDE_HOME") {
+        return custom.into();
+    }
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(|h| std::path::PathBuf::from(h).join(".oxide"))
+        .unwrap_or_else(|_| ".oxide".into())
+}
+
+fn resolve_token(explicit: Option<String>) -> Result<String> {
+    if let Some(t) = explicit.filter(|t| !t.trim().is_empty()) {
+        return Ok(t.trim().to_string());
+    }
+    let path = oxide_home().join("daemon.token");
+    let t = std::fs::read_to_string(&path).map_err(|e| {
+        anyhow::anyhow!("no daemon token at {} ({e}); is OXIDE running?", path.display())
+    })?;
+    Ok(t.trim().to_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let client = reqwest::Client::new();
+    let token = resolve_token(cli.token.clone())?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {token}").parse()?,
+    );
+    let client = reqwest::Client::builder().default_headers(headers).build()?;
     let base = cli.daemon.trim_end_matches('/');
 
     match cli.command {

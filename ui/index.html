@@ -407,11 +407,15 @@
     voice: null,
     extensions: null,
     pcArmed: false,
-    browserUrl: 'http://localhost:4096/api/health'
+    browserUrl: 'about:blank'
   };
 
+  // Per-launch API token, injected by the daemon into this page (see oxide-daemon/src/auth.rs).
+  const OXIDE_TOKEN = document.querySelector('meta[name="oxide-token"]')?.content || '';
+
   async function api(path, opts = {}) {
-    const res = await fetch(API + path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+    const headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + OXIDE_TOKEN, ...(opts.headers || {}) };
+    const res = await fetch(API + path, { ...opts, headers });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: res.statusText }));
       throw new Error(err.error || res.statusText);
@@ -466,7 +470,7 @@
 
   function connectWs() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(OXIDE_TOKEN)}`);
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
       if (msg.event === 'session_created' || msg.event === 'session_updated') {

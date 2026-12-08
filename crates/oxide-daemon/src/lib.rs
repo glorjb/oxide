@@ -16,13 +16,18 @@ use oxide_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::services::ServeDir;
 use uuid::Uuid;
+
+pub mod auth;
+pub use auth::AuthConfig;
 
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<OxideEngine>,
     pub started_at: Instant,
+    pub auth: AuthConfig,
+    pub ui_dir: PathBuf,
 }
 
 struct ApiError(OxideError);
@@ -91,7 +96,9 @@ struct FsEntry {
     size_bytes: u64,
 }
 
-pub fn build_router(state: AppState, ui_dir: PathBuf) -> Router {
+pub fn build_router(state: AppState) -> Router {
+    let ui_dir = state.ui_dir.clone();
+    let auth = state.auth.clone();
     let api = Router::new()
         .route("/health", get(health))
         .route("/sessions", get(list_sessions).post(create_session))
@@ -132,9 +139,40 @@ pub fn build_router(state: AppState, ui_dir: PathBuf) -> Router {
     Router::new()
         .nest("/api", api)
         .route("/ws", get(ws_handler))
-        .fallback_service(ServeDir::new(ui_dir).append_index_html_on_directories(true))
-        .layer(CorsLayer::permissive())
+        .route("/", get(serve_index))
+        .route("/index.html", get(serve_index))
+        .fallback_service(ServeDir::new(ui_dir))
+        .layer(axum::middleware::from_fn_with_state(auth, auth::guard))
         .with_state(state)
+}
+
+/// Serves the UI shell with the per-launch API token injected as a `<meta>` tag.
+/// Only same-origin loopback pages can read it: the auth guard refuses foreign
+/// `Host`/`Origin` headers and no CORS headers are ever sent.
+async fn serve_index(State(st): State<AppState>) -> Response {
+    let path = st.ui_dir.join("index.html");
+    match tokio::fs::read_to_string(&path).await {
+        Ok(html) => {
+            let meta = format!(
+                "<meta name=\"oxide-token\" content=\"{}\">",
+                st.auth.token()
+            );
+            let html = html.replacen("<head>", &format!("<head>\n  {meta}"), 1);
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                ],
+                html,
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            format!("OXIDE UI not found at {}: {e}", path.display()),
+        )
+            .into_response(),
+    }
 }
 
 /// Starts the OXIDE daemon server on `addr` and returns the bound `SocketAddr` + server task handle.
@@ -145,13 +183,18 @@ pub async fn spawn_daemon(
     let home = default_oxide_home();
     let db_path = home.join("oxide.db");
     let store = OxideStore::open_file(&db_path)?;
-    let engine = OxideEngine::new(store, Some(home))?;
+    let engine = OxideEngine::new(store, Some(home.clone()))?;
+
+    let auth = AuthConfig::generate();
+    auth.persist(&home.join("daemon.token"))?;
 
     let state = AppState {
         engine,
         started_at: Instant::now(),
+        auth,
+        ui_dir,
     };
-    let app = build_router(state, ui_dir);
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
 
@@ -666,6 +709,92 @@ mod tests {
     use super::*;
     use oxide_protocol::DriverKind;
 
+    const TEST_TOKEN: &str = "test-token-0123456789";
+
+    async fn spawn_test_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let store = OxideStore::open_in_memory().expect("in-memory store");
+        let engine = OxideEngine::new(store, None).expect("engine");
+        let app = build_router(AppState {
+            engine,
+            started_at: Instant::now(),
+            auth: AuthConfig::new(TEST_TOKEN),
+            ui_dir: PathBuf::from("ui"),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn api_rejects_missing_token_foreign_origin_and_foreign_host() {
+        let (addr, server) = spawn_test_server().await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // No token at all -> 401, and the shell endpoint never runs.
+        let r = client
+            .post(format!("{base}/api/shell/run"))
+            .json(&serde_json::json!({ "command": "echo pwned" }))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong token -> 401.
+        let r = client
+            .get(format!("{base}/api/health"))
+            .bearer_auth("nope")
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid token but a foreign Origin (a web page) -> 403.
+        let r = client
+            .get(format!("{base}/api/health"))
+            .bearer_auth(TEST_TOKEN)
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // DNS-rebinding style Host header -> 403 even for the UI shell.
+        let r = client
+            .get(format!("{base}/"))
+            .header("Host", "evil.example")
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // WebSocket upgrade without token -> 401.
+        let r = client
+            .get(format!("{base}/ws"))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Same-origin request with a valid token works; no CORS header is ever emitted.
+        let r = client
+            .get(format!("{base}/api/health"))
+            .bearer_auth(TEST_TOKEN)
+            .header("Origin", format!("http://{addr}"))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(r.headers().get("access-control-allow-origin").is_none());
+
+        server.abort();
+    }
+
     #[tokio::test]
     async fn end_to_end_daemon_http_api_smoke_test() {
         let store = OxideStore::open_in_memory().expect("in-memory store");
@@ -673,8 +802,10 @@ mod tests {
         let state = AppState {
             engine,
             started_at: Instant::now(),
+            auth: AuthConfig::new(TEST_TOKEN),
+            ui_dir: PathBuf::from("ui"),
         };
-        let app = build_router(state, PathBuf::from("ui"));
+        let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -683,7 +814,15 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = reqwest::Client::new();
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {TEST_TOKEN}").parse().expect("hdr"),
+        );
+        let client = reqwest::Client::builder()
+            .default_headers(hdrs)
+            .build()
+            .expect("client");
         let base = format!("http://{addr}");
 
         // 1. Health
