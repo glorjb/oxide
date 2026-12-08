@@ -325,6 +325,16 @@ fn reject(status: StatusCode, msg: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
+/// What the remote listener serves without a token: the phone page (`/` redirects to it).
+/// It holds no secrets; the device token lives on the phone.
+pub fn is_phone_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("..") || lower.contains('\\') || lower.contains("%2e") || lower.contains("%5c") || lower.contains("%2f") {
+        return false;
+    }
+    path == "/" || path == "/index.html" || path == "/phone" || path.starts_with("/phone/")
+}
+
 pub async fn guard(State(auth): State<AuthConfig>, mut req: Request, next: Next) -> Response {
     let headers = req.headers();
 
@@ -350,7 +360,7 @@ pub async fn guard(State(auth): State<AuthConfig>, mut req: Request, next: Next)
 
     let path = req.uri().path().to_string();
     let protected = path == "/ws" || path.starts_with("/api/") || path == "/api";
-    if auth.remote && !protected {
+    if auth.remote && !protected && !is_phone_path(&path) {
         return reject(StatusCode::NOT_FOUND, "OXIDE remote API. Pair this device in OXIDE → Settings → DEVICES.");
     }
     // The MCP endpoint for CLI drivers (loopback only, see above): each chat has its own
@@ -455,6 +465,18 @@ mod tests {
         assert!(devices.revoke(dev.id));
         assert_eq!(devices.find(&token), None);
         assert!(!devices.revoke(dev.id));
+    }
+
+    #[test]
+    fn phone_paths() {
+        assert!(is_phone_path("/"));
+        assert!(is_phone_path("/phone/"));
+        assert!(is_phone_path("/phone/app.js"));
+        assert!(!is_phone_path("/js/core.js"));
+        assert!(!is_phone_path("/phone/../js/core.js"));
+        assert!(!is_phone_path("/phone/%2e%2e/js/core.js"));
+        assert!(!is_phone_path("/phone/..%5cjs"));
+        assert!(!is_phone_path("/phonebook"));
     }
 
     #[test]

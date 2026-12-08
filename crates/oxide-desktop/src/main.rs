@@ -19,6 +19,8 @@ enum UserEvent {
     /// The window's × button: hide to the tray, agents keep running.
     Close,
     Notify { title: String, body: String },
+    /// Page zoom from Settings → GENERAL → UI SIZE.
+    Zoom(f64),
     TrayToggle,
     Menu(tray_icon::menu::MenuId),
 }
@@ -143,6 +145,12 @@ fn main() -> anyhow::Result<()> {
                 "win:min" => Some(UserEvent::Minimize),
                 "win:max" => Some(UserEvent::ToggleMaximize),
                 "win:close" => Some(UserEvent::Close),
+                // `zoom:1.15` from Settings → UI SIZE.
+                _ if msg.starts_with("zoom:") => msg["zoom:".len()..]
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|z| z.is_finite())
+                    .map(|z| UserEvent::Zoom(z.clamp(0.8, 1.6))),
                 // `notify:{"title":"…","body":"…"}` from the page when the window isn't in front.
                 _ => msg.strip_prefix("notify:").and_then(|json| {
                     let v: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -172,6 +180,9 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(UserEvent::Minimize) => {
                 window.set_minimized(true);
+            }
+            Event::UserEvent(UserEvent::Zoom(z)) => {
+                let _ = webview.zoom(z);
             }
             Event::UserEvent(UserEvent::ToggleMaximize) => {
                 window.set_maximized(!window.is_maximized());

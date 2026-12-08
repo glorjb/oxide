@@ -99,6 +99,12 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Implemented `WhisperCppStt` (`SttProvider` for `VoiceBackendKind::LocalWhisper`) and `PiperTts` (`TtsProvider` for `VoiceBackendKind::LocalPiper`) in `oxide-core::voice` using on-demand subprocess execution with automatic temp-file cleanup so **0 MB RAM** is used when idle and no heavy ML crates are linked.
 - Added `GET /api/voice/status`, `POST /api/voice/stt`, and `POST /api/voice/tts` in `oxide-daemon` plus `LOCAL_PIPER` option in Settings → `03 / VOICE`.
 
+## ✅ Chunk I — Phone web app over Tailscale
+- `ui/phone/`: installable web app (manifest, icons, offline shell) served by the remote listener at `/phone/`. Pair by scanning the QR code with the phone camera; chats, live streaming replies, approve/deny gates, new chats, STOP, HALT PC, and an offline outbox that sends once the PC is back. NORMAL / BIG / HUGE size.
+- Tailscale mode gets a real `*.ts.net` certificate through `tailscale cert`, renewed daily and swapped in place; falls back to the self-signed one with a note explaining what to turn on.
+- The QR code is now a link (`/phone/#pair=…`); the code stays in the URL fragment.
+- Desktop: Settings → GENERAL → **UI SIZE** (NORMAL / BIG / HUGE) zooms the window through WebView2 and makes the UI chunkier.
+
 ---
 
 ## How the APK can work while the PC is off

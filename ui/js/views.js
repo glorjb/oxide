@@ -1260,6 +1260,12 @@
         <h3 style="margin-bottom:12px;">06 / GENERAL, DEFAULTS & INTERFACE</h3>
         <div class="box surface" style="padding:14px; display:flex; flex-direction:column; gap:12px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div><strong>UI Size</strong><div class="muted" style="font-size:11px;">Bigger and chunkier: zooms the whole window, with thicker lines and bolder type</div></div>
+            <div class="row" style="gap:4px;">
+              ${[['normal', 'NORMAL'], ['big', 'BIG'], ['huge', 'HUGE']].map(([k, v]) => `<button class="pill ${state.uiSize === k ? 'pill-primary' : ''}" onclick="setUiSize('${k}')">${v}</button>`).join('')}
+            </div>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center; padding-top:10px; border-top:1px var(--border-style) var(--border);">
             <div><strong>UI Font Size</strong><div class="muted" style="font-size:11px;">Adjust density across timeline & inspectors</div></div>
             <div class="row" style="gap:4px;">
               ${[12, 13, 14, 15].map(px => `<button class="pill ${state.fontSize === px ? 'pill-primary' : ''}" onclick="setFontSize(${px})">${px}px</button>`).join('')}

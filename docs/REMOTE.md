@@ -1,8 +1,9 @@
 # OXIDE remote protocol, v1
 
-This is what a phone app or a web client talks to. Neither client exists yet; the daemon
-side is complete and tested. Every type comes from `oxide-protocol`, so a client can reuse
-them directly (Rust/Kotlin via JSON).
+This is what a phone talks to. The first client is the **phone web app** in `ui/phone/`,
+served by the remote listener at `/phone/` and installable to the home screen. A native app
+can use the same protocol later. Every type comes from `oxide-protocol`, so a client can
+reuse them directly (Rust/Kotlin via JSON).
 
 ## 1. Reaching the PC
 
@@ -16,27 +17,49 @@ Settings → **07 / DEVICES & REMOTE** picks one mode:
 
 The remote listener (default port **4100**) is separate from the local UI's port and:
 
-- speaks **HTTPS only**, with a self-signed certificate created once in
-  `~/.oxide/remote/cert.der`. Clients **pin its SHA-256 fingerprint** (from the QR code)
-  instead of trusting a certificate authority;
-- serves `/api/*` and `/ws` only. It never serves the UI page, which carries the owner token;
+- speaks **HTTPS only**. In TAILSCALE mode it asks Tailscale for a real Let's Encrypt
+  certificate for the PC's `*.ts.net` name (`tailscale cert`, files in
+  `~/.oxide/remote/tailscale/`), checks for renewal daily and swaps it in place, so phone
+  browsers trust it with no warning. That needs **MagicDNS** and **HTTPS Certificates**
+  turned on in the Tailscale admin console (DNS page). Otherwise, and in LAN mode, it uses
+  a self-signed certificate created once in `~/.oxide/remote/cert.der`: apps **pin its
+  SHA-256 fingerprint** (from the QR code) and browsers warn once. `GET /api/remote` reports
+  which one is in use (`status.cert`: `tailscale` or `self_signed`) and why (`status.note`);
+- serves `/api/*`, `/ws` and the phone page (`/phone/…`; `/` redirects there). It never
+  serves the desktop UI page, which carries the owner token;
 - accepts **device tokens only**. The owner token (local UI, `ox` CLI) is refused there.
 
 ## 2. Pairing
 
-1. The owner clicks **+ CHAT ONLY** or **+ FULL ACCESS**. The PC shows a QR code containing:
+1. The owner clicks **+ CHAT ONLY** or **+ FULL ACCESS**. When remote access is on, the QR
+   code is a link the phone's camera opens directly:
+
+   ```text
+   https://my-pc.tailnet.ts.net:4100/phone/#pair=NX69E5D9UG&scope=chat&fp=<sha-256>
+   ```
+
+   The code rides in the `#fragment`, which the browser never sends to a server; the phone
+   page reads it, pairs, and removes it from the address bar. `POST /api/devices/pair` also
+   returns the same details as JSON (`payload`), for apps:
 
    ```json
    {
      "v": 1,
      "app": "oxide",
-     "urls": ["https://my-pc.tailnet.ts.net:4100", "https://100.101.102.103:4100"],
+     "urls": ["https://my-pc.tailnet.ts.net:4100"],
      "fp": "<sha-256 of the certificate, 64 hex chars>",
+     "trusted": true,
      "code": "NX69E5D9UG",
      "scope": "chat",
-     "expires_at": 1796706480000
+     "expires_at": 1796706480000,
+     "pair_url": "https://my-pc.tailnet.ts.net:4100/phone/#pair=NX69E5D9UG&scope=chat&fp=…"
    }
    ```
+
+   With the Tailscale certificate (`trusted: true`) only the `*.ts.net` address is listed,
+   because the certificate names the PC, not its `100.x` address, and apps should trust it
+   normally rather than pin it (it changes on renewal). When remote access is off, the QR
+   code holds this JSON instead of a link.
 
    The code is 10 characters from `23456789ABCDEFGHJKMNPQRSTUVWXYZ` (shown as `NX69E-5D9UG`
    for typing), works **once**, and expires after **5 minutes**. Ten wrong codes in a minute

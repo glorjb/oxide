@@ -190,6 +190,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/{session}", post(mcp::post).get(mcp::get))
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        // The phone web app. Its own folder, so `/phone/...` can never reach the desktop UI.
+        .nest_service("/phone", ServeDir::new(ui_dir.join("phone")))
         .fallback_service(ServeDir::new(ui_dir))
         .layer(axum::middleware::from_fn_with_state(auth, auth::guard))
         .with_state(state)
@@ -199,6 +201,10 @@ pub fn build_router(state: AppState) -> Router {
 /// Only same-origin loopback pages can read it: the auth guard refuses foreign
 /// `Host`/`Origin` headers and no CORS headers are ever sent.
 async fn serve_index(State(st): State<AppState>) -> Response {
+    // The remote listener must never hand out this page: it carries the owner token.
+    if st.auth.is_remote() {
+        return axum::response::Redirect::temporary("/phone/").into_response();
+    }
     let path = st.ui_dir.join("index.html");
     match tokio::fs::read_to_string(&path).await {
         Ok(html) => {
@@ -1711,7 +1717,18 @@ mod tests {
 
         // The remote listener never takes the owner token and never serves the UI page.
         assert_eq!(get(&remote, "/api/sessions", TEST_TOKEN).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(c.get(format!("{remote}/")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        // `/` sends a browser to the phone page instead, and nothing else outside `/phone/` is served.
+        let no_redirect = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        for path in ["/", "/index.html"] {
+            let r = no_redirect.get(format!("{remote}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::TEMPORARY_REDIRECT, "{path}");
+            assert_eq!(r.headers()[axum::http::header::LOCATION], "/phone/");
+            assert!(!r.text().await.unwrap().contains(TEST_TOKEN), "{path} must not carry the owner token");
+        }
+        for path in ["/js/core.js", "/mcp/x", "/css/base.css"] {
+            let r = no_redirect.get(format!("{remote}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        }
 
         // Outbox: the same message id is delivered once; the event shows up in the sync log.
         let session: serde_json::Value = c.post(format!("{local}/api/sessions")).bearer_auth(TEST_TOKEN)

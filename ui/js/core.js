@@ -84,6 +84,7 @@
     settingsOpen: false,
     settingsTab: 'api',
     fontSize: savedPrefs.fontSize || 13,
+    uiSize: savedPrefs.uiSize || 'normal',
     defaultAutonomy: savedPrefs.defaultAutonomy || 'ask',
     autoWorktree: savedPrefs.autoWorktree ?? true,
     chime: savedPrefs.chime ?? true,
@@ -188,6 +189,7 @@
     applyLayout();
     setupComposer();
     document.documentElement.style.fontSize = state.fontSize + 'px';
+    applyUiSize();
     if (!window.ipc) {
       const wc = document.getElementById('win-controls');
       if (wc) wc.style.display = 'none';
@@ -699,8 +701,12 @@
             : st.running ? `<span style="color:var(--success);">● Listening (HTTPS)</span> ${st.urls.map(u => `<code>${esc(u)}</code>`).join(' ')}`
             : '<span class="muted">○ Not listening</span>'}
         </div>
-        ${st.fingerprint ? `<div class="muted mono" style="font-size:10px; margin-top:6px; word-break:break-all;">Certificate fingerprint (devices pin this): ${esc(st.fingerprint.match(/.{1,8}/g).join(' '))}</div>` : ''}
-        <div class="muted" style="font-size:10px; margin-top:6px;">The remote address serves the API only, over TLS, to paired devices. It never serves this page or its owner token.</div>
+        ${st.running ? `<div style="font-size:11px; margin-top:6px;">${st.cert === 'tailscale'
+            ? '<span style="color:var(--success);">🔒 Trusted Tailscale certificate</span> <span class="muted">· phones open it with no warning</span>'
+            : '<span style="color:var(--warning);">⚠ OXIDE’s own certificate</span> <span class="muted">· a phone browser warns once</span>'}</div>` : ''}
+        ${st.note ? `<div class="muted" style="font-size:11px; margin-top:6px;">${esc(st.note)}</div>` : ''}
+        ${st.fingerprint && st.cert !== 'tailscale' ? `<div class="muted mono" style="font-size:10px; margin-top:6px; word-break:break-all;">Certificate fingerprint (apps pin this): ${esc(st.fingerprint.match(/.{1,8}/g).join(' '))}</div>` : ''}
+        <div class="muted" style="font-size:10px; margin-top:6px;">The remote address serves the phone page and the API, over HTTPS, to paired devices. It never serves this page or its owner token.</div>
       </div>
 
       <div class="box" style="padding:12px; margin-bottom:14px;">
@@ -715,7 +721,7 @@
           <div class="pair-box" style="margin-top:12px;">
             <div class="qr">${o.qr_svg.replace(/<\?xml[^>]*>/, '')}</div>
             <div>
-              <div class="muted" style="font-size:11px;">Scan with the OXIDE app, or type the code:</div>
+              <div class="muted" style="font-size:11px;">Scan with your phone's camera to open OXIDE and pair, or type the code on the phone page${st.urls?.[0] ? ` (<code>${esc(st.urls[0])}/phone/</code>)` : ''}:</div>
               <div class="pair-code" style="margin:6px 0;">${esc(o.code.slice(0, 5))}-${esc(o.code.slice(5))}</div>
               <div class="muted" style="font-size:11px;">${o.scope === 'chat' ? 'Chat-only access' : 'Full access'} · works once · <span id="pair-left">expires in 5:00</span></div>
               ${!st.running ? '<div style="font-size:11px; margin-top:8px; color:var(--warning);">Remote access is off, so the code has no address in it. Turn on TAILSCALE or LAN first for a phone.</div>' : ''}
@@ -888,6 +894,7 @@
         schemes: state.schemes,
         backdropMode: state.backdropMode,
         fontSize: state.fontSize,
+        uiSize: state.uiSize,
         defaultAutonomy: state.defaultAutonomy,
         autoWorktree: state.autoWorktree,
         chime: state.chime,
@@ -925,6 +932,22 @@
       renderSettings();
       toast('Saved API Keys & Model Overrides');
     } catch (e) { toast('Save error: ' + e.message); }
+  }
+
+  /* UI SIZE: BIG and HUGE zoom the whole window (WebView2 page zoom, so the layout reflows)
+     and make it chunkier: thicker lines, heavier type, bigger click targets. */
+  const UI_SIZES = { normal: 1, big: 1.15, huge: 1.3 };
+  function applyUiSize() {
+    const size = UI_SIZES[state.uiSize] ? state.uiSize : 'normal';
+    document.documentElement.dataset.uiSize = size;
+    // In oxide.exe this is WebView2's page zoom. In a plain browser, Ctrl + / - does the zooming.
+    if (window.ipc) window.ipc.postMessage('zoom:' + UI_SIZES[size]);
+  }
+  function setUiSize(size) {
+    state.uiSize = size;
+    applyUiSize();
+    persistPrefs();
+    renderSettings();
   }
 
   function setFontSize(px) {

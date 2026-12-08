@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#141413">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>OXIDE</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="bar">
+    <button class="icon-btn" id="back-btn" hidden aria-label="Back to chats">‹</button>
+    <div class="brand" id="title"><span class="logo" aria-hidden="true"></span><span>OXIDE</span></div>
+    <span class="conn" id="conn" title="Connection to your PC" aria-live="polite"></span>
+    <button class="halt" id="halt-btn" hidden title="Stop all PC control now">■ HALT</button>
+    <button class="icon-btn" id="menu-btn" hidden aria-label="Menu">⋯</button>
+  </header>
+  <main id="view" aria-live="polite"></main>
+  <div id="toast" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>

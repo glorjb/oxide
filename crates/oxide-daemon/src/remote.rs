@@ -4,8 +4,12 @@
 //!   certificate fingerprint and a one-time code. The device trades the code for its own
 //!   token (`POST /api/pair`), which the owner can revoke at any time.
 //! - **Remote listener**: off by default. LAN mode binds all interfaces; Tailscale mode binds
-//!   only the Tailscale address. Both use TLS with a self-signed certificate the device pins
-//!   by fingerprint (from the QR code), so no certificate authority is involved.
+//!   only the Tailscale address. Tailscale mode asks Tailscale for a real HTTPS certificate
+//!   for the PC's `*.ts.net` name (renewed daily), so a phone browser trusts it. Otherwise,
+//!   and if that fails, the listener uses a self-signed certificate the device pins by
+//!   fingerprint (from the QR code).
+//! - **Phone page**: the listener serves `ui/phone/` at `/phone/`, an installable web app
+//!   that pairs with the QR code. It never serves the desktop page or its owner token.
 //! - **Sync**: every engine event gets a sequence number in an in-memory log, so a device
 //!   that was offline asks for "events since N" instead of reloading everything.
 //! - **Outbox**: prompts queued on a device while offline are delivered once, even if the
@@ -74,6 +78,17 @@ impl Default for RemoteConfig {
     }
 }
 
+/// Which certificate the remote listener presents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CertKind {
+    /// OXIDE's own certificate: apps pin it, browsers warn once.
+    #[default]
+    SelfSigned,
+    /// Let's Encrypt certificate for the PC's `*.ts.net` name, issued through Tailscale.
+    Tailscale,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RemoteStatus {
     pub running: bool,
@@ -81,6 +96,9 @@ pub struct RemoteStatus {
     pub urls: Vec<String>,
     /// SHA-256 of the TLS certificate (hex), pinned by devices.
     pub fingerprint: String,
+    pub cert: CertKind,
+    /// Something the owner may want to fix, e.g. why the Tailscale certificate is not in use.
+    pub note: Option<String>,
     pub error: Option<String>,
 }
 
@@ -127,6 +145,7 @@ struct EventLog {
 struct Running {
     server: JoinHandle<()>,
     acceptor: JoinHandle<()>,
+    renew: Option<JoinHandle<()>>,
 }
 
 pub struct RemoteHub {
@@ -134,7 +153,7 @@ pub struct RemoteHub {
     pub devices: Arc<Devices>,
     boot_id: Uuid,
     config: Mutex<RemoteConfig>,
-    status: Mutex<RemoteStatus>,
+    status: Arc<Mutex<RemoteStatus>>,
     pairing: Mutex<Vec<PairCode>>,
     pair_failures: Mutex<VecDeque<Instant>>,
     log: Mutex<EventLog>,
@@ -161,7 +180,7 @@ impl RemoteHub {
             devices: Arc::new(Devices::load(home.join("devices.json"))),
             boot_id: Uuid::new_v4(),
             config: Mutex::new(config),
-            status: Mutex::new(RemoteStatus::default()),
+            status: Arc::new(Mutex::new(RemoteStatus::default())),
             pairing: Mutex::new(Vec::new()),
             pair_failures: Mutex::new(VecDeque::new()),
             log: Mutex::new(EventLog::default()),
@@ -216,35 +235,102 @@ impl RemoteHub {
         if let Some(r) = lock(&self.running).take() {
             r.acceptor.abort();
             r.server.abort();
+            if let Some(renew) = r.renew {
+                renew.abort();
+            }
         }
     }
 
     async fn start(&self, config: &RemoteConfig, auth: &AuthConfig, state: crate::AppState) -> anyhow::Result<RemoteStatus> {
-        let (bind_ip, mut urls): (IpAddr, Vec<String>) = match config.mode {
+        let (bind_ip, mut urls, ts_name): (IpAddr, Vec<String>, Option<String>) = match config.mode {
             RemoteMode::Off => return Ok(RemoteStatus::default()),
             RemoteMode::Lan => {
                 let ip = lan_ip().ok_or_else(|| anyhow::anyhow!("no LAN address found (is Wi-Fi/Ethernet connected?)"))?;
-                (IpAddr::V4(Ipv4Addr::UNSPECIFIED), vec![format!("https://{ip}:{}", config.port)])
+                (IpAddr::V4(Ipv4Addr::UNSPECIFIED), vec![format!("https://{ip}:{}", config.port)], None)
             }
             RemoteMode::Tailscale => {
                 let (ip, name) = tailscale_identity().await?;
                 let mut urls = vec![];
-                if let Some(name) = name {
+                if let Some(name) = &name {
                     urls.push(format!("https://{name}:{}", config.port));
                 }
                 urls.push(format!("https://{ip}:{}", config.port));
-                (IpAddr::V4(ip), urls)
+                (IpAddr::V4(ip), urls, name)
             }
         };
         urls.dedup();
-        let (local, fingerprint) = self.serve_tls(SocketAddr::new(bind_ip, config.port), auth, state).await?;
-        tracing::info!("OXIDE remote listener on {local} ({:?})", config.mode);
-        Ok(RemoteStatus { running: true, urls, fingerprint, error: None })
+
+        let mut note = None;
+        let mut cert = CertKind::SelfSigned;
+        let issued = match &ts_name {
+            Some(name) => match tailscale_cert(&self.home, name).await {
+                Ok(ck) => {
+                    cert = CertKind::Tailscale;
+                    // The certificate names the PC, not its 100.x address.
+                    urls.retain(|u| u.contains(name.as_str()));
+                    Some(ck)
+                }
+                Err(e) => {
+                    note = Some(format!(
+                        "Using OXIDE's own certificate, so a phone browser warns once. For a trusted one, turn on \
+                         MagicDNS and HTTPS Certificates in the Tailscale admin console (DNS page), then switch \
+                         TAILSCALE off and on. Tailscale said: {e}"
+                    ));
+                    None
+                }
+            },
+            None if config.mode == RemoteMode::Tailscale => {
+                note = Some("MagicDNS is off in Tailscale, so the phone uses the 100.x address and a browser warns once.".into());
+                None
+            }
+            None => None,
+        };
+        let (key, fingerprint) = match issued {
+            Some(ck) => ck,
+            None => self_signed(&self.home)?,
+        };
+        let slot = Arc::new(CertSlot(std::sync::RwLock::new(Arc::new(key))));
+        let local = self.serve_tls(SocketAddr::new(bind_ip, config.port), Arc::clone(&slot), auth, state).await?;
+        if cert == CertKind::Tailscale
+            && let Some(name) = ts_name
+            && let Some(running) = lock(&self.running).as_mut()
+        {
+            running.renew = Some(self.spawn_renewal(slot, name));
+        }
+        tracing::info!("OXIDE remote listener on {local} ({:?}, {:?} certificate)", config.mode, cert);
+        Ok(RemoteStatus { running: true, urls, fingerprint, cert, note, error: None })
+    }
+
+    /// Asks Tailscale for the certificate once a day. Tailscale only reissues it when it is
+    /// close to expiry, and open connections keep working across the swap.
+    fn spawn_renewal(&self, slot: Arc<CertSlot>, name: String) -> JoinHandle<()> {
+        let home = self.home.clone();
+        let status = Arc::clone(&self.status);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+                match tailscale_cert(&home, &name).await {
+                    Ok((key, fp)) => {
+                        if let Ok(mut current) = slot.0.write() {
+                            *current = Arc::new(key);
+                        }
+                        lock(&status).fingerprint = fp;
+                    }
+                    Err(e) => tracing::warn!("Tailscale certificate renewal failed: {e}"),
+                }
+            }
+        })
     }
 
     /// Serves the API over TLS on `addr` with remote-listener rules.
-    async fn serve_tls(&self, addr: SocketAddr, auth: &AuthConfig, state: crate::AppState) -> anyhow::Result<(SocketAddr, String)> {
-        let (tls, fingerprint) = tls_config(&self.home)?;
+    async fn serve_tls(
+        &self,
+        addr: SocketAddr,
+        slot: Arc<CertSlot>,
+        auth: &AuthConfig,
+        state: crate::AppState,
+    ) -> anyhow::Result<SocketAddr> {
+        let tls = server_config(slot)?;
         let tcp = TcpListener::bind(addr)
             .await
             .map_err(|e| anyhow::anyhow!("could not listen on port {}: {e}", addr.port()))?;
@@ -256,13 +342,15 @@ impl RemoteHub {
         let server = tokio::spawn(async move {
             let _ = axum::serve(TlsIncoming { rx, local }, app).await;
         });
-        *lock(&self.running) = Some(Running { server, acceptor });
-        Ok((local, fingerprint))
+        *lock(&self.running) = Some(Running { server, acceptor, renew: None });
+        Ok(local)
     }
 
     #[cfg(test)]
     pub(crate) async fn serve_tls_for_test(&self, auth: &AuthConfig, state: crate::AppState) -> anyhow::Result<SocketAddr> {
-        self.serve_tls(SocketAddr::from(([127, 0, 0, 1], 0)), auth, state).await.map(|(a, _)| a)
+        let (key, _) = self_signed(&self.home)?;
+        let slot = Arc::new(CertSlot(std::sync::RwLock::new(Arc::new(key))));
+        self.serve_tls(SocketAddr::from(([127, 0, 0, 1], 0)), slot, auth, state).await
     }
 
     /// A one-time pairing code and its QR code.
@@ -275,16 +363,25 @@ impl RemoteHub {
             codes.push(PairCode { code: code.clone(), scope, expires: Instant::now() + PAIR_CODE_TTL });
         }
         let status = self.status();
+        // With an address, the QR code is a link: the phone's camera opens the phone page,
+        // which pairs by itself. The code rides in the `#fragment`, which never leaves the phone.
+        let pair_url = status.urls.first().map(|u| {
+            let scope_name = serde_json::to_value(scope).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            format!("{u}/phone/#pair={code}&scope={scope_name}&fp={}", status.fingerprint)
+        });
         let payload = serde_json::json!({
             "v": 1,
             "app": "oxide",
             "urls": status.urls,
             "fp": status.fingerprint,
+            "trusted": status.cert == CertKind::Tailscale,
             "code": code,
             "scope": scope,
             "expires_at": expires_at,
+            "pair_url": pair_url,
         });
-        let qr = qrcode::QrCode::new(payload.to_string().as_bytes()).map_err(|e| anyhow::anyhow!("QR code: {e:?}"))?;
+        let qr_text = pair_url.clone().unwrap_or_else(|| payload.to_string());
+        let qr = qrcode::QrCode::new(qr_text.as_bytes()).map_err(|e| anyhow::anyhow!("QR code: {e:?}"))?;
         let qr_svg = qr
             .render::<qrcode::render::svg::Color>()
             .min_dimensions(220, 220)
@@ -465,14 +562,18 @@ fn lan_ip() -> Option<IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
-/// Tailscale IPv4 and MagicDNS name, from the `tailscale` CLI.
-async fn tailscale_identity() -> anyhow::Result<(Ipv4Addr, Option<String>)> {
-    let bin = oxide_core::drivers::resolve_cli_binary("tailscale")
+fn tailscale_bin() -> anyhow::Result<PathBuf> {
+    oxide_core::drivers::resolve_cli_binary("tailscale")
         .or_else(|| {
             let p = PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe");
             p.exists().then_some(p)
         })
-        .ok_or_else(|| anyhow::anyhow!("Tailscale is not installed (https://tailscale.com/download)"))?;
+        .ok_or_else(|| anyhow::anyhow!("Tailscale is not installed (https://tailscale.com/download)"))
+}
+
+/// Tailscale IPv4 and MagicDNS name, from the `tailscale` CLI.
+async fn tailscale_identity() -> anyhow::Result<(Ipv4Addr, Option<String>)> {
+    let bin = tailscale_bin()?;
     let out = tokio::process::Command::new(&bin).args(["ip", "-4"]).output().await?;
     let ip: Ipv4Addr = String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -490,8 +591,42 @@ async fn tailscale_identity() -> anyhow::Result<(Ipv4Addr, Option<String>)> {
     Ok((ip, name))
 }
 
+/// The certificate the listener presents. Swapped in place when Tailscale renews it.
+struct CertSlot(std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>);
+
+impl std::fmt::Debug for CertSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CertSlot")
+    }
+}
+
+impl rustls::server::ResolvesServerCert for CertSlot {
+    fn resolve(&self, _hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.0.read().ok().map(|k| Arc::clone(&k))
+    }
+}
+
+fn certified_key(
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> anyhow::Result<(rustls::sign::CertifiedKey, String)> {
+    let leaf = chain.first().ok_or_else(|| anyhow::anyhow!("empty certificate chain"))?;
+    let fingerprint = crate::auth::sha256_hex(leaf);
+    let signer = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| anyhow::anyhow!("TLS key: {e}"))?;
+    Ok((rustls::sign::CertifiedKey::new(chain, signer), fingerprint))
+}
+
+fn server_config(slot: Arc<CertSlot>) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(slot);
+    Ok(Arc::new(config))
+}
+
 /// Loads (or creates once) the self-signed certificate devices pin.
-fn tls_config(home: &Path) -> anyhow::Result<(Arc<rustls::ServerConfig>, String)> {
+fn self_signed(home: &Path) -> anyhow::Result<(rustls::sign::CertifiedKey, String)> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let dir = home.join("remote");
     let (cert_path, key_path) = (dir.join("cert.der"), dir.join("key.der"));
@@ -504,16 +639,41 @@ fn tls_config(home: &Path) -> anyhow::Result<(Arc<rustls::ServerConfig>, String)
     }
     let cert = std::fs::read(&cert_path)?;
     let key = std::fs::read(&key_path)?;
-    let fingerprint = crate::auth::sha256_hex(&cert);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(cert)],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-        )?;
-    Ok((Arc::new(config), fingerprint))
+    certified_key(vec![CertificateDer::from(cert)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)))
+}
+
+/// A Let's Encrypt certificate for `name` (the PC's `*.ts.net` name) through `tailscale cert`.
+/// Needs MagicDNS and HTTPS Certificates turned on for the tailnet.
+async fn tailscale_cert(home: &Path, name: &str) -> anyhow::Result<(rustls::sign::CertifiedKey, String)> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let bin = tailscale_bin()?;
+    let dir = home.join("remote").join("tailscale");
+    std::fs::create_dir_all(&dir)?;
+    let (crt, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let run = tokio::process::Command::new(&bin)
+        .arg("cert")
+        .arg("--cert-file")
+        .arg(&crt)
+        .arg("--key-file")
+        .arg(&key)
+        .arg(name)
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(90), run)
+        .await
+        .map_err(|_| anyhow::anyhow!("`tailscale cert` took longer than 90 s"))??;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr);
+        let msg = msg.trim();
+        anyhow::bail!("{}", if msg.is_empty() { "`tailscale cert` failed" } else { msg });
+    }
+    let chain = CertificateDer::pem_file_iter(&crt)
+        .map_err(|e| anyhow::anyhow!("reading {}: {e}", crt.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("reading {}: {e}", crt.display()))?;
+    let key = PrivateKeyDer::from_pem_file(&key).map_err(|e| anyhow::anyhow!("reading {}: {e}", key.display()))?;
+    certified_key(chain, key)
 }
 
 fn cert_fingerprint(home: &Path) -> Option<String> {
@@ -630,8 +790,8 @@ mod tests {
     #[test]
     fn tls_cert_is_created_once_and_pinned() {
         let (_, dir) = hub();
-        let (_, fp1) = tls_config(&dir).expect("tls");
-        let (_, fp2) = tls_config(&dir).expect("tls");
+        let (_, fp1) = self_signed(&dir).expect("tls");
+        let (_, fp2) = self_signed(&dir).expect("tls");
         assert_eq!(fp1, fp2);
         assert_eq!(fp1.len(), 64);
         let _ = std::fs::remove_dir_all(dir);

@@ -23,7 +23,8 @@
   - Opt-in PC Control with Execution Gate approvals, failsafe top-left corner halt, and **Window-Scoped Lock** (restrict agent clicks/keys to one chosen app).
 - **MCP Server + Real MCP Client (stdio & HTTP):** Exposes OXIDE's browser, terminal, and PC tools to CLI drivers via loopback `/mcp/{chat}`, and connects external stdio/HTTP MCP servers to API drivers through the same Execution Gate.
 - **Daily-Use QoL:** Per-hunk `STAGE` / `REVERT` in the `DIFF` tab, on-disk `↺ REWIND` git snapshots, scheduled cron-like agents with Windows toast notifications, crash recovery for interrupted chats, optional Start with Windows, Dark Swiss + 6 additional themes, Simple/Pro UI switch, and optional zero-idle-RAM local voice (`whisper.cpp` STT + `Piper` TTS).
-- **Remote Access Foundation:** TLS listener (Tailscale / LAN) with QR pairing, SHA-256 hashed scoped device tokens, `/api/sync/events`, and `/api/outbox` (see [`docs/REMOTE.md`](docs/REMOTE.md)).
+- **Phone App over Tailscale:** scan the QR code with your phone camera to open the OXIDE web app (installable to the home screen): chats, live replies, approve or deny gates, HALT PC, and an offline queue. Tailscale mode uses a real HTTPS certificate, so there is no browser warning. Scoped, revocable device tokens (see [`docs/REMOTE.md`](docs/REMOTE.md)).
+- **Big & Chunky Mode:** Settings → GENERAL → UI SIZE (NORMAL / BIG / HUGE), on the desktop and the phone.
 
 ---
 
