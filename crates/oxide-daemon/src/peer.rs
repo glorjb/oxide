@@ -395,7 +395,7 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
     }
 }
 
-fn home_folder() -> String {
+pub fn home_folder() -> String {
     std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())
 }
 

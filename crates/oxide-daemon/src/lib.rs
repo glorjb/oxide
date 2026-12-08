@@ -388,6 +388,11 @@ async fn create_session(
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Response, ApiError> {
     let target = body.run_on.unwrap_or_else(|| st.engine.role_home());
+    let mut body = body;
+    if body.run_on.is_some() && body.req.repo_path.trim().is_empty() {
+        // "Home folder" in the phone's new-chat sheet.
+        body.req.repo_path = peer::home_folder();
+    }
     if target == st.engine.role_home() {
         let sess = st.engine.create_session(body.req).await?;
         return Ok((StatusCode::CREATED, Json(sess)).into_response());
@@ -1936,6 +1941,18 @@ mod tests {
         assert_eq!(r.status(), StatusCode::ACCEPTED);
         assert!(eventually(5, || async { replies_on(&server.state.engine.get_session(s.id).await.unwrap(), oxide_protocol::ChatHome::Server) == 1 }).await);
         assert!(eventually(3, || async { replies(&pc.state.engine.get_session(s.id).await.unwrap()) == 1 }).await);
+    }
+
+    #[tokio::test]
+    async fn new_chat_in_home_folder_on_the_server() {
+        let (server, _pc) = spawn_pair().await;
+        let r = post(&server.local, "/api/sessions", serde_json::json!({
+            "name": "server home", "repo_path": "", "driver": "mock", "model": null, "autonomy": null,
+            "isolate_worktree": false, "run_on": "server"
+        })).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let s: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(s["repo_path"], peer::home_folder());
     }
 
     #[tokio::test]
