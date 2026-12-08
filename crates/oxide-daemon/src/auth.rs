@@ -102,6 +102,11 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+/// The event socket and terminal sockets (`/api/term/{id}/ws`).
+fn is_socket_path(path: &str) -> bool {
+    path == "/ws" || (path.starts_with("/api/term/") && path.ends_with("/ws"))
+}
+
 fn query_token(query: Option<&str>) -> Option<&str> {
     query?
         .split('&')
@@ -141,7 +146,8 @@ pub async fn guard(State(auth): State<AuthConfig>, req: Request, next: Next) -> 
         let bearer = header_str(headers, header::AUTHORIZATION)
             .and_then(|v| v.strip_prefix("Bearer "));
         let presented = bearer.or_else(|| {
-            if path == "/ws" {
+            // Browsers cannot set headers on a WebSocket, so sockets take `?token=`.
+            if is_socket_path(path) {
                 query_token(req.uri().query())
             } else {
                 None
@@ -184,5 +190,9 @@ mod tests {
         assert!(!a.token_matches("abd"));
         assert!(!a.token_matches("ab"));
         assert_eq!(query_token(Some("x=1&token=abc")), Some("abc"));
+        assert!(is_socket_path("/ws"));
+        assert!(is_socket_path("/api/term/5f0c/ws"));
+        assert!(!is_socket_path("/api/sessions"));
+        assert!(!is_socket_path("/api/term/5f0c/input"));
     }
 }

@@ -22,6 +22,7 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 pub mod auth;
+pub mod term;
 pub use auth::AuthConfig;
 
 #[derive(Clone)]
@@ -30,6 +31,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub auth: AuthConfig,
     pub ui_dir: PathBuf,
+    pub terms: Arc<term::TermManager>,
 }
 
 struct ApiError(OxideError);
@@ -109,6 +111,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/pin", post(toggle_pin))
         .route("/sessions/{id}/group", post(set_group))
         .route("/import/scan", get(import_scan))
+        .route("/term", get(term_list).post(term_create))
+        .route("/term/{id}", axum::routing::delete(term_kill))
+        .route("/term/{id}/input", post(term_input))
+        .route("/term/{id}/ws", get(term_ws))
         .route("/import", post(import_chats))
         .route("/sessions/{id}/fork", post(fork_session))
         .route("/sessions/{id}/retry", post(retry_turn))
@@ -207,6 +213,7 @@ pub async fn spawn_daemon(
         started_at: Instant::now(),
         auth,
         ui_dir,
+        terms: Arc::default(),
     };
     let app = build_router(state);
 
@@ -766,6 +773,53 @@ async fn arm_pc_control(
     Json(serde_json::json!({ "armed": armed }))
 }
 
+async fn term_list(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.terms.list())
+}
+
+async fn term_create(
+    State(st): State<AppState>,
+    Json(req): Json<term::CreateTermRequest>,
+) -> Response {
+    match st.terms.create(req) {
+        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("could not start a terminal: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn term_kill(State(st): State<AppState>, Path(id): Path<Uuid>) -> StatusCode {
+    if st.terms.kill(id) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+#[derive(Deserialize)]
+struct TermInput {
+    data: String,
+}
+
+async fn term_input(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<TermInput>,
+) -> StatusCode {
+    if st.terms.write(id, req.data.as_bytes()) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+
+async fn term_ws(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if !st.terms.exists(id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let terms = Arc::clone(&st.terms);
+    ws.on_upgrade(move |socket| terms.attach(id, socket))
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, st))
 }
@@ -807,6 +861,7 @@ mod tests {
             started_at: Instant::now(),
             auth: AuthConfig::new(TEST_TOKEN),
             ui_dir: PathBuf::from("ui"),
+            terms: Arc::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -892,6 +947,7 @@ mod tests {
             started_at: Instant::now(),
             auth: AuthConfig::new(TEST_TOKEN),
             ui_dir: PathBuf::from("ui"),
+            terms: Arc::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

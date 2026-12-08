@@ -13,6 +13,7 @@ axum = { workspace = true }
 futures-util = { workspace = true }
 oxide-core = { path = "../oxide-core" }
 oxide-protocol = { path = "../oxide-protocol" }
+portable-pty = "0.9"
 rfd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

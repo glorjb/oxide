@@ -221,6 +221,13 @@
     .group-seg { display: flex; gap: 2px; font-size: 9px; }
     .group-seg button { flex: 1; padding: 2px 0; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); letter-spacing: .06em; }
     .group-seg button.on { border-color: var(--primary); color: var(--primary); }
+    .term-tabs { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+    .term-tab { font-size: 10px; padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--r); color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
+    .term-tab.on { border-color: var(--primary); color: var(--primary); }
+    .term-tab.dead { text-decoration: line-through; opacity: .6; }
+    .term-slot { flex: 1; min-height: 340px; border: 1px var(--border-style) var(--border); border-radius: var(--r); padding: 6px 4px 4px 8px; background: var(--term-bg, #0b0b0b); overflow: hidden; }
+    .xterm-host { width: 100%; height: 100%; }
+    .xterm .xterm-viewport { scrollbar-width: thin; }
     .imp-modal { max-width: 760px !important; display: flex; flex-direction: column; max-height: calc(100vh - 120px); }
     .imp-apps { display: flex; gap: 4px; flex-wrap: wrap; }
     .imp-list { overflow-y: auto; padding: 4px 12px 10px; flex: 1; min-height: 120px; }
@@ -261,6 +268,9 @@
     .md-pre { margin: 8px 0; padding: 10px; border: 1px var(--border-style) var(--border); border-radius: var(--r); background: var(--bg); overflow-x: auto; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; white-space: pre; }
     .md-code { padding: 1px 4px; border: 1px var(--border-style) var(--border); border-radius: var(--r); background: var(--bg); font-family: var(--font-mono); font-size: 11.5px; }
   </style>
+  <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
+  <script src="/vendor/xterm/xterm.js"></script>
+  <script src="/vendor/xterm/addon-fit.js"></script>
 </head>
 <body>
 <div id="app" data-theme="carbon">
@@ -1003,6 +1013,7 @@
     const sIdx = state.schemes[state.theme] || 0;
     Object.entries(th.schemes[sIdx].v).forEach(([k, val]) => app.style.setProperty(k, val));
     document.getElementById('theme-select').value = state.theme;
+    if (typeof refreshTermThemes === 'function') setTimeout(refreshTermThemes, 0);
     document.getElementById('top-swatches').innerHTML = th.schemes.map((sc, i) =>
       `<button class="swatch ${i === sIdx ? 'active' : ''}" style="background:${sc.dot}" title="${sc.name}" onclick="setTheme('${state.theme}', ${i})"></button>`
     ).join('');
@@ -1211,6 +1222,127 @@
       renderInspector();
     } catch (e) { toast('Shell error: ' + e.message); }
   }
+
+  /* ===== REAL TERMINALS (PTY over WebSocket, rendered by xterm.js) ===== */
+  // Each terminal's element lives outside the inspector's re-rendered HTML and is moved
+  // into place on render, so the shell survives re-renders and tab switches.
+  const TERMS = new Map();
+  let activeTermId = null;
+  let termRO = null;
+
+  function termTheme() {
+    const css = getComputedStyle(document.getElementById('app'));
+    const v = n => css.getPropertyValue(n).trim();
+    return {
+      background: v('--term-bg') || '#0b0b0b',
+      foreground: v('--fg') || '#e6e6e6',
+      cursor: v('--primary') || '#c6ff00',
+      cursorAccent: '#000000',
+      selectionBackground: (v('--primary') || '#c6ff00') + '55',
+    };
+  }
+  function refreshTermThemes() { for (const t of TERMS.values()) t.term.options.theme = termTheme(); }
+
+  async function syncTerminals() {
+    try {
+      const list = await api('/api/term');
+      for (const info of list) if (!TERMS.has(info.id)) attachTerminal(info);
+      if (!activeTermId || !TERMS.has(activeTermId)) activeTermId = list[0]?.id || null;
+    } catch (e) { toast('Terminal list failed: ' + e.message); }
+  }
+
+  async function newTerminal(cwd) {
+    try {
+      const info = await api('/api/term', { method: 'POST', body: JSON.stringify({ cwd: cwd || activeSession()?.repo_path || state.fsDir || null, cols: 100, rows: 30 }) });
+      attachTerminal(info);
+      activeTermId = info.id;
+      if (state.inspector === 'term') renderInspector();
+      return info.id;
+    } catch (e) { toast('Could not start terminal: ' + e.message); return null; }
+  }
+
+  function attachTerminal(info) {
+    if (typeof Terminal === 'undefined') { toast('Terminal library failed to load'); return; }
+    const el = document.createElement('div');
+    el.className = 'xterm-host';
+    // UMD builds: xterm 6 puts the class on window.Terminal, older ones a namespace.
+    const TermCtor = window.Terminal?.Terminal || window.Terminal;
+    const FitCtor = window.FitAddon?.FitAddon || window.FitAddon;
+    const term = new TermCtor({
+      fontFamily: getComputedStyle(document.getElementById('app')).getPropertyValue('--font-mono').trim() || 'Consolas, monospace',
+      fontSize: 12, cursorBlink: true, scrollback: 5000, theme: termTheme(), allowTransparency: false,
+    });
+    const fit = new FitCtor();
+    term.loadAddon(fit);
+    const t = { info, term, fit, el, ws: null, opened: false, dead: !info.alive };
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/api/term/${info.id}/ws?token=${encodeURIComponent(OXIDE_TOKEN)}`);
+    ws.binaryType = 'arraybuffer';
+    // Sizes set before the socket opened were not sent; tell the shell the real size now.
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+    ws.onmessage = e => term.write(typeof e.data === 'string' ? e.data : new Uint8Array(e.data));
+    ws.onclose = () => { t.dead = true; if (state.inspector === 'term') renderTermTabs(); };
+    term.onData(d => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'input', data: d })); });
+    term.onResize(({ cols, rows }) => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'resize', cols, rows })); });
+    t.ws = ws;
+    TERMS.set(info.id, t);
+  }
+
+  async function killTerminal(id, ev) {
+    ev?.stopPropagation();
+    const t = TERMS.get(id);
+    try { await api(`/api/term/${id}`, { method: 'DELETE' }); } catch {}
+    if (t) { t.ws?.close(); t.term.dispose(); t.el.remove(); TERMS.delete(id); }
+    if (activeTermId === id) activeTermId = [...TERMS.keys()].pop() || null;
+    renderInspector();
+  }
+
+  function renderTermTabs() {
+    const box = document.getElementById('term-tabs');
+    if (!box) return;
+    box.innerHTML = [...TERMS.values()].map(t => `
+      <button class="term-tab ${t.info.id === activeTermId ? 'on' : ''} ${t.dead ? 'dead' : ''}" onclick="activeTermId='${t.info.id}'; renderInspector();" title="${esc(cleanPath(t.info.cwd))}">
+        ▸ ${esc(t.info.title)} <span onclick="killTerminal('${t.info.id}', event)" title="Close terminal" style="color:var(--muted);">×</span>
+      </button>`).join('') + `<button class="pill" style="padding:1px 8px;" onclick="newTerminal()" title="New terminal in the chat's folder">+</button>`;
+  }
+
+  async function renderTerminalTab(body) {
+    body.innerHTML = `
+      <div style="display:flex; flex-direction:column; gap:6px; height:100%;">
+        <div id="term-tabs" class="term-tabs"></div>
+        <div id="term-slot" class="term-slot"><div class="muted mono" style="font-size:11px; padding:8px;">Starting shell…</div></div>
+        <div class="muted" style="font-size:10px;">Real shell (PowerShell on Windows) in the chat's folder. Code blocks in replies have <b>▶ TERM</b> to paste them here — nothing runs until you press Enter.</div>
+      </div>`;
+    if (!TERMS.size) await syncTerminals();
+    if (!TERMS.size) await newTerminal();
+    if (state.inspector !== 'term') return;
+    renderTermTabs();
+    const slot = document.getElementById('term-slot');
+    const t = TERMS.get(activeTermId);
+    if (!slot || !t) return;
+    slot.innerHTML = '';
+    slot.appendChild(t.el);
+    if (!t.opened) { t.term.open(t.el); t.opened = true; }
+    termRO?.disconnect();
+    termRO = new ResizeObserver(() => { try { t.fit.fit(); } catch {} });
+    termRO.observe(slot);
+    requestAnimationFrame(() => { try { t.fit.fit(); } catch {} t.term.focus(); });
+  }
+
+  /** Pastes text into the active terminal (opening one if needed). It does not press Enter. */
+  async function sendToTerminal(text) {
+    if (state.uiMode === 'simple') setUiMode('pro');
+    state.rightCollapsed = false; applyLayout();
+    if (!TERMS.size) await syncTerminals();
+    if (!activeTermId) await newTerminal();
+    setInspector('term');
+    const t = TERMS.get(activeTermId);
+    if (!t) return;
+    const send = () => t.ws.send(JSON.stringify({ type: 'input', data: text.replace(/\r?\n/g, '\r').replace(/\r$/, '') }));
+    if (t.ws.readyState === 1) send(); else t.ws.addEventListener('open', send, { once: true });
+    toast('Pasted into the terminal — press Enter to run');
+  }
+  function runCodeInTerm(idx) { const code = COPY_STORE.get('code:' + idx); if (code) sendToTerminal(code); }
 
   function requestDeleteSession(id, ev) {
     ev.stopPropagation();
@@ -2084,25 +2216,7 @@
           `}
         </div>`;
     } else if (state.inspector === 'term') {
-      body.innerHTML = `
-        <div style="display:flex; flex-direction:column; gap:8px; height:100%;">
-          <div class="row" style="gap:4px;">
-            <input id="term-cmd-in" placeholder="Run shell cmd in active dir (e.g. git status)" onkeydown="if(event.key==='Enter') runShellCmd();" style="flex:1; padding:6px 8px; font-size:11px;" />
-            <button class="pill pill-primary" onclick="runShellCmd()">RUN</button>
-          </div>
-          <div style="flex:1; display:flex; flex-direction:column; gap:8px;">
-            ${state.termLogs.slice(-8).reverse().map(t => `
-              <div class="box" style="padding:8px; font-size:11px;">
-                <div style="display:flex; justify-content:space-between; margin-bottom:4px;">
-                  <strong>$ ${esc(t.cmd)}</strong>
-                  <span style="color:${t.exit_code === 0 ? 'var(--success)' : 'var(--error)'};">exit ${t.exit_code}</span>
-                </div>
-                ${t.stdout ? `<pre style="white-space:pre-wrap; word-break:break-word; user-select:text;">${esc(t.stdout)}</pre>` : ''}
-                ${t.stderr ? `<pre style="white-space:pre-wrap; color:var(--error); user-select:text;">${esc(t.stderr)}</pre>` : ''}
-              </div>
-            `).join('')}
-          </div>
-        </div>`;
+      renderTerminalTab(body);
     } else if (state.inspector === 'tasks') {
       body.innerHTML = s && s.tasks.length ? s.tasks.map(t => `
         <div class="box" style="padding:8px; margin-bottom:8px;">
@@ -2447,7 +2561,8 @@
       const code = m[2].replace(/\n$/, '');
       const idx = ++codeBlockSeq;
       COPY_STORE.set('code:' + idx, code);
-      html += `<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><button class="act" onclick="copyCode(${idx}, this)">COPY</button></div><pre>${highlight(code, lang)}</pre></div>`;
+      const shellish = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1?|cmd|bat)$/i.test(lang);
+      html += `<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><span class="row" style="gap:4px;">${shellish ? `<button class="act" onclick="runCodeInTerm(${idx})" title="Paste into the terminal (you press Enter)">▶ TERM</button>` : ''}<button class="act" onclick="copyCode(${idx}, this)">COPY</button></span></div><pre>${highlight(code, lang)}</pre></div>`;
       last = m.index + m[0].length;
       if (m[0].length === 0) break;
     }
@@ -2470,7 +2585,8 @@
     { label: 'OPEN PROJECT FOLDER', hint: 'DIR', run: () => pickProjectFolder() },
     { label: 'ATTACH FILES TO PROMPT', hint: 'FILE', run: () => pickAttachmentFiles() },
     { label: 'INSPECTOR -> CHANGED FILES & DIFF', hint: 'DIFF', run: () => setInspector('diff') },
-    { label: 'INSPECTOR -> SHELL TERMINAL', hint: 'TERM', run: () => setInspector('term') },
+    { label: 'TERMINAL (REAL SHELL)', hint: 'TERM', run: () => { if (state.uiMode === 'simple') setUiMode('pro'); setInspector('term'); } },
+    { label: 'NEW TERMINAL', hint: 'TERM', run: async () => { if (state.uiMode === 'simple') setUiMode('pro'); await newTerminal(); setInspector('term'); } },
     { label: 'EXPORT MARKDOWN SESSION REPORT', hint: 'MD', run: () => exportReport() },
     { label: 'CONFIG -> LINKED 5h / WEEKLY LIMITS', hint: 'CFG', run: () => openSettings('usage') },
     { label: 'THEME -> 1-BIT DITHER', hint: 'THEME', run: () => setTheme('dither') },
@@ -2523,6 +2639,8 @@
   addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
   addEventListener('mousedown', e => { ripples.push({ x: e.clientX, y: e.clientY, r: 4, a: 0.35 }); if (ripples.length > 6) ripples.shift(); });
   addEventListener('keydown', e => {
+    // Keys typed into a terminal belong to the shell (Ctrl+F, Ctrl+B, Esc in vim…).
+    if (e.target?.closest?.('.xterm')) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewSession(); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmd(); }
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
