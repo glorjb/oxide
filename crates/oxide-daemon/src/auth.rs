@@ -353,6 +353,21 @@ pub async fn guard(State(auth): State<AuthConfig>, mut req: Request, next: Next)
     if auth.remote && !protected {
         return reject(StatusCode::NOT_FOUND, "OXIDE remote API. Pair this device in OXIDE → Settings → DEVICES.");
     }
+    // The MCP endpoint for CLI drivers (loopback only, see above): each chat has its own
+    // token derived from the owner token, recomputed here so nothing is stored.
+    if let Some(rest) = path.strip_prefix("/mcp/") {
+        let bearer = header_str(headers, header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "));
+        let ok = match (rest.parse::<uuid::Uuid>(), bearer) {
+            (Ok(sid), Some(t)) => {
+                constant_time_eq(t.as_bytes(), oxide_core::mcp::session_token(auth.token(), sid).as_bytes())
+            }
+            _ => false,
+        };
+        if !ok {
+            return reject(StatusCode::UNAUTHORIZED, "missing or invalid token");
+        }
+        return next.run(req).await;
+    }
     // Pairing is how a device gets a token, so it needs none (the one-time code is the secret).
     if path == "/api/pair" {
         return next.run(req).await;

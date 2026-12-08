@@ -36,6 +36,10 @@ pub struct OxideEngine {
     pending_gates: RwLock<HashMap<Uuid, oneshot::Sender<ApprovalDecision>>>,
     events_tx: broadcast::Sender<OxideEvent>,
     pc: Arc<crate::pc::PcControl>,
+    /// Daemon URL and secret for the MCP endpoint the CLI drivers use (set by the daemon).
+    mcp_endpoint: std::sync::RwLock<Option<(String, String)>>,
+    /// Chats with a turn running, and where their tool calls are reported.
+    active_turns: RwLock<HashMap<Uuid, mpsc::UnboundedSender<DriverStreamEvent>>>,
     browser: Arc<crate::browser::AgentBrowser>,
 }
 
@@ -54,12 +58,94 @@ impl OxideEngine {
             store: Arc::new(store),
             browser,
             pc,
+            mcp_endpoint: std::sync::RwLock::new(None),
+            active_turns: RwLock::new(HashMap::new()),
             oxide_home,
             sessions: RwLock::new(map),
             cancellations: RwLock::new(HashMap::new()),
             pending_gates: RwLock::new(HashMap::new()),
             events_tx,
         }))
+    }
+
+    /// Lets CLI drivers reach OXIDE's tools at `<base_url>/mcp/<chat>`.
+    pub fn set_mcp_endpoint(&self, base_url: impl Into<String>, secret: impl Into<String>) {
+        *self.mcp_endpoint.write().unwrap_or_else(|e| e.into_inner()) = Some((base_url.into(), secret.into()));
+    }
+
+    /// The token a chat's MCP endpoint accepts (None until the daemon set the endpoint).
+    pub fn mcp_token_for(&self, session_id: Uuid) -> Option<String> {
+        let ep = self.mcp_endpoint.read().unwrap_or_else(|e| e.into_inner());
+        ep.as_ref().map(|(_, secret)| crate::mcp::session_token(secret, session_id))
+    }
+
+    fn mcp_access(&self, session_id: Uuid) -> Option<crate::drivers::McpAccess> {
+        let ep = self.mcp_endpoint.read().unwrap_or_else(|e| e.into_inner());
+        ep.as_ref().map(|(base, secret)| crate::drivers::McpAccess {
+            url: format!("{}/mcp/{session_id}", base.trim_end_matches('/')),
+            token: crate::mcp::session_token(secret, session_id),
+        })
+    }
+
+    /// Marks a turn as running for MCP: tool calls go to `tx` (the turn's stream).
+    /// `send_prompt` does this itself; public so embedders and tests can drive it.
+    pub async fn mcp_begin_turn(&self, session_id: Uuid, tx: mpsc::UnboundedSender<DriverStreamEvent>) {
+        self.active_turns.write().await.insert(session_id, tx);
+    }
+
+    pub async fn mcp_end_turn(&self, session_id: Uuid) {
+        self.active_turns.write().await.remove(&session_id);
+    }
+
+    pub async fn mcp_turn_active(&self, session_id: Uuid) -> bool {
+        self.active_turns.read().await.contains_key(&session_id)
+    }
+
+    /// Asks at the gate if this chat's autonomy mode wants it. Ok(true) = go ahead.
+    /// A denial is recorded in the timeline like the API drivers' denials.
+    pub async fn mcp_gate(&self, session_id: Uuid, tool: &str, args_json: &str) -> OxideResult<bool> {
+        let autonomy = self.get_session(session_id).await?.autonomy;
+        let Some(kind) = crate::drivers::tool_gate(autonomy, tool) else { return Ok(true) };
+        let rx = self
+            .request_approval(session_id, kind, format!("{tool}: {args_json}"), args_json.to_string())
+            .await?;
+        let approved = rx.await.map_err(|_| OxideError::Cancelled)? != ApprovalDecision::Deny;
+        if !approved {
+            self.mcp_record(session_id, tool, "denied by user", "Action denied by user at Execution Gate.", 0, false)
+                .await;
+        }
+        Ok(approved)
+    }
+
+    /// Shows a tool call in the running turn's timeline. False if no turn is running.
+    pub async fn mcp_record(&self, session_id: Uuid, tool: &str, detail: &str, output: &str, duration_ms: u64, ok: bool) -> bool {
+        let Some(tx) = self.active_turns.read().await.get(&session_id).cloned() else { return false };
+        tx.send(DriverStreamEvent::ToolCall {
+            tool_name: format!("oxide:{tool}"),
+            detail: detail.to_string(),
+            output: crate::import::truncate_chars(output, 4000),
+            duration_ms,
+            ok,
+        })
+        .is_ok()
+    }
+
+    /// Runs a browser or PC tool for a CLI driver: gate, run, record.
+    pub async fn mcp_call_agent_tool(&self, session_id: Uuid, tool: &str, args_json: &str) -> OxideResult<crate::mcp::McpToolResult> {
+        if !self.mcp_turn_active(session_id).await {
+            return Err(OxideError::InvalidInput("no OXIDE turn is running for this chat".into()));
+        }
+        if tool.starts_with("pc_") && !self.pc.is_armed() {
+            return Ok(crate::mcp::McpToolResult { text: crate::pc::PcError::NotArmed.to_string(), ok: false, image_jpeg_b64: None });
+        }
+        if !self.mcp_gate(session_id, tool, args_json).await? {
+            return Ok(crate::mcp::McpToolResult { text: "The user denied this action.".into(), ok: false, image_jpeg_b64: None });
+        }
+        let t0 = std::time::Instant::now();
+        let (detail, output, ok, image) =
+            crate::drivers::run_agent_tool(Some(&self.browser), Some(&self.pc), tool, args_json).await;
+        self.mcp_record(session_id, tool, &detail, &output, t0.elapsed().as_millis() as u64, ok).await;
+        Ok(crate::mcp::McpToolResult { text: output, ok, image_jpeg_b64: image })
     }
 
     /// PC control (screen, mouse, keyboard). Off until the user arms it.
@@ -796,6 +882,8 @@ impl OxideEngine {
         let effective_model_label = effective_model.clone();
         let driver = build_driver(&driver_kind, &provider_cfg, Some(&effective_model));
         let started = std::time::Instant::now();
+        // While the turn runs, OXIDE's MCP endpoint accepts this chat's tool calls.
+        self.mcp_begin_turn(session_id, stream_tx.clone()).await;
         let exec_res = driver
             .execute(
                 DriverRequest {
@@ -810,11 +898,14 @@ impl OxideEngine {
                     gate_checker: Some(gate_checker),
                     browser: Some(self.browser()),
                     pc: Some(self.pc()),
+                    mcp: self.mcp_access(session_id),
                 },
                 Some(stream_tx),
                 cancel,
             )
             .await;
+        // Drop the MCP sender first: the stream task ends once every sender is gone.
+        self.mcp_end_turn(session_id).await;
 
         let streamed_tools = stream_task.await.unwrap_or_default();
         self.cancellations.write().await.remove(&session_id);

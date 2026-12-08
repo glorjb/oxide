@@ -22,6 +22,7 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 pub mod auth;
+pub mod mcp;
 pub mod remote;
 pub mod term;
 pub use auth::AuthConfig;
@@ -170,6 +171,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api)
         .route("/ws", get(ws_handler))
+        .route("/mcp/{session}", post(mcp::post).get(mcp::get))
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
         .fallback_service(ServeDir::new(ui_dir))
@@ -226,6 +228,8 @@ pub async fn spawn_daemon(
     auth.persist(&home.join("daemon.token"))?;
     std::fs::write(home.join("daemon.url"), format!("http://{bound}"))?;
     remote.spawn_recorder(engine.subscribe());
+    // CLI drivers reach OXIDE's browser/terminal/PC tools through /mcp/{chat}.
+    engine.set_mcp_endpoint(format!("http://{bound}"), auth.token());
 
     let state = AppState {
         engine,
@@ -1470,4 +1474,112 @@ mod tests {
         assert_eq!(get(&remote, "/api/sessions", &token).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(home);
     }
+
+    #[tokio::test]
+    async fn mcp_endpoint_handshake_tools_and_auth() {
+        let home = test_home();
+        let hub = Arc::new(remote::RemoteHub::in_memory(&home));
+        let auth = AuthConfig::new(TEST_TOKEN).with_devices(Arc::clone(&hub.devices));
+        let store = OxideStore::open_in_memory().expect("in-memory store");
+        let engine = OxideEngine::new(store, Some(home.clone())).expect("engine");
+        let session = engine
+            .create_session(CreateSessionRequest {
+                name: Some("mcp".into()),
+                repo_path: std::env::temp_dir().display().to_string(),
+                driver: DriverKind::Mock,
+                model: None,
+                autonomy: Some(oxide_protocol::AutonomyMode::FullAuto),
+                isolate_worktree: Some(false),
+            })
+            .await
+            .expect("session");
+        let sid = session.id;
+        let state = AppState {
+            engine: Arc::clone(&engine),
+            started_at: Instant::now(),
+            auth: auth.clone(),
+            ui_dir: PathBuf::from("ui"),
+            terms: Arc::default(),
+            remote: Arc::clone(&hub),
+        };
+        let serve = |app: Router| async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = l.local_addr().expect("addr");
+            tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+            format!("http://{addr}")
+        };
+        let local = serve(build_router(state.clone())).await;
+        let remote_base = serve(build_router(AppState { auth: auth.for_remote(), ..state })).await;
+        engine.set_mcp_endpoint(local.clone(), TEST_TOKEN);
+        let token = engine.mcp_token_for(sid).expect("token");
+        assert!(token.starts_with("oxm_"));
+        let c = reqwest::Client::new();
+        let url = format!("{local}/mcp/{sid}");
+        let rpc = |body: serde_json::Value, t: String| c.post(&url).bearer_auth(t).json(&body).send();
+
+        // Wrong token, the owner token, and another chat's token are all refused.
+        let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } });
+        assert_eq!(rpc(init.clone(), "oxm_nope".into()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(rpc(init.clone(), TEST_TOKEN.into()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let other = engine.mcp_token_for(Uuid::new_v4()).unwrap();
+        assert_eq!(rpc(init.clone(), other).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        // The remote listener never serves MCP, even with the right token.
+        let r = c.post(format!("{remote_base}/mcp/{sid}")).bearer_auth(&token).json(&init).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // Handshake.
+        let r: serde_json::Value = rpc(init, token.clone()).await.unwrap().json().await.unwrap();
+        assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(r["result"]["serverInfo"]["name"], "oxide");
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+        let n = rpc(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), token.clone()).await.unwrap();
+        assert_eq!(n.status(), StatusCode::ACCEPTED);
+
+        // Tools: browser + terminal; pc_* only while PC control is on.
+        let r: serde_json::Value = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), token.clone())
+            .await.unwrap().json().await.unwrap();
+        let names: Vec<String> = r["result"]["tools"].as_array().unwrap().iter()
+            .map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        for want in ["browser_open", "browser_read", "browser_click", "browser_type", "terminal_run", "terminal_read"] {
+            assert!(names.iter().any(|n| n == want), "missing {want} in {names:?}");
+        }
+        assert!(!names.iter().any(|n| n.starts_with("pc_")), "pc tools listed while unarmed: {names:?}");
+        assert!(r["result"]["tools"][0]["inputSchema"].is_object());
+
+        // Calls outside a running turn are refused (as a tool error, not a crash).
+        let call = serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "terminal_read", "arguments": {} } });
+        let r: serde_json::Value = rpc(call.clone(), token.clone()).await.unwrap().json().await.unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("turn"));
+
+        // During a turn the call runs and lands in the turn's timeline stream.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        engine.mcp_begin_turn(sid, tx).await;
+        let r: serde_json::Value = rpc(call, token.clone()).await.unwrap().json().await.unwrap();
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("no terminal"));
+        let pc_call = serde_json::json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "pc_click", "arguments": { "x": 1, "y": 1 } } });
+        let r: serde_json::Value = rpc(pc_call, token.clone()).await.unwrap().json().await.unwrap();
+        assert_eq!(r["result"]["isError"], true, "pc tools refuse while unarmed");
+        // terminal_run opens the chat's own terminal, returns its output and shows in the timeline.
+        let run = serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "terminal_run", "arguments": { "command": "echo oxide-mcp-ok", "wait_seconds": 10 } } });
+        let r: serde_json::Value = rpc(run, token.clone()).await.unwrap().json().await.unwrap();
+        let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("oxide-mcp-ok"), "terminal output: {text}");
+        match rx.try_recv() {
+            Ok(oxide_core::drivers::DriverStreamEvent::ToolCall { tool_name, ok, .. }) => {
+                assert_eq!(tool_name, "oxide:terminal_run");
+                assert!(ok);
+            }
+            other => panic!("expected a timeline tool call, got {other:?}"),
+        }
+        engine.mcp_end_turn(sid).await;
+        let unknown: serde_json::Value = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "nope" }), token)
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(unknown["error"]["code"], -32601);
+    }
+
 }

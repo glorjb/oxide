@@ -119,7 +119,20 @@ pub struct DriverRequest {
     pub browser: Option<Arc<crate::browser::AgentBrowser>>,
     /// PC control, for the `pc_*` tools (offered only while the user has it armed).
     pub pc: Option<Arc<crate::pc::PcControl>>,
+    /// OXIDE's MCP server for this chat, given to CLI drivers so they get the same tools.
+    pub mcp: Option<McpAccess>,
 }
+
+/// Where a CLI reaches OXIDE's tools: a per-chat URL and a token that works only during
+/// this chat's running turn.
+#[derive(Debug, Clone)]
+pub struct McpAccess {
+    pub url: String,
+    pub token: String,
+}
+
+/// Env var the CLIs read the MCP token from (so it never appears in a command line).
+pub const MCP_TOKEN_ENV: &str = "OXIDE_MCP_TOKEN";
 
 #[derive(Debug, Clone)]
 pub enum DriverStreamEvent {
@@ -153,6 +166,40 @@ pub trait AgentDriver: Send + Sync {
         stream_tx: Option<mpsc::UnboundedSender<DriverStreamEvent>>,
         cancel: CancellationToken,
     ) -> OxideResult<DriverResponse>;
+}
+
+const MCP_PROMPT_NOTE: &str = "\n\n(OXIDE note: the `oxide` MCP server gives you a browser the user can watch (browser_open, browser_read, browser_click, browser_type), a terminal the user can see (terminal_run, terminal_read: use it for dev servers and long-running commands), and, when the user has turned it on, their screen, mouse and keyboard (pc_*). Some of these ask the user for approval first.)";
+
+/// `--mcp-config` for Claude Code. The token is read from the environment, not the command line.
+fn claude_mcp_args(mcp: &McpAccess) -> Vec<String> {
+    let cfg = json!({
+        "mcpServers": {
+            "oxide": {
+                "type": "http",
+                "url": mcp.url,
+                "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") }
+            }
+        }
+    });
+    // OXIDE's own gate asks the user, so Claude Code may call these without asking again.
+    vec!["--mcp-config".into(), cfg.to_string(), "--allowedTools".into(), "mcp__oxide".into()]
+}
+
+/// `-c mcp_servers.oxide.*` for Codex (streamable HTTP with a bearer token from the env).
+fn codex_mcp_args(mcp: &McpAccess) -> Vec<String> {
+    vec![
+        "-c".into(),
+        format!("mcp_servers.oxide.url={}", toml_string(&mcp.url)),
+        "-c".into(),
+        format!("mcp_servers.oxide.bearer_token_env_var={}", toml_string(MCP_TOKEN_ENV)),
+        // `codex exec` can't ask, so it would refuse every tool; OXIDE's own gate asks instead.
+        "-c".into(),
+        format!("mcp_servers.oxide.default_tools_approval_mode={}", toml_string("approve")),
+    ]
+}
+
+fn toml_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Subscription / CLI-backed driver for Claude Code, Codex CLI, Gemini CLI, and OpenCode.
@@ -193,13 +240,16 @@ impl CliAgentDriver {
         out
     }
 
-    fn binary_and_args(&self, prompt: &str) -> (&'static str, Vec<String>, bool) {
+    fn binary_and_args(&self, prompt: &str, mcp: Option<&McpAccess>) -> (&'static str, Vec<String>, bool) {
         match self.kind {
             DriverKind::ClaudeCli => {
                 let mut args = vec!["-p".into(), "--output-format".into(), "text".into()];
                 if let Some(m) = &self.model_override {
                     args.push("--model".into());
                     args.push(m.clone());
+                }
+                if let Some(mcp) = mcp {
+                    args.extend(claude_mcp_args(mcp));
                 }
                 ("claude", args, true)
             }
@@ -208,6 +258,9 @@ impl CliAgentDriver {
                 if let Some(m) = &self.model_override {
                     args.push("-m".into());
                     args.push(m.clone());
+                }
+                if let Some(mcp) = mcp {
+                    args.extend(codex_mcp_args(mcp));
                 }
                 args.push("-".into());
                 ("codex", args, true)
@@ -240,8 +293,13 @@ impl AgentDriver for CliAgentDriver {
         stream_tx: Option<mpsc::UnboundedSender<DriverStreamEvent>>,
         cancel: CancellationToken,
     ) -> OxideResult<DriverResponse> {
-        let full_prompt = Self::build_prompt_with_history(&req);
-        let (bin, args, pipe_stdin) = self.binary_and_args(&full_prompt);
+        let mut full_prompt = Self::build_prompt_with_history(&req);
+        // Only Claude Code and Codex are given OXIDE's MCP server so far.
+        let mcp = req.mcp.as_ref().filter(|_| matches!(self.kind, DriverKind::ClaudeCli | DriverKind::CodexCli));
+        if mcp.is_some() {
+            full_prompt.push_str(MCP_PROMPT_NOTE);
+        }
+        let (bin, args, pipe_stdin) = self.binary_and_args(&full_prompt, mcp);
         let resolved = resolve_cli_binary(bin).ok_or_else(|| OxideError::Driver {
             driver: self.kind.display_name().into(),
             message: format!("could not find `{bin}` on PATH (checked .exe/.cmd/.bat)"),
@@ -256,6 +314,9 @@ impl AgentDriver for CliAgentDriver {
             if !v.trim().is_empty() {
                 cmd.env(k, v);
             }
+        }
+        if let Some(mcp) = mcp {
+            cmd.env(MCP_TOKEN_ENV, &mcp.token);
         }
         if pipe_stdin {
             cmd.stdin(Stdio::piped());
@@ -567,6 +628,58 @@ fn native_tool_definitions() -> Value {
             }
         }
     ])
+}
+
+/// Which tools ask the user first, per autonomy mode. Shared by the API drivers' tool loop
+/// and the OXIDE MCP server the CLI drivers use.
+pub fn tool_gate(autonomy: AutonomyMode, tool: &str) -> Option<GateKind> {
+    match (autonomy, tool) {
+        (AutonomyMode::Ask, "write_file") => Some(GateKind::FileWrite),
+        (AutonomyMode::Ask | AutonomyMode::AutoEdit, "run_command" | "terminal_run") => Some(GateKind::ShellCommand),
+        // Reading is free; acting on pages (opening, clicking, typing) asks first.
+        (AutonomyMode::Ask | AutonomyMode::AutoEdit, "browser_open" | "browser_click" | "browser_type") => {
+            Some(GateKind::BrowserAction)
+        }
+        // Seeing the screen was allowed by arming; acting on it asks each time.
+        (AutonomyMode::Ask | AutonomyMode::AutoEdit, "pc_click" | "pc_type" | "pc_key" | "pc_scroll") => {
+            Some(GateKind::PcControl)
+        }
+        _ => None,
+    }
+}
+
+/// Browser tools (and PC tools when `with_pc`), in OpenAI function format.
+pub fn agent_tool_definitions(with_pc: bool) -> Vec<Value> {
+    let mut out: Vec<Value> = native_tool_definitions()
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|t| t.pointer("/function/name").and_then(|n| n.as_str()).is_some_and(|n| n.starts_with("browser_")))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if with_pc && let Some(pc) = pc_tool_definitions().as_array() {
+        out.extend(pc.iter().cloned());
+    }
+    out
+}
+
+/// Runs a browser or PC tool: (detail, output, ok, screenshot as base64 JPEG).
+pub async fn run_agent_tool(
+    browser: Option<&Arc<crate::browser::AgentBrowser>>,
+    pc: Option<&Arc<crate::pc::PcControl>>,
+    name: &str,
+    args_json: &str,
+) -> (String, String, bool, Option<String>) {
+    if name.starts_with("pc_") {
+        execute_pc_tool(pc, name, args_json).await
+    } else if name.starts_with("browser_") {
+        let (d, o, ok) = execute_browser_tool(browser, name, args_json).await;
+        (d, o, ok, None)
+    } else {
+        (name.into(), format!("unknown tool {name}"), false, None)
+    }
 }
 
 /// The `pc_*` tools. Offered to the model only while PC control is armed.
@@ -1028,24 +1141,8 @@ impl AgentDriver for OpenAiCompatDriver {
                 for call in calls {
                     tool_steps += 1;
 
-                    // Live Execution Gate check for write_file and run_command based on AutonomyMode
-                    let needs_gate = match (req.autonomy, call.function.name.as_str()) {
-                        (AutonomyMode::Ask, "write_file") => Some(GateKind::FileWrite),
-                        (AutonomyMode::Ask | AutonomyMode::AutoEdit, "run_command") => {
-                            Some(GateKind::ShellCommand)
-                        }
-                        // Reading is free; acting on pages (opening, clicking, typing) asks first.
-                        (
-                            AutonomyMode::Ask | AutonomyMode::AutoEdit,
-                            "browser_open" | "browser_click" | "browser_type",
-                        ) => Some(GateKind::BrowserAction),
-                        // Seeing the screen was allowed by arming; acting on it asks each time.
-                        (
-                            AutonomyMode::Ask | AutonomyMode::AutoEdit,
-                            "pc_click" | "pc_type" | "pc_key" | "pc_scroll",
-                        ) => Some(GateKind::PcControl),
-                        _ => None,
-                    };
+                    // Live Execution Gate check based on AutonomyMode
+                    let needs_gate = tool_gate(req.autonomy, &call.function.name);
                     if let (Some(gate_kind), Some(checker)) = (needs_gate, &req.gate_checker) {
                         let summary = format!("{}: {}", call.function.name, call.function.arguments);
                         let decision = tokio::select! {

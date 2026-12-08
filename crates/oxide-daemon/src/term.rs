@@ -9,6 +9,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -51,12 +52,16 @@ struct Term {
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     scrollback: Mutex<VecDeque<u8>>,
+    /// Bytes of output ever produced (the scrollback keeps only the tail).
+    written: AtomicU64,
     output: broadcast::Sender<Arc<[u8]>>,
 }
 
 #[derive(Default)]
 pub struct TermManager {
     terms: Mutex<HashMap<Uuid, Arc<Term>>>,
+    /// The terminal each chat's agent uses (via OXIDE's MCP `terminal_*` tools).
+    chat_terms: Mutex<HashMap<Uuid, Uuid>>,
 }
 
 impl TermManager {
@@ -114,6 +119,7 @@ impl TermManager {
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             scrollback: Mutex::new(VecDeque::new()),
+            written: AtomicU64::new(0),
             output: tx,
         });
 
@@ -133,13 +139,17 @@ impl TermManager {
                                 let mut sb = t.scrollback.lock().unwrap_or_else(|e| e.into_inner());
                                 // The cursor query is answered once, live; replaying it to a
                                 // client that attaches later would type a stray reply.
-                                if asks_cursor {
-                                    sb.extend(strip(&chunk, CURSOR_QUERY));
+                                let added = if asks_cursor {
+                                    let kept = strip(&chunk, CURSOR_QUERY);
+                                    sb.extend(kept.iter());
+                                    kept.len()
                                 } else {
                                     sb.extend(chunk.iter());
-                                }
+                                    n
+                                };
                                 let excess = sb.len().saturating_sub(SCROLLBACK_BYTES);
                                 sb.drain(..excess);
+                                t.written.fetch_add(added as u64, Ordering::SeqCst);
                             }
                             // ConPTY asks for the cursor position at startup and waits for
                             // the answer; a terminal UI replies, so reply when none is attached.
@@ -193,6 +203,43 @@ impl TermManager {
         let term = self.get(id)?;
         let sb = term.scrollback.lock().unwrap_or_else(|e| e.into_inner());
         Some(String::from_utf8_lossy(&sb.iter().copied().collect::<Vec<u8>>()).into_owned())
+    }
+
+    /// The chat's agent terminal, started in `cwd` the first time (or again if it exited).
+    pub fn terminal_for_chat(&self, chat: Uuid, cwd: &str) -> anyhow::Result<Uuid> {
+        let existing = self.chat_terms.lock().unwrap_or_else(|e| e.into_inner()).get(&chat).copied();
+        if let Some(id) = existing
+            && let Some(t) = self.get(id)
+            && t.info.lock().unwrap_or_else(|e| e.into_inner()).alive
+        {
+            return Ok(id);
+        }
+        let info = self.create(CreateTermRequest { cwd: Some(cwd.to_string()), cols: Some(120), rows: Some(32) })?;
+        if let Some(t) = self.get(info.id) {
+            t.info.lock().unwrap_or_else(|e| e.into_inner()).title = format!("agent {}", &chat.to_string()[..6]);
+        }
+        self.chat_terms.lock().unwrap_or_else(|e| e.into_inner()).insert(chat, info.id);
+        Ok(info.id)
+    }
+
+    /// The chat's agent terminal, if it has one.
+    pub fn chat_terminal(&self, chat: Uuid) -> Option<Uuid> {
+        self.chat_terms.lock().unwrap_or_else(|e| e.into_inner()).get(&chat).copied()
+    }
+
+    /// Total output bytes so far; pass to [`Self::output_since`] later.
+    pub fn output_mark(&self, id: Uuid) -> u64 {
+        self.get(id).map(|t| t.written.load(Ordering::SeqCst)).unwrap_or(0)
+    }
+
+    /// Output produced after `mark`, as text (what the scrollback still holds of it).
+    pub fn output_since(&self, id: Uuid, mark: u64) -> String {
+        let Some(t) = self.get(id) else { return String::new() };
+        let new = t.written.load(Ordering::SeqCst).saturating_sub(mark) as usize;
+        let sb = t.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+        let take = new.min(sb.len());
+        let bytes: Vec<u8> = sb.iter().skip(sb.len() - take).copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     pub fn exists(&self, id: Uuid) -> bool {

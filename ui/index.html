@@ -1773,9 +1773,10 @@
       <div style="display:flex; flex-direction:column; gap:6px; height:100%;">
         <div id="term-tabs" class="term-tabs"></div>
         <div id="term-slot" class="term-slot"><div class="muted mono" style="font-size:11px; padding:8px;">Starting shell…</div></div>
-        <div class="muted" style="font-size:10px;">Real shell (PowerShell on Windows) in the chat's folder. Code blocks in replies have <b>▶ TERM</b> to paste them here — nothing runs until you press Enter.</div>
+        <div class="muted" style="font-size:10px;">Real shell (PowerShell on Windows) in the chat's folder. Code blocks in replies have <b>▶ TERM</b> to paste them here — nothing runs until you press Enter. Terminals named <b>agent …</b> are the ones Claude Code / Codex use through OXIDE.</div>
       </div>`;
-    if (!TERMS.size) await syncTerminals();
+    // Always look: CLI agents open their own terminals through the MCP server.
+    await syncTerminals();
     if (!TERMS.size) await newTerminal();
     if (state.inspector !== 'term') return;
     renderTermTabs();

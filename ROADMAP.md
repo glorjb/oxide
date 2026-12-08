@@ -28,7 +28,8 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 ## ✅ Chunk 3 — Real terminal + agent browser
 - **Terminal:** `oxide-daemon::term` runs shells in a pseudo-terminal (ConPTY; PowerShell 7 when installed) streamed over `/api/term/{id}/ws`; 512 KB scrollback replays on reconnect. TERM tab uses vendored xterm.js with terminal tabs; shell code blocks get **▶ TERM** (pastes, never presses Enter).
 - **Agent browser:** `oxide-core::browser` drives headless Edge/Chrome over CDP with its own profile (`~/.oxide/browser-profile`, no personal logins), DevTools bound to 127.0.0.1, only http(s) pages. API-driver agents get `browser_open` / `browser_read` / `browser_click` / `browser_type`; open, click and type go through the Execution Gate (`BrowserAction`) in ASK and AUTO-EDIT. WEB tab shows a live screencast you can click, scroll and type into; STOP kills the process.
-- Later: expose the browser and terminal to CLI drivers (Claude Code, Codex) as an OXIDE MCP server; pop-out/fullscreen web view.
+- ✅ OXIDE MCP server (see below) gives CLI drivers the browser and terminal too.
+- Later: pop-out/fullscreen web view.
 
 ## ✅ Chunk 4 — PC control (opt-in)
 - `oxide-core::pc`: primary-screen capture (`xcap`, JPEG scaled to ≤1280 wide), window list, mouse/keyboard/scroll (`enigo`). Coordinates are screenshot pixels, mapped back to the screen (DPI-safe).
@@ -36,7 +37,7 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Off by default and never remembered across restarts. Kill switches: `■ HALT PC` (pulses while armed), `POST /api/pc-control/halt`, and the failsafe corner (mouse to top-left disarms within 150 ms, also checked before each action). Input is serialized so agents never interleave keystrokes.
 - Daemon: `GET /api/pc-control`, `GET /api/pc-control/screen`, `POST /api/pc-control/action` (the user's own remote view; same armed + failsafe rules, ready for the phone).
 - Settings → PC CONTROL: on/off, the safety rules in plain words, live view of the screen (click-through while on).
-- Later: window-scoped lock (agent may only touch one app); pc tools for CLI drivers via the planned OXIDE MCP server.
+- Later: window-scoped lock (agent may only touch one app).
 
 ## ✅ Chunk 5 — Remote access infrastructure (no site/APK yet)
 - Protocol written down in `docs/REMOTE.md`.
@@ -53,6 +54,14 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Slash commands: type `/` for built-ins (`/new`, `/compact`, `/export`, `/term`, `/web`, `/prompts`) and your own prompts from `~/.oxide/prompts/*.md`, `<project>/.oxide/prompts/*.md` and `~/.claude/commands/*.md` (`$ARGUMENTS` supported).
 - Split view: `◫` on any chat opens it beside the current one, with its own composer, live streaming, ⇄ SWAP and STOP.
 - Later: real worktree isolation (`git worktree add`); today the `wt/*` branch is only a label.
+
+## ✅ OXIDE MCP server for CLI drivers
+- The daemon serves MCP (streamable HTTP, JSON-RPC) at `POST /mcp/{chat}` on loopback only; the remote listener never serves it.
+- Each chat gets its own token (`oxm_…`, derived from the per-launch owner token, so nothing is stored). It reaches the CLI through the `OXIDE_MCP_TOKEN` environment variable, never the command line. Calls are accepted only while that chat has a turn running.
+- Claude Code gets it with `--mcp-config` (+ `--allowedTools mcp__oxide`), Codex with `-c mcp_servers.oxide.*` (`default_tools_approval_mode = "approve"`, because `codex exec` cannot ask). OXIDE's own Execution Gate asks the user, per the chat's autonomy mode, exactly as for API drivers.
+- Tools: `browser_open/read/click/type` (the shared WEB-tab browser), `terminal_run` / `terminal_read` (the chat's own `agent …` terminal in the TERM tab, good for dev servers), and `pc_*` (listed only while PC control is on). Every call appears in the timeline as `oxide:<tool>`.
+- Verified live: Claude Code 2.1 and Codex 0.164 both called `browser_open` through the gate.
+- Later: Gemini CLI and OpenCode (both support HTTP MCP servers in their settings files).
 
 ---
 

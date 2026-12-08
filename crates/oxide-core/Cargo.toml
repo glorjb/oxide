@@ -19,6 +19,7 @@ reqwest = { workspace = true }
 rusqlite = { workspace = true }
 ruzstd = "0.9"
 serde = { workspace = true }
+sha2 = "0.10"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
