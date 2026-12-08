@@ -543,6 +543,7 @@ async fn list_models() -> impl IntoResponse {
         "claude_cli": ["sonnet", "opus", "haiku", "default"],
         "codex_cli": codex,
         "gemini_cli": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "default"],
+        "antigravity_cli": ["default"],
         "open_code_cli": ["opencode-default", "default"],
         "groq_api": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "deepseek-r1-distill-llama-70b", "qwen-qwq-32b", "mixtral-8x7b-32768"],
         "open_ai_compatible": ["gpt-4.1", "gpt-4.1-mini", "o3", "o4-mini", "gpt-4o"],
@@ -637,7 +638,7 @@ async fn fs_list(Query(q): Query<PathQuery>) -> Result<impl IntoResponse, ApiErr
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
     let canonical = std::fs::canonicalize(&base).unwrap_or(base);
-    let parent = canonical.parent().map(|p| display_path(p));
+    let parent = canonical.parent().map(display_path);
     Ok(Json(serde_json::json!({
         "dir": display_path(&canonical),
         "parent": parent,

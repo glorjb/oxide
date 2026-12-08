@@ -1422,6 +1422,11 @@ fn build_driver(
                 env,
             ))
         }
+        DriverKind::AntigravityCli => Box::new(CliAgentDriver::new(
+            DriverKind::AntigravityCli,
+            pick_cli_model(""),
+            vec![],
+        )),
         DriverKind::OpenCodeCli => Box::new(CliAgentDriver::new(
             DriverKind::OpenCodeCli,
             None,
@@ -1472,6 +1477,7 @@ fn default_model_for(kind: &DriverKind) -> String {
             .next()
             .unwrap_or_else(|| "default".into()),
         DriverKind::GeminiCli => "gemini-2.5-pro".into(),
+        DriverKind::AntigravityCli => "default".into(),
         DriverKind::OpenCodeCli => "opencode-default".into(),
         DriverKind::GroqApi => "llama-3.3-70b-versatile".into(),
         DriverKind::OpenAiCompatible => "gpt-4.1".into(),

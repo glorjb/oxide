@@ -202,6 +202,54 @@ fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Per-turn system settings JSON for Gemini CLI (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`).
+/// The bearer token is referenced via `$OXIDE_MCP_TOKEN` and supplied in the child env,
+/// never written to disk or argv.
+fn gemini_mcp_settings_json(mcp: &McpAccess) -> String {
+    json!({
+        "mcpServers": {
+            "oxide": {
+                "httpUrl": mcp.url,
+                "headers": { "Authorization": format!("Bearer ${MCP_TOKEN_ENV}") },
+                "trust": true
+            }
+        }
+    })
+    .to_string()
+}
+
+/// Inline JSON config for OpenCode (`OPENCODE_CONFIG_CONTENT`).
+/// Expands `{env:OXIDE_MCP_TOKEN}` at load time so the token never appears in argv or on disk.
+fn opencode_mcp_config_json(mcp: &McpAccess) -> String {
+    json!({
+        "mcp": {
+            "oxide": {
+                "type": "remote",
+                "url": mcp.url,
+                "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}") }
+            }
+        }
+    })
+    .to_string()
+}
+
+/// Removes a per-turn temp config file automatically when the turn finishes or is cancelled.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_gemini_mcp_temp_file(mcp: &McpAccess) -> OxideResult<TempFileGuard> {
+    let dir = crate::extensions::default_oxide_home().join("tmp");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("gemini-mcp-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, gemini_mcp_settings_json(mcp))?;
+    Ok(TempFileGuard(path))
+}
+
 /// Subscription / CLI-backed driver for Claude Code, Codex CLI, Gemini CLI, and OpenCode.
 /// Streams stdout lines in real time and passes multi-turn context / session resume cleanly.
 pub struct CliAgentDriver {
@@ -271,11 +319,41 @@ impl CliAgentDriver {
                     args.push("-m".into());
                     args.push(m.clone());
                 }
+                if mcp.is_some() {
+                    args.push("--allowed-mcp-server-names".into());
+                    args.push("oxide".into());
+                }
+                // `-p ""` enables headless mode while reading the full prompt from stdin.
                 args.push("-p".into());
-                args.push(prompt.to_string());
-                ("gemini", args, false)
+                args.push(String::new());
+                ("gemini", args, true)
             }
-            DriverKind::OpenCodeCli => ("opencode", vec!["run".into(), prompt.to_string()], false),
+            DriverKind::AntigravityCli => {
+                let mut args = vec!["-p".into(), "--output-format".into(), "text".into()];
+                if let Some(m) = &self.model_override
+                    && m != "default"
+                {
+                    args.push("--model".into());
+                    args.push(m.clone());
+                }
+                ("agy", args, true)
+            }
+            DriverKind::OpenCodeCli => {
+                let mut args = vec!["run".into()];
+                if mcp.is_some() {
+                    // `--standalone` ensures OpenCode's server reads this turn's OPENCODE_CONFIG_CONTENT
+                    // and OXIDE_MCP_TOKEN; `--auto` delegates approval to OXIDE's own Execution Gate.
+                    args.push("--standalone".into());
+                    args.push("--auto".into());
+                }
+                if let Some(m) = &self.model_override
+                    && m != "opencode-default"
+                {
+                    args.push("-m".into());
+                    args.push(m.clone());
+                }
+                ("opencode", args, true)
+            }
             _ => ("echo", vec![prompt.to_string()], false),
         }
     }
@@ -294,8 +372,15 @@ impl AgentDriver for CliAgentDriver {
         cancel: CancellationToken,
     ) -> OxideResult<DriverResponse> {
         let mut full_prompt = Self::build_prompt_with_history(&req);
-        // Only Claude Code and Codex are given OXIDE's MCP server so far.
-        let mcp = req.mcp.as_ref().filter(|_| matches!(self.kind, DriverKind::ClaudeCli | DriverKind::CodexCli));
+        let mcp = req.mcp.as_ref().filter(|_| {
+            matches!(
+                self.kind,
+                DriverKind::ClaudeCli
+                    | DriverKind::CodexCli
+                    | DriverKind::GeminiCli
+                    | DriverKind::OpenCodeCli
+            )
+        });
         if mcp.is_some() {
             full_prompt.push_str(MCP_PROMPT_NOTE);
         }
@@ -315,9 +400,23 @@ impl AgentDriver for CliAgentDriver {
                 cmd.env(k, v);
             }
         }
-        if let Some(mcp) = mcp {
+        let _temp_guard: Option<TempFileGuard> = if let Some(mcp) = mcp {
             cmd.env(MCP_TOKEN_ENV, &mcp.token);
-        }
+            match self.kind {
+                DriverKind::GeminiCli => {
+                    let guard = write_gemini_mcp_temp_file(mcp)?;
+                    cmd.env("GEMINI_CLI_SYSTEM_SETTINGS_PATH", &guard.0);
+                    Some(guard)
+                }
+                DriverKind::OpenCodeCli => {
+                    cmd.env("OPENCODE_CONFIG_CONTENT", opencode_mcp_config_json(mcp));
+                    None
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         if pipe_stdin {
             cmd.stdin(Stdio::piped());
         } else {
@@ -1455,7 +1554,7 @@ pub fn codex_last_working_model(home: &Path) -> Option<String> {
     let dir = home.join(".codex").join("sessions");
     let mut files = Vec::new();
     collect_rollouts(&dir, 4, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
     files.into_iter().take(25).find_map(|(path, _)| {
         let raw = std::fs::read(&path).ok()?;
         let text = String::from_utf8_lossy(&raw);
@@ -1484,5 +1583,81 @@ fn collect_rollouts(dir: &Path, depth: u32, out: &mut Vec<(PathBuf, std::time::S
         {
             out.push((path, meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_cli_tests {
+    use super::*;
+
+    fn sample_mcp() -> McpAccess {
+        McpAccess {
+            url: "http://127.0.0.1:4097/mcp/test-chat-id".into(),
+            token: "oxm_super_secret_token_do_not_leak".into(),
+        }
+    }
+
+    #[test]
+    fn gemini_mcp_config_and_args_keep_token_out_of_argv_and_file() {
+        let mcp = sample_mcp();
+        let json_str = gemini_mcp_settings_json(&mcp);
+        assert!(
+            !json_str.contains(&mcp.token),
+            "MCP token must never be written into Gemini settings JSON"
+        );
+        let parsed: Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["mcpServers"]["oxide"]["httpUrl"], mcp.url);
+        assert_eq!(
+            parsed["mcpServers"]["oxide"]["headers"]["Authorization"],
+            format!("Bearer ${MCP_TOKEN_ENV}")
+        );
+        assert_eq!(parsed["mcpServers"]["oxide"]["trust"], true);
+
+        let drv = CliAgentDriver::new(DriverKind::GeminiCli, Some("gemini-2.5-pro".into()), vec![]);
+        let (bin, args, pipe_stdin) = drv.binary_and_args("hello \"world\"\nline 2", Some(&mcp));
+        assert_eq!(bin, "gemini");
+        assert!(pipe_stdin, "Gemini prompt should go over stdin");
+        assert!(args.iter().all(|a| !a.contains(&mcp.token)));
+        assert!(args.iter().all(|a| !a.contains("hello")));
+        assert!(args.windows(2).any(|w| w == ["--allowed-mcp-server-names", "oxide"]));
+        assert!(args.windows(2).any(|w| w == ["-p", ""]));
+    }
+
+    #[test]
+    fn opencode_mcp_config_and_args_keep_token_out_of_argv_and_config() {
+        let mcp = sample_mcp();
+        let json_str = opencode_mcp_config_json(&mcp);
+        assert!(
+            !json_str.contains(&mcp.token),
+            "MCP token must never be embedded in OPENCODE_CONFIG_CONTENT"
+        );
+        let parsed: Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["mcp"]["oxide"]["type"], "remote");
+        assert_eq!(parsed["mcp"]["oxide"]["url"], mcp.url);
+        assert_eq!(
+            parsed["mcp"]["oxide"]["headers"]["Authorization"],
+            format!("Bearer {{env:{MCP_TOKEN_ENV}}}")
+        );
+
+        let drv = CliAgentDriver::new(DriverKind::OpenCodeCli, None, vec![]);
+        let (bin, args, pipe_stdin) = drv.binary_and_args("multi\nline prompt", Some(&mcp));
+        assert_eq!(bin, "opencode");
+        assert!(pipe_stdin, "OpenCode prompt should go over stdin");
+        assert!(args.iter().all(|a| !a.contains(&mcp.token)));
+        assert!(args.iter().all(|a| !a.contains("multi")));
+        assert!(args.contains(&"--standalone".to_string()));
+        assert!(args.contains(&"--auto".to_string()));
+    }
+
+    #[test]
+    fn antigravity_cli_uses_print_mode_and_stdin() {
+        let drv = CliAgentDriver::new(DriverKind::AntigravityCli, Some("gemini-4-neon".into()), vec![]);
+        let (bin, args, pipe_stdin) = drv.binary_and_args("hello from oxide", None);
+        assert_eq!(bin, "agy");
+        assert!(pipe_stdin);
+        assert!(args.contains(&"-p".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "text"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "gemini-4-neon"]));
+        assert!(args.iter().all(|a| !a.contains("hello")));
     }
 }

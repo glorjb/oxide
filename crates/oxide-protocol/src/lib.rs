@@ -9,6 +9,7 @@ pub enum DriverKind {
     ClaudeCli,
     CodexCli,
     GeminiCli,
+    AntigravityCli,
     OpenCodeCli,
     GroqApi,
     OpenAiCompatible,
@@ -23,6 +24,7 @@ impl DriverKind {
             Self::ClaudeCli => "Claude Code (5h / Weekly)",
             Self::CodexCli => "Codex CLI (5h / Weekly)",
             Self::GeminiCli => "Gemini CLI (Rolling)",
+            Self::AntigravityCli => "Antigravity CLI (agy)",
             Self::OpenCodeCli => "OpenCode CLI",
             Self::GroqApi => "Groq API",
             Self::OpenAiCompatible => "OpenAI-Compatible API",
@@ -34,7 +36,11 @@ impl DriverKind {
     pub fn is_subscription_backed(&self) -> bool {
         matches!(
             self,
-            Self::ClaudeCli | Self::CodexCli | Self::GeminiCli | Self::OpenCodeCli
+            Self::ClaudeCli
+                | Self::CodexCli
+                | Self::GeminiCli
+                | Self::AntigravityCli
+                | Self::OpenCodeCli
         )
     }
 }

@@ -157,7 +157,8 @@ pub fn app_driver(app: &str) -> DriverKind {
     match app {
         APP_CLAUDE => DriverKind::ClaudeCli,
         APP_CODEX => DriverKind::CodexCli,
-        APP_ANTIGRAVITY | APP_GEMINI => DriverKind::GeminiCli,
+        APP_ANTIGRAVITY => DriverKind::AntigravityCli,
+        APP_GEMINI => DriverKind::GeminiCli,
         APP_OPENCODE => DriverKind::OpenCodeCli,
         _ => DriverKind::Mock,
     }

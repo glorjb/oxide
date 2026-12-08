@@ -46,6 +46,7 @@ fn parse_driver(s: &str) -> DriverKind {
         "claude" => DriverKind::ClaudeCli,
         "codex" => DriverKind::CodexCli,
         "gemini" => DriverKind::GeminiCli,
+        "antigravity" | "agy" => DriverKind::AntigravityCli,
         "opencode" => DriverKind::OpenCodeCli,
         "groq" => DriverKind::GroqApi,
         "local" => DriverKind::LocalServer,

@@ -393,6 +393,7 @@
                   <option value="claude_cli">CLAUDE CODE (5h / WEEKLY)</option>
                   <option value="codex_cli">CODEX CLI (5h / WEEKLY)</option>
                   <option value="gemini_cli">GEMINI CLI (ROLLING)</option>
+                  <option value="antigravity_cli">ANTIGRAVITY CLI (agy)</option>
                   <option value="open_code_cli">OPENCODE CLI</option>
                   <option value="groq_api">GROQ API ($/TOK)</option>
                   <option value="local_server">LOCAL GPU SERVER ($0)</option>
@@ -641,7 +642,7 @@
   const appLabel = a => APP_LABEL[a] || a || 'OXIDE';
 
   const DRIVER_LABEL = {
-    claude_cli: 'CLAUDE CODE', codex_cli: 'CODEX', gemini_cli: 'GEMINI CLI', open_code_cli: 'OPENCODE',
+    claude_cli: 'CLAUDE CODE', codex_cli: 'CODEX', gemini_cli: 'GEMINI CLI', antigravity_cli: 'ANTIGRAVITY', open_code_cli: 'OPENCODE',
     groq_api: 'GROQ', local_server: 'LOCAL GPU', open_ai_compatible: 'OPENAI API', mock: 'OXIDE SIM'
   };
   const driverLabel = d => DRIVER_LABEL[d] || String(d || '?').toUpperCase();
@@ -950,6 +951,7 @@
     claude_cli: ['sonnet', 'opus', 'haiku', 'default'],
     codex_cli: ['gpt-5-codex', 'o3', 'o4-mini', 'gpt-5', 'default'],
     gemini_cli: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash', 'default'],
+    antigravity_cli: ['default'],
     open_code_cli: ['opencode-default', 'default'],
     groq_api: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'deepseek-r1-distill-llama-70b', 'qwen-qwq-32b', 'mixtral-8x7b-32768'],
     open_ai_compatible: ['gpt-4.1', 'gpt-4.1-mini', 'o3', 'o4-mini', 'gpt-4o'],

@@ -62,6 +62,7 @@ pub fn probe_all(
         claude_snapshot(home, find("Claude Code"), now),
         codex_snapshot(home, find("Codex CLI"), now),
         gemini_snapshot(home, find("Gemini CLI"), now),
+        plain_cli("Antigravity CLI", DriverKind::AntigravityCli, "agy"),
         plain_cli("OpenCode CLI", DriverKind::OpenCodeCli, "opencode"),
         api_snapshot(
             "Groq API",
@@ -188,7 +189,7 @@ fn codex_snapshot(home: Option<&Path>, manual: Option<&ManualLimit>, now: DateTi
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
     });
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     for (path, _) in files.into_iter().take(20) {
         if let Some(found) = latest_codex_limits(&path) {

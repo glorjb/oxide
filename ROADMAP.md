@@ -58,10 +58,11 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 ## ✅ OXIDE MCP server for CLI drivers
 - The daemon serves MCP (streamable HTTP, JSON-RPC) at `POST /mcp/{chat}` on loopback only; the remote listener never serves it.
 - Each chat gets its own token (`oxm_…`, derived from the per-launch owner token, so nothing is stored). It reaches the CLI through the `OXIDE_MCP_TOKEN` environment variable, never the command line. Calls are accepted only while that chat has a turn running.
-- Claude Code gets it with `--mcp-config` (+ `--allowedTools mcp__oxide`), Codex with `-c mcp_servers.oxide.*` (`default_tools_approval_mode = "approve"`, because `codex exec` cannot ask). OXIDE's own Execution Gate asks the user, per the chat's autonomy mode, exactly as for API drivers.
+- Claude Code gets it with `--mcp-config` (+ `--allowedTools mcp__oxide`), Codex with `-c mcp_servers.oxide.*` (`default_tools_approval_mode = "approve"`, because `codex exec` cannot ask), Gemini CLI with a per-turn `GEMINI_CLI_SYSTEM_SETTINGS_PATH` file (`$OXIDE_MCP_TOKEN`, `trust: true`, `--allowed-mcp-server-names oxide`, prompt via stdin), and OpenCode with `OPENCODE_CONFIG_CONTENT` (`{env:OXIDE_MCP_TOKEN}`, `--standalone --auto`, prompt via stdin). OXIDE's own Execution Gate asks the user, per the chat's autonomy mode, exactly as for API drivers.
 - Tools: `browser_open/read/click/type` (the shared WEB-tab browser), `terminal_run` / `terminal_read` (the chat's own `agent …` terminal in the TERM tab, good for dev servers), and `pc_*` (listed only while PC control is on). Every call appears in the timeline as `oxide:<tool>`.
-- Verified live: Claude Code 2.1 and Codex 0.164 both called `browser_open` through the gate.
-- Later: Gemini CLI and OpenCode (both support HTTP MCP servers in their settings files).
+- Verified live: Claude Code 2.1 and Codex 0.164 both called `browser_open` through the gate; Gemini CLI and OpenCode MCP configs/stdin are unit-tested (Gemini CLI needs user login before live testing).
+- Also added **Antigravity CLI (`agy`)** as a first-class subscription driver (`agy -p --output-format text`, prompt via stdin, default driver for imported Antigravity chats).
+- Later: wire OXIDE's MCP server into Antigravity CLI (`agy --settings`) once verified.
 
 ---
 
