@@ -530,6 +530,7 @@ pub struct McpServerConfig {
 #[serde(rename_all = "snake_case")]
 pub enum VoiceBackendKind {
     LocalWhisper,
+    LocalPiper,
     LocalKokoro,
     OsNative,
     GeminiCloud,

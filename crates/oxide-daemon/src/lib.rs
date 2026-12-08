@@ -150,6 +150,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcps/{id}/toggle", post(toggle_mcp))
         .route("/mcps/{id}/probe", post(probe_mcp))
         .route("/voice", get(get_voice).put(update_voice))
+        .route("/voice/status", get(get_voice_status))
+        .route("/voice/stt", post(voice_stt))
+        .route("/voice/tts", post(voice_tts))
         .route("/memory", get(list_memory).post(upsert_memory))
         .route("/extensions", get(list_extensions))
         .route("/prompts", get(list_prompts))
@@ -953,6 +956,35 @@ async fn pc_lock(
 ) -> impl IntoResponse {
     let locked = st.engine.pc().set_locked_app(req.app);
     Json(serde_json::json!({ "locked_app": locked }))
+}
+
+async fn get_voice_status(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.local_voice_status()?))
+}
+
+async fn voice_stt(
+    State(st): State<AppState>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let text = st.engine.voice_transcribe(&body, "audio/wav").await?;
+    Ok(Json(serde_json::json!({ "text": text })))
+}
+
+#[derive(Deserialize)]
+struct VoiceTtsRequest {
+    text: String,
+    voice: Option<String>,
+}
+
+async fn voice_tts(
+    State(st): State<AppState>,
+    Json(req): Json<VoiceTtsRequest>,
+) -> Result<Response, ApiError> {
+    let wav = st
+        .engine
+        .voice_synthesize(&req.text, req.voice.as_deref())
+        .await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "audio/wav")], wav).into_response())
 }
 
 fn is_autostart_enabled() -> bool {

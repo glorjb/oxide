@@ -1597,6 +1597,26 @@ impl OxideEngine {
         Ok(cfg)
     }
 
+    pub fn local_voice_status(&self) -> OxideResult<crate::voice::LocalVoiceStatus> {
+        let cfg = self.store.load_voice_config()?;
+        Ok(crate::voice::probe_local_voice(&self.oxide_home, &cfg))
+    }
+
+    pub async fn voice_transcribe(&self, audio_bytes: &[u8], mime: &str) -> OxideResult<String> {
+        use crate::voice::SttProvider;
+        let cfg = self.store.load_voice_config()?;
+        let stt = crate::voice::WhisperCppStt::new(self.oxide_home.clone(), &cfg);
+        stt.transcribe(audio_bytes, mime).await
+    }
+
+    pub async fn voice_synthesize(&self, text: &str, voice_override: Option<&str>) -> OxideResult<Vec<u8>> {
+        use crate::voice::TtsProvider;
+        let cfg = self.store.load_voice_config()?;
+        let voice = voice_override.unwrap_or(&cfg.tts_voice);
+        let tts = crate::voice::PiperTts::new(self.oxide_home.clone(), &cfg);
+        tts.synthesize(text, voice).await
+    }
+
     pub async fn get_quotas(&self) -> Vec<QuotaSnapshot> {
         let today_usd: f64 = self
             .sessions

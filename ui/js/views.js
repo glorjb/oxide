@@ -1164,9 +1164,10 @@
           <hr style="border:none; border-top:1px var(--border-style) var(--border);" />
           <label>TTS Backend
             <select id="tts-backend" style="width:100%; padding:6px; margin-top:4px;">
-              ${['os_native','local_kokoro','gemini_cloud','open_ai_cloud','eleven_labs_cloud','custom_open_ai_compatible'].map(k => `<option value="${k}" ${v.tts_backend === k ? 'selected' : ''}>${k.toUpperCase()}</option>`).join('')}
+              ${['os_native','local_piper','local_kokoro','gemini_cloud','open_ai_cloud','eleven_labs_cloud','custom_open_ai_compatible'].map(k => `<option value="${k}" ${v.tts_backend === k ? 'selected' : ''}>${k.toUpperCase()}</option>`).join('')}
             </select>
           </label>
+          <div class="muted" style="font-size:10.5px;">Local voice stays optional with 0 MB RAM overhead when idle: place <code>whisper-cli</code> + <code>ggml-*.bin</code> and/or <code>piper</code> + <code>*.onnx</code> on PATH or in <code>~/.oxide/voice/</code>.</div>
           <label>TTS Voice <input id="tts-voice" value="${esc(v.tts_voice)}" style="width:100%; padding:6px; margin-top:4px;" /></label>
           <label>Custom TTS Endpoint (optional) <input id="tts-endpoint" value="${esc(v.tts_endpoint || '')}" placeholder="http://127.0.0.1:8880/v1/audio/speech" style="width:100%; padding:6px; margin-top:4px;" /></label>
           <label style="display:flex; align-items:center; gap:8px; cursor:pointer;"><input type="checkbox" id="tts-speak" ${v.speak_status_updates ? 'checked' : ''} /> Speak status updates when an agent finishes</label>

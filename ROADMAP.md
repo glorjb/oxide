@@ -95,6 +95,10 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Implemented real JSON-RPC 2.0 MCP client in `oxide-core::mcp` supporting both **stdio** and **Streamable HTTP** transports (`initialize`, `tools/list`, `tools/call`). Enabled external MCP servers automatically expose their tools (`mcp__<server>__<tool>`) to API drivers through the same Execution Gate (`GateKind::McpTool`), plus `POST /api/mcps` and `POST /api/mcps/{id}/probe` in Settings → `04`.
 - Added **window-scoped lock** to `oxide-core::pc` (`check_window_lock`, `GET /api/pc-control/windows`, `POST /api/pc-control/lock`): when locked to one app, pointer clicks outside that app's window bounds and keyboard input while another app is focused are refused (`PcError::WindowLocked`).
 
+## ✅ Chunk H — Local optional voice (`whisper.cpp` STT + `Piper` TTS)
+- Implemented `WhisperCppStt` (`SttProvider` for `VoiceBackendKind::LocalWhisper`) and `PiperTts` (`TtsProvider` for `VoiceBackendKind::LocalPiper`) in `oxide-core::voice` using on-demand subprocess execution with automatic temp-file cleanup so **0 MB RAM** is used when idle and no heavy ML crates are linked.
+- Added `GET /api/voice/status`, `POST /api/voice/stt`, and `POST /api/voice/tts` in `oxide-daemon` plus `LOCAL_PIPER` option in Settings → `03 / VOICE`.
+
 ---
 
 ## How the APK can work while the PC is off
