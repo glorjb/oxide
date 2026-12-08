@@ -1,0 +1,84 @@
+# OXIDE Roadmap
+
+Work ships one chunk at a time, each as its own commit set with tests. Status: ✅ done · 🚧 in progress · ⏳ planned.
+
+## ✅ Chunk 0 — Foundations
+- Git repository + baseline commit.
+- **Daemon security:** per-launch bearer token, loopback `Host` allow-list (DNS-rebinding), `Origin` must match, no CORS. Token injected into the UI; `ox` reads `~/.oxide/daemon.token`.
+
+## 🚧 Chunk 1 — UI polish, Simple/Pro mode, message actions, usage UI
+- Global scrollbar fix (thin themed scrollbars, no horizontal bar on inspector tabs); strip Windows `\\?\` prefixes from paths.
+- `[SIMPLE | PRO]` switch. Simple = 2-pane chat (hides inspector, HALT PC, MCP, worktree, /compact). Pro = full 3-pane with collapsible left/right rails.
+- Under every message: `COPY`, `⑂ FORK` (new chat from that turn), `↻ RETRY` (re-run the user turn). Syntax-highlighted code blocks with per-block COPY. Long CLI errors collapse to a one-line summary.
+- Per-turn driver/model badge stored on each turn (old replies keep their real driver after a switch).
+- Usage popover: 5h + weekly bars (green → amber → red), live reset countdowns, per provider; sidebar search (`Ctrl+F`) and pinned (`★`) chats.
+- Motion: animated tab indicator, panel collapse, message entry, typing shimmer; respects `prefers-reduced-motion`.
+
+## ⏳ Chunk 2 — Universal chat importer + "Continue Anywhere"
+- Rust parsers in `oxide-core::import`: Claude Code (`~/.claude/projects/*/*.jsonl`), Codex (`~/.codex/sessions/**/rollout-*.jsonl`), Gemini CLI / Antigravity (`~/.gemini/…`), OpenCode (its storage dir). Each parser is tolerant (skips unknown records) and tested against fixture files.
+- Imported sessions keep `source_app`, `source_path`, `project_dir`; re-import is idempotent (keyed by source id + mtime).
+- Sidebar grouping: by Source App, by Project Folder, or Custom Groups (user-defined, drag to assign). Rename/merge project folders.
+- Continue Anywhere: any imported chat can be resumed on any driver; history is replayed into the prompt (CLI drivers) or the message list (API drivers).
+
+## ⏳ Chunk 3 — Real terminal + agent browser
+- `TERM`: live PTY (`portable-pty`) streamed over the authenticated WebSocket, multiple tabs, resize, scrollback; xterm.js-style renderer vendored locally.
+- `WEB`: built-in browser as a second WebView (wry) or CDP-driven Edge/Chrome. Agent tools: navigate, click, type, read text, console logs, screenshot. "Take over" toggle hands control to you.
+
+## ⏳ Chunk 4 — PC control (opt-in)
+- Screen/window capture (`xcap`) + mouse/keyboard (`enigo`) exposed as agent tools.
+- Every action passes the Execution Gate unless the session is armed; optional window-scoped lock (agent may only touch one app); global `Ctrl+Shift+Esc` and `■ HALT PC` kill switch; on-screen "agent is driving" overlay; action log.
+
+## ⏳ Chunk 5 — Remote access infrastructure (no site/APK yet)
+- Paired devices: QR pairing payload (daemon URL + one-time code + daemon public key) → per-device scoped token, listed/revocable in Settings.
+- Bind config: loopback (default) / LAN / Tailscale; extra allowed hosts feed the auth guard; TLS when not loopback.
+- Protocol v1 for remote clients: event log sync (`GET /api/sync/events?since=<seq>`), outbox (`POST /api/outbox` for queued prompts), push hooks (ntfy / FCM relay) for gate approvals and "task finished".
+- Versioned OpenAPI/JSON schema generated from `oxide-protocol`, so the website and APK are thin clients.
+
+## ⏳ Chunk 6 — Quality-of-life extras (from your list)
+- API keys in the OS keychain (`keyring`) instead of SQLite.
+- Real on-disk rewind: git tree snapshot per turn (`git stash create`/`write-tree` into `refs/oxide/checkpoints/*`), restore files on `↺ REWIND`.
+- Real worktree isolation (`git worktree add`) — today the `wt/*` branch is only a label.
+- System tray + chime + OS toast when a background agent finishes or hits a gate.
+- Custom slash commands from `~/.oxide/prompts/*.md` with `/` autocomplete.
+- Split view: two chats side by side in Pro mode.
+
+---
+
+## How the APK can work while the PC is off
+
+The subscription CLIs (Claude Code, Codex, Gemini CLI) run **on the PC**, so "PC off" means those drivers are unavailable unless something else runs them. The design gives the phone four tiers, tried in order:
+
+| Tier | When | How |
+|---|---|---|
+| **1. Direct** | PC online (LAN/Tailscale) | Phone talks to `oxide-daemon` with its paired-device token. Full feature set. |
+| **2. Wake** | PC asleep/off but plugged in | Phone sends Wake-on-LAN through an always-on box on the home network (router with WoL, Raspberry Pi, or a Tailscale subnet router). PC boots, OXIDE autostarts, drains the queue, optionally sleeps again. |
+| **3. Standalone** | PC unreachable | Phone runs chats itself against **API drivers** (Groq, OpenRouter, Anthropic/OpenAI API keys stored in Android Keystore). Same protocol types, local SQLite on the phone. |
+| **4. Queue** | Work that needs the PC (CLI subscriptions, repo edits, PC control) | Phone writes the task to an **outbox**. Delivered on next contact; result pushed back as a notification. |
+
+**Optional always-on runner:** a small Linux VPS or home server running headless `oxide-daemon` (Claude Code and Codex CLIs both run on Linux with subscription login). The phone pairs with it like a second PC; repos sync via git. This is the only way to use subscription CLIs with the PC truly off.
+
+**Sync model:** sessions are an append-only event log (turn added, tool result, gate decision…) with per-device sequence numbers. Phone and PC exchange events since their last known sequence; conflicts are impossible for appends, and edits (rename, pin, group) are last-writer-wins by timestamp. This is why Chunk 5 adds the `/api/sync/events` endpoint before any client exists.
+
+**Relay for queueing without exposing the PC:** a tiny mailbox service (e.g. a Cloudflare Worker + Durable Object, free tier) stores **end-to-end encrypted** blobs keyed by device. The relay can't read them; PC and phone hold the keys from QR pairing. Without a relay, the queue still works over Tailscale whenever both are online.
+
+---
+
+## More ideas worth considering
+
+**Multi-agent (the core promise, not built yet)**
+- **Council / race:** send one prompt to 2–4 drivers in parallel, show answers side by side, pick one or let a judge model merge them.
+- **Planner → workers:** one agent writes a task list, each task runs on a cheaper driver in its own worktree, results merge back.
+- **Quota-aware router:** "Auto" driver picks by remaining 5h/weekly quota and task type; falls back Claude → Codex → Gemini → Groq when one is exhausted.
+
+**Make existing features real**
+- Real MCP client (stdio + HTTP) so the MCP list actually gives agents tools.
+- Voice: local Whisper (whisper.cpp) STT and Piper TTS behind the existing traits.
+- CLI drivers in streaming JSON mode (`claude -p --output-format stream-json`, `codex exec --json`) so tool calls and tokens stream live instead of one blob.
+
+**Everyday QoL**
+- Per-hunk accept/reject in the DIFF tab.
+- Scheduled agents ("every morning, run tests and summarise failures").
+- Session search across all chats (full-text, SQLite FTS5).
+- Export a chat as a shareable HTML page.
+- Auto-update + crash recovery (reopen running sessions after a restart).
+- Push notifications to the phone for gates even before the APK exists (ntfy.sh topic).
