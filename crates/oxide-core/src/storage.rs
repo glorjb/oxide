@@ -13,6 +13,7 @@ use crate::error::{OxideError, OxideResult};
 /// MCP server configs, voice settings, and spend telemetry.
 pub struct OxideStore {
     conn: Mutex<Connection>,
+    persistent: bool,
 }
 
 impl OxideStore {
@@ -25,15 +26,22 @@ impl OxideStore {
         let conn = Connection::open(path)?;
         let store = Self {
             conn: Mutex::new(conn),
+            persistent: true,
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// False for the in-memory store used by tests.
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
     }
 
     pub fn open_in_memory() -> OxideResult<Self> {
         let conn = Connection::open_in_memory()?;
         let store = Self {
             conn: Mutex::new(conn),
+            persistent: false,
         };
         store.migrate()?;
         Ok(store)

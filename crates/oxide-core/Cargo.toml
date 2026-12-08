@@ -28,3 +28,9 @@ toml = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 xcap = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }

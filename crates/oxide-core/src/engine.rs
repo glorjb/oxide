@@ -514,6 +514,38 @@ impl OxideEngine {
         session_id: Uuid,
         checkpoint_id: &str,
     ) -> OxideResult<Session> {
+        self.rewind_with_files(session_id, checkpoint_id).await.map(|(s, _)| s)
+    }
+
+    /// Rewinds the timeline and, when a file snapshot exists for the checkpoint, the files.
+    /// The file state from before the rewind is kept, so the rewind itself can be undone.
+    pub async fn rewind_with_files(
+        &self,
+        session_id: Uuid,
+        checkpoint_id: &str,
+    ) -> OxideResult<(Session, Option<crate::worktree::RestoreReport>)> {
+        let repo = self.get_session(session_id).await?.repo_path;
+        let cp_ref = crate::worktree::checkpoint_ref(&session_id, checkpoint_id);
+        let dir = std::path::PathBuf::from(&repo);
+        let has_snapshot = crate::worktree::is_git_repo(&dir).await
+            && tokio::process::Command::new("git")
+                .args(["rev-parse", "--verify", "-q", &cp_ref])
+                .current_dir(&dir)
+                .output()
+                .await
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        let files = if has_snapshot {
+            let undo = format!("{cp_ref}-undo-{}", Utc::now().timestamp());
+            Some(crate::worktree::restore(&dir, &cp_ref, &undo).await?)
+        } else {
+            None
+        };
+        let session = self.rewind_timeline(session_id, checkpoint_id).await?;
+        Ok((session, files))
+    }
+
+    async fn rewind_timeline(&self, session_id: Uuid, checkpoint_id: &str) -> OxideResult<Session> {
         let mut sessions = self.sessions.write().await;
         let sess = sessions
             .get_mut(&session_id)
@@ -854,6 +886,17 @@ impl OxideEngine {
                 let updated = sess.clone();
                 drop(sessions);
 
+                // Snapshot the files this turn left, so ↺ REWIND can bring them back.
+                if let Some(TimelineEntry::AssistantMessage { checkpoint_id: Some(cp), .. }) = updated.timeline.last() {
+                    let dir = std::path::PathBuf::from(&updated.repo_path);
+                    let r = crate::worktree::checkpoint_ref(&session_id, cp);
+                    if crate::worktree::is_git_repo(&dir).await
+                        && let Err(e) = crate::worktree::snapshot(&dir, &r, &format!("oxide checkpoint {cp}")).await
+                    {
+                        tracing::warn!("file snapshot for {cp} failed: {e}");
+                    }
+                }
+
                 self.store.save_session(&updated)?;
                 self.emit(OxideEvent::TimelineAppended {
                     session_id,
@@ -1170,18 +1213,52 @@ impl OxideEngine {
         self.store.save_kv_json("provider_limits", &serde_json::Value::Array(arr))
     }
 
+    /// Provider settings with real API keys (from the OS keychain when available).
     pub fn get_provider_settings(&self) -> ProviderSettings {
-        self.store
+        let mut val = self
+            .store
             .load_kv_json("provider_settings")
             .ok()
             .flatten()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default()
+            .unwrap_or_else(|| serde_json::to_value(ProviderSettings::default()).unwrap_or_default());
+        if let (Some(kc), Some(obj)) = (self.keychain(), val.as_object_mut()) {
+            let mut migrated = false;
+            for field in crate::secrets::SECRET_FIELDS {
+                let in_db = obj.get(field).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !in_db.is_empty() {
+                    // Left over from before the keychain: move it there.
+                    migrated |= kc.set(field, &in_db);
+                } else if let Some(key) = kc.get(field) {
+                    obj.insert(field.into(), serde_json::Value::String(key));
+                }
+            }
+            if migrated && let Ok(cfg) = serde_json::from_value::<ProviderSettings>(val.clone()) {
+                let _ = self.save_provider_settings(&cfg);
+            }
+        }
+        serde_json::from_value(val).unwrap_or_default()
     }
 
+    /// Saves settings; API keys go to the OS keychain and are blanked in the database.
     pub fn save_provider_settings(&self, cfg: &ProviderSettings) -> OxideResult<()> {
-        let val = serde_json::to_value(cfg)?;
+        let mut val = serde_json::to_value(cfg)?;
+        if let (Some(kc), Some(obj)) = (self.keychain(), val.as_object_mut()) {
+            for field in crate::secrets::SECRET_FIELDS {
+                let key = obj.get(field).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if key.is_empty() {
+                    kc.delete(field);
+                } else if kc.set(field, &key) {
+                    obj.insert(field.into(), serde_json::Value::String(String::new()));
+                }
+            }
+        }
         self.store.save_kv_json("provider_settings", &val)
+    }
+
+    /// The keychain, except for in-memory (test) stores or when `OXIDE_NO_KEYCHAIN` is set.
+    fn keychain(&self) -> Option<crate::secrets::Keychain> {
+        (self.store.is_persistent() && std::env::var_os("OXIDE_NO_KEYCHAIN").is_none())
+            .then(|| crate::secrets::Keychain::for_home(&self.oxide_home))
     }
 
     pub async fn detect_ports(&self) -> Vec<DetectedPort> {
@@ -1190,6 +1267,14 @@ impl OxideEngine {
             ports: ports.clone(),
         });
         ports
+    }
+
+    /// Slash commands: global, project (`<repo>/.oxide/prompts`) and Claude Code commands.
+    pub fn list_prompts(&self, repo: Option<&str>) -> Vec<crate::extensions::PromptCommand> {
+        let user_home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+        let claude = user_home.map(|h| h.join(".claude"));
+        let repo = repo.filter(|r| !r.trim().is_empty()).map(std::path::Path::new);
+        crate::extensions::load_prompts(&self.oxide_home, repo, claude.as_deref())
     }
 
     pub fn list_extensions(&self) -> ExtensionsCatalog {
@@ -1330,7 +1415,7 @@ mod tests {
         let sess = engine
             .create_session(CreateSessionRequest {
                 name: Some("auth fix".into()),
-                repo_path: ".".into(),
+                repo_path: std::env::temp_dir().display().to_string(),
                 driver: DriverKind::Mock,
                 model: None,
                 autonomy: Some(AutonomyMode::Ask),
@@ -1396,7 +1481,7 @@ mod tests {
         let sess = engine
             .create_session(CreateSessionRequest {
                 name: Some("gate-test".into()),
-                repo_path: ".".into(),
+                repo_path: std::env::temp_dir().display().to_string(),
                 driver: DriverKind::Mock,
                 model: None,
                 autonomy: None,
@@ -1500,7 +1585,7 @@ mod tests {
         let sess = engine
             .create_session(CreateSessionRequest {
                 name: Some("fork-test".into()),
-                repo_path: ".".into(),
+                repo_path: std::env::temp_dir().display().to_string(),
                 driver: DriverKind::Mock,
                 model: None,
                 autonomy: None,

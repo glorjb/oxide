@@ -309,6 +309,7 @@ fn chat_allowed(path: &str) -> bool {
             "/api/quotas",
             "/api/models",
             "/api/workspaces",
+            "/api/prompts",
         ]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")))

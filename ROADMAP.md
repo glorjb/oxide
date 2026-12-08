@@ -46,13 +46,13 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Push before the app exists: ntfy topic for "needs approval" / "finished" / "error" / "PC control halted" (titles only).
 - Later: OpenAPI/JSON schema export from `oxide-protocol`; FCM relay; Wake-on-LAN helper; E2E-encrypted mailbox relay.
 
-## ⏳ Chunk 6 — Quality-of-life extras (from your list)
-- API keys in the OS keychain (`keyring`) instead of SQLite.
-- Real on-disk rewind: git tree snapshot per turn (`git stash create`/`write-tree` into `refs/oxide/checkpoints/*`), restore files on `↺ REWIND`.
-- Real worktree isolation (`git worktree add`) — today the `wt/*` branch is only a label.
-- System tray + chime + OS toast when a background agent finishes or hits a gate.
-- Custom slash commands from `~/.oxide/prompts/*.md` with `/` autocomplete.
-- Split view: two chats side by side in Pro mode.
+## ✅ Chunk 6 — Quality-of-life extras (from your list)
+- API keys live in the Windows Credential Manager (macOS Keychain), one namespace per OXIDE home; old keys in SQLite move there automatically. The API only ever returns them masked (`••••••••abcd`).
+- Real on-disk rewind: after every agent turn the work tree (tracked + untracked, `.gitignore` honoured) is snapshotted to `refs/oxide/checkpoints/<chat>/<cp>` through a private index, so your staging area, HEAD and branches are never touched. `↺ REWIND` restores changed files, removes files created since, and saves the state before as an undo ref.
+- Tray icon (show/hide, halt PC control, quit); closing the window keeps agents running in the tray. Chime (different for done / approval / error) and a Windows notification when OXIDE is in the background. Both toggle in Settings → 06.
+- Slash commands: type `/` for built-ins (`/new`, `/compact`, `/export`, `/term`, `/web`, `/prompts`) and your own prompts from `~/.oxide/prompts/*.md`, `<project>/.oxide/prompts/*.md` and `~/.claude/commands/*.md` (`$ARGUMENTS` supported).
+- Split view: `◫` on any chat opens it beside the current one, with its own composer, live streaming, ⇄ SWAP and STOP.
+- Later: real worktree isolation (`git worktree add`); today the `wt/*` branch is only a label.
 
 ---
 

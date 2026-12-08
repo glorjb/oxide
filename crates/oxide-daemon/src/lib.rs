@@ -146,6 +146,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/voice", get(get_voice).put(update_voice))
         .route("/memory", get(list_memory).post(upsert_memory))
         .route("/extensions", get(list_extensions))
+        .route("/prompts", get(list_prompts))
         .route("/fs/list", get(fs_list))
         .route("/fs/read", get(fs_read))
         .route("/fs/pick-folder", post(fs_pick_folder))
@@ -432,7 +433,12 @@ async fn rewind_checkpoint(
     State(st): State<AppState>,
     Path((id, cp)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.rewind_checkpoint(id, &cp).await?))
+    let (session, files) = st.engine.rewind_with_files(id, &cp).await?;
+    let mut v = serde_json::to_value(session).map_err(|e| ApiError(OxideError::InvalidInput(e.to_string())))?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("rewind_files".into(), serde_json::to_value(files).unwrap_or_default());
+    }
+    Ok(Json(v))
 }
 
 async fn compact_session(
@@ -493,16 +499,37 @@ async fn update_quotas(
     Ok(Json(st.engine.get_quotas().await))
 }
 
+/// API keys never travel back to the page: only their last four characters.
+fn masked_providers(mut cfg: ProviderSettings) -> ProviderSettings {
+    use oxide_core::secrets::mask;
+    cfg.groq_api_key = mask(&cfg.groq_api_key);
+    cfg.openai_api_key = mask(&cfg.openai_api_key);
+    cfg.gemini_api_key = mask(&cfg.gemini_api_key);
+    cfg
+}
+
 async fn get_providers(State(st): State<AppState>) -> impl IntoResponse {
-    Json(st.engine.get_provider_settings())
+    Json(masked_providers(st.engine.get_provider_settings()))
 }
 
 async fn update_providers(
     State(st): State<AppState>,
-    Json(cfg): Json<ProviderSettings>,
+    Json(mut cfg): Json<ProviderSettings>,
 ) -> Result<impl IntoResponse, ApiError> {
+    use oxide_core::secrets::is_masked;
+    // A masked value came back unchanged: keep the stored key.
+    let current = st.engine.get_provider_settings();
+    if is_masked(&cfg.groq_api_key) {
+        cfg.groq_api_key = current.groq_api_key;
+    }
+    if is_masked(&cfg.openai_api_key) {
+        cfg.openai_api_key = current.openai_api_key;
+    }
+    if is_masked(&cfg.gemini_api_key) {
+        cfg.gemini_api_key = current.gemini_api_key;
+    }
     st.engine.save_provider_settings(&cfg)?;
-    Ok(Json(st.engine.get_provider_settings()))
+    Ok(Json(masked_providers(st.engine.get_provider_settings())))
 }
 
 async fn list_models() -> impl IntoResponse {
@@ -561,6 +588,10 @@ async fn upsert_memory(
         .engine
         .upsert_memory(&req.repo_path, &req.key, &req.value, req.source_driver)?;
     Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn list_prompts(State(st): State<AppState>, Query(q): Query<MemoryQuery>) -> impl IntoResponse {
+    Json(st.engine.list_prompts(q.repo_path.as_deref()))
 }
 
 async fn list_extensions(State(st): State<AppState>) -> impl IntoResponse {
@@ -1278,7 +1309,7 @@ mod tests {
             .post(format!("{base}/api/sessions"))
             .json(&CreateSessionRequest {
                 name: Some("e2e-test".into()),
-                repo_path: ".".into(),
+                repo_path: std::env::temp_dir().display().to_string(),
                 driver: DriverKind::Mock,
                 model: None,
                 autonomy: None,
@@ -1412,7 +1443,7 @@ mod tests {
 
         // Outbox: the same message id is delivered once; the event shows up in the sync log.
         let session: serde_json::Value = c.post(format!("{local}/api/sessions")).bearer_auth(TEST_TOKEN)
-            .json(&serde_json::json!({ "name": "Phone chat", "driver": "mock", "repo_path": "." }))
+            .json(&serde_json::json!({ "name": "Phone chat", "driver": "mock", "repo_path": std::env::temp_dir().display().to_string() }))
             .send().await.unwrap().json().await.unwrap();
         let sid = session["id"].as_str().expect("session id").to_string();
         let msg = serde_json::json!({ "client_msg_id": "m-1", "session_id": sid, "text": "hello from the phone" });

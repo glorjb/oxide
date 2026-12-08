@@ -113,3 +113,153 @@ pub async fn merge_branch_ff(dir: &Path, branch: &str) -> OxideResult<String> {
         stdout
     })
 }
+
+/* ===== File snapshots for ↺ REWIND =====
+ *
+ * After each agent turn the working tree (tracked + untracked, honouring .gitignore) is
+ * written as a git tree and kept under `refs/oxide/checkpoints/<session>/<cp>`. This uses a
+ * private index file (`.git/oxide-index`), so the user's staging area, HEAD and branches are
+ * never touched. Rewinding first snapshots the current state as an undo point.
+ */
+
+async fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> OxideResult<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(dir);
+    if let Some(ix) = index {
+        cmd.env("GIT_INDEX_FILE", ix);
+    }
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Err(OxideError::InvalidInput(format!(
+            "git {}: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The private index, inside the repository's git dir.
+async fn snapshot_index(dir: &Path) -> OxideResult<std::path::PathBuf> {
+    let git_dir = git_out(dir, &["rev-parse", "--absolute-git-dir"], None).await?;
+    Ok(std::path::PathBuf::from(git_dir).join("oxide-index"))
+}
+
+/// The root of the work tree `dir` belongs to.
+async fn toplevel(dir: &Path) -> OxideResult<std::path::PathBuf> {
+    Ok(std::path::PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"], None).await?))
+}
+
+pub fn checkpoint_ref(session: &uuid::Uuid, checkpoint: &str) -> String {
+    let safe: String = checkpoint.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    format!("refs/oxide/checkpoints/{session}/{safe}")
+}
+
+/// Snapshots the whole work tree into `ref_name`. Returns the snapshot commit.
+pub async fn snapshot(dir: &Path, ref_name: &str, message: &str) -> OxideResult<String> {
+    if !is_git_repo(dir).await {
+        return Err(OxideError::InvalidInput("not a git repository".into()));
+    }
+    let root = toplevel(dir).await?;
+    let index = snapshot_index(&root).await?;
+    git_out(&root, &["add", "-A", "--", "."], Some(&index)).await?;
+    let tree = git_out(&root, &["write-tree"], Some(&index)).await?;
+    // A commit object keeps the tree alive through `git gc` and records when it was taken.
+    let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
+    let head = git_out(&root, &["rev-parse", "--verify", "-q", "HEAD"], None).await.ok();
+    if let Some(h) = head.as_deref().filter(|h| !h.is_empty()) {
+        args.extend(["-p", h]);
+    }
+    let commit = git_out(&root, &args, None).await?;
+    git_out(&root, &["update-ref", ref_name, &commit], None).await?;
+    Ok(commit)
+}
+
+/// What a rewind did to the files.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RestoreReport {
+    pub restored: usize,
+    pub deleted: usize,
+    /// Ref holding the state from just before the rewind.
+    pub undo_ref: String,
+}
+
+/// Puts the work tree back to the snapshot in `ref_name`: changed files are restored and
+/// files created since are deleted. The state before is saved to `undo_ref` first.
+pub async fn restore(dir: &Path, ref_name: &str, undo_ref: &str) -> OxideResult<RestoreReport> {
+    let root = toplevel(dir).await?;
+    let target = git_out(&root, &["rev-parse", "--verify", &format!("{ref_name}^{{tree}}")], None).await?;
+    let before = snapshot(&root, undo_ref, "oxide: before rewind").await?;
+    let before_tree = format!("{before}^{{tree}}");
+
+    let names = |s: String| s.lines().map(str::to_string).filter(|l| !l.is_empty()).collect::<Vec<_>>();
+    let added = names(git_out(&root, &["diff", "--name-only", "--no-renames", "--diff-filter=A", &target, &before_tree], None).await?);
+    let changed = names(git_out(&root, &["diff", "--name-only", "--no-renames", "--diff-filter=DMT", &target, &before_tree], None).await?);
+
+    for rel in &added {
+        let p = root.join(rel);
+        if p.starts_with(&root) {
+            let _ = tokio::fs::remove_file(&p).await;
+        }
+    }
+    if !changed.is_empty() {
+        let index = snapshot_index(&root).await?;
+        git_out(&root, &["read-tree", &target], Some(&index)).await?;
+        let mut args = vec!["checkout-index", "-f", "--"];
+        args.extend(changed.iter().map(String::as_str));
+        git_out(&root, &args, Some(&index)).await?;
+    }
+    Ok(RestoreReport { restored: changed.len(), deleted: added.len(), undo_ref: undo_ref.to_string() })
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    async fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git").args(args).current_dir(dir).output().await.expect("git").status.success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_restore_round_trip_without_touching_the_index() {
+        let dir = std::env::temp_dir().join(format!("oxide-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]).await;
+        git(&dir, &["config", "user.email", "t@t"]).await;
+        git(&dir, &["config", "user.name", "t"]).await;
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.log\n").unwrap();
+        git(&dir, &["add", "-A"]).await;
+        git(&dir, &["commit", "-qm", "init"]).await;
+
+        // Turn 1 leaves: a.txt modified, new.txt untracked.
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        std::fs::write(dir.join("new.txt"), "fresh").unwrap();
+        let cp = checkpoint_ref(&uuid::Uuid::nil(), "cp-abc123");
+        snapshot(&dir, &cp, "cp").await.expect("snapshot");
+
+        // Turn 2 changes more, deletes, creates, and writes an ignored file.
+        std::fs::write(dir.join("a.txt"), "three").unwrap();
+        std::fs::remove_file(dir.join("new.txt")).unwrap();
+        std::fs::write(dir.join("later.txt"), "later").unwrap();
+        std::fs::write(dir.join("ignored.log"), "keep me").unwrap();
+
+        let rep = restore(&dir, &cp, &format!("{cp}-undo")).await.expect("restore");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "fresh");
+        assert!(!dir.join("later.txt").exists());
+        assert!(dir.join("ignored.log").exists(), "ignored files are left alone");
+        assert_eq!((rep.restored, rep.deleted), (2, 1));
+
+        // The user's own index was not touched: nothing staged.
+        let staged = Command::new("git").args(["diff", "--cached", "--name-only"]).current_dir(&dir).output().await.unwrap();
+        assert!(String::from_utf8_lossy(&staged.stdout).trim().is_empty());
+
+        // And the rewind itself can be undone.
+        restore(&dir, &format!("{cp}-undo"), &format!("{cp}-undo2")).await.expect("undo");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "three");
+        assert!(dir.join("later.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

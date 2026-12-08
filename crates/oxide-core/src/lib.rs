@@ -7,6 +7,7 @@ pub mod import;
 pub mod pc;
 pub mod ports;
 pub mod report;
+pub mod secrets;
 pub mod storage;
 pub mod usage;
 pub mod voice;
