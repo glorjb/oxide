@@ -1583,4 +1583,46 @@ mod tests {
         assert_eq!(unknown["error"]["code"], -32601);
     }
 
+    #[tokio::test]
+    async fn serves_split_ui_assets() {
+        let store = OxideStore::open_in_memory().expect("store");
+        let engine = OxideEngine::new(store, Some(test_home())).expect("engine");
+        let ui_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui");
+        let state = AppState {
+            engine,
+            started_at: Instant::now(),
+            auth: AuthConfig::new(TEST_TOKEN),
+            ui_dir,
+            terms: Arc::default(),
+            remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let idx = client.get(format!("{base}/")).send().await.expect("index");
+        assert_eq!(idx.status(), StatusCode::OK);
+        let html = idx.text().await.expect("html");
+        assert!(html.contains("<meta name=\"oxide-token\""));
+        assert!(html.contains("/styles.css"));
+        assert!(html.contains("/js/core.js"));
+
+        for asset in [
+            "/styles.css",
+            "/js/core.js",
+            "/js/panels.js",
+            "/js/views.js",
+            "/js/effects.js",
+        ] {
+            let resp = client.get(format!("{base}{asset}")).send().await.expect(asset);
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {asset}");
+        }
+
+        server.abort();
+    }
 }

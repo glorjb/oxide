@@ -64,6 +64,10 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Also added **Antigravity CLI (`agy`)** as a first-class subscription driver (`agy -p --output-format text`, prompt via stdin, default driver for imported Antigravity chats).
 - Later: wire OXIDE's MCP server into Antigravity CLI (`agy --settings`) once verified.
 
+## ✅ Chunk A — UI modularization
+- Split monolithic `ui/index.html` into plain, framework-free files served by `oxide-daemon`: `ui/index.html` (markup), `ui/styles.css`, and `ui/js/{core,panels,views,effects}.js`.
+- Verified with `node --check` on every JS file and daemon asset-serving integration test (`serves_split_ui_assets`).
+
 ---
 
 ## How the APK can work while the PC is off
