@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod drivers;
 pub mod engine;
 pub mod error;

@@ -115,6 +115,8 @@ pub struct DriverRequest {
     pub cli_session_id: Option<String>,
     pub autonomy: AutonomyMode,
     pub gate_checker: Option<GateChecker>,
+    /// The shared agent browser, for the `browser_*` tools.
+    pub browser: Option<Arc<crate::browser::AgentBrowser>>,
 }
 
 #[derive(Debug, Clone)]
@@ -513,8 +515,89 @@ fn native_tool_definitions() -> Value {
                     "required": ["command"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_open",
+                "description": "Open a web page in the agent browser (a separate headless browser the user can watch). Returns the page title and URL; call browser_read to get its text.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "url": { "type": "string", "description": "http(s) URL or host, e.g. localhost:3000" } },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_read",
+                "description": "Read the visible text of the page open in the agent browser.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_click",
+                "description": "Click an element in the agent browser, by CSS selector or by its visible text (link or button label).",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "target": { "type": "string", "description": "CSS selector or visible text" } },
+                    "required": ["target"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_type",
+                "description": "Type text in the agent browser: into `target` (CSS selector or label) if given, else the focused field. `submit` presses Enter afterwards.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "target": { "type": "string" },
+                        "submit": { "type": "boolean" }
+                    },
+                    "required": ["text"]
+                }
+            }
         }
     ])
+}
+
+/// Runs a `browser_*` tool. Returns (detail, output, ok) like `execute_native_tool`.
+async fn execute_browser_tool(
+    browser: Option<&Arc<crate::browser::AgentBrowser>>,
+    name: &str,
+    args_json: &str,
+) -> (String, String, bool) {
+    let Some(b) = browser else {
+        return (name.into(), "The agent browser is not available here.".into(), false);
+    };
+    let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let res = match name {
+        "browser_open" => b
+            .navigate(&s("url"))
+            .await
+            .map(|(url, title)| (url.clone(), format!("Opened \"{title}\" ({url}). Use browser_read for its text."))),
+        "browser_read" => b.read_text().await.map(|t| ("page text".to_string(), t)),
+        "browser_click" => b.click(&s("target")).await.map(|m| (s("target"), m)),
+        "browser_type" => {
+            let target = s("target");
+            let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            b.type_text(Some(target.as_str()).filter(|t| !t.is_empty()), &s("text"), submit)
+                .await
+                .map(|m| (target.clone(), m))
+        }
+        _ => return (name.into(), format!("unknown tool {name}"), false),
+    };
+    match res {
+        Ok((detail, output)) => (detail, output, true),
+        Err(e) => (name.into(), e.to_string(), false),
+    }
 }
 
 /// Safely resolves a path inside `repo_root`, rejecting `..` escapes outside the workspace.
@@ -792,6 +875,11 @@ impl AgentDriver for OpenAiCompatDriver {
                         (AutonomyMode::Ask | AutonomyMode::AutoEdit, "run_command") => {
                             Some(GateKind::ShellCommand)
                         }
+                        // Reading is free; acting on pages (opening, clicking, typing) asks first.
+                        (
+                            AutonomyMode::Ask | AutonomyMode::AutoEdit,
+                            "browser_open" | "browser_click" | "browser_type",
+                        ) => Some(GateKind::BrowserAction),
                         _ => None,
                     };
                     if let (Some(gate_kind), Some(checker)) = (needs_gate, &req.gate_checker) {
@@ -821,12 +909,17 @@ impl AgentDriver for OpenAiCompatDriver {
                     }
 
                     let t0 = Instant::now();
-                    let (detail, output, ok) = execute_native_tool(
-                        &repo_root,
-                        &call.function.name,
-                        &call.function.arguments,
-                    )
-                    .await;
+                    let (detail, output, ok) = if call.function.name.starts_with("browser_") {
+                        execute_browser_tool(
+                            req.browser.as_ref(),
+                            &call.function.name,
+                            &call.function.arguments,
+                        )
+                        .await
+                    } else {
+                        execute_native_tool(&repo_root, &call.function.name, &call.function.arguments)
+                            .await
+                    };
                     let dur = t0.elapsed().as_millis() as u64;
                     if let Some(tx) = &stream_tx {
                         let _ = tx.send(DriverStreamEvent::ToolCall {

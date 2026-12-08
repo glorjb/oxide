@@ -104,7 +104,9 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 
 /// The event socket and terminal sockets (`/api/term/{id}/ws`).
 fn is_socket_path(path: &str) -> bool {
-    path == "/ws" || (path.starts_with("/api/term/") && path.ends_with("/ws"))
+    path == "/ws"
+        || path == "/api/browser/ws"
+        || (path.starts_with("/api/term/") && path.ends_with("/ws"))
 }
 
 fn query_token(query: Option<&str>) -> Option<&str> {
@@ -192,6 +194,7 @@ mod tests {
         assert_eq!(query_token(Some("x=1&token=abc")), Some("abc"));
         assert!(is_socket_path("/ws"));
         assert!(is_socket_path("/api/term/5f0c/ws"));
+        assert!(is_socket_path("/api/browser/ws"));
         assert!(!is_socket_path("/api/sessions"));
         assert!(!is_socket_path("/api/term/5f0c/input"));
     }

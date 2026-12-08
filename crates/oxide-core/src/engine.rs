@@ -36,6 +36,7 @@ pub struct OxideEngine {
     pending_gates: RwLock<HashMap<Uuid, oneshot::Sender<ApprovalDecision>>>,
     events_tx: broadcast::Sender<OxideEvent>,
     pc_control_armed: RwLock<bool>,
+    browser: Arc<crate::browser::AgentBrowser>,
 }
 
 impl OxideEngine {
@@ -46,15 +47,23 @@ impl OxideEngine {
             map.insert(s.id, s);
         }
         let (events_tx, _) = broadcast::channel(512);
+        let oxide_home = oxide_home.unwrap_or_else(default_oxide_home);
+        let browser = Arc::new(crate::browser::AgentBrowser::new(&oxide_home));
         Ok(Arc::new(Self {
             store: Arc::new(store),
-            oxide_home: oxide_home.unwrap_or_else(default_oxide_home),
+            browser,
+            oxide_home,
             sessions: RwLock::new(map),
             cancellations: RwLock::new(HashMap::new()),
             pending_gates: RwLock::new(HashMap::new()),
             events_tx,
             pc_control_armed: RwLock::new(false),
         }))
+    }
+
+    /// The shared agent browser (started on first use).
+    pub fn browser(&self) -> Arc<crate::browser::AgentBrowser> {
+        Arc::clone(&self.browser)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<OxideEvent> {
@@ -761,6 +770,7 @@ impl OxideEngine {
                     cli_session_id,
                     autonomy,
                     gate_checker: Some(gate_checker),
+                    browser: Some(self.browser()),
                 },
                 Some(stream_tx),
                 cancel,

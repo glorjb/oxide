@@ -111,6 +111,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/pin", post(toggle_pin))
         .route("/sessions/{id}/group", post(set_group))
         .route("/import/scan", get(import_scan))
+        .route("/browser", get(browser_state))
+        .route("/browser/navigate", post(browser_navigate))
+        .route("/browser/close", post(browser_close))
+        .route("/browser/ws", get(browser_ws))
         .route("/term", get(term_list).post(term_create))
         .route("/term/{id}", axum::routing::delete(term_kill))
         .route("/term/{id}/input", post(term_input))
@@ -771,6 +775,121 @@ async fn arm_pc_control(
 ) -> impl IntoResponse {
     let armed = st.engine.set_pc_control_armed(req.armed).await;
     Json(serde_json::json!({ "armed": armed }))
+}
+
+async fn browser_state(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.browser().state().await)
+}
+
+#[derive(Deserialize)]
+struct NavigateRequest {
+    url: String,
+}
+
+async fn browser_navigate(
+    State(st): State<AppState>,
+    Json(req): Json<NavigateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let b = st.engine.browser();
+    b.navigate(&req.url).await?;
+    Ok(Json(b.state().await))
+}
+
+async fn browser_close(State(st): State<AppState>) -> StatusCode {
+    st.engine.browser().close().await;
+    StatusCode::NO_CONTENT
+}
+
+async fn browser_ws(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
+    let b = st.engine.browser();
+    ws.on_upgrade(move |socket| browser_view(b, socket))
+}
+
+/// What the WEB tab sends: navigation, and clicks/keys from the person watching.
+/// Click coordinates are fractions (0..1) of the frame, so any display size works.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ViewerMsg {
+    Navigate { url: String },
+    Click { x: f64, y: f64 },
+    Type { text: String },
+    Key { key: String },
+    Scroll { dy: f64 },
+    Back,
+    Forward,
+    Reload,
+}
+
+fn ws_json(v: serde_json::Value) -> Message {
+    Message::Text(v.to_string().into())
+}
+
+/// Streams screencast frames to one viewer and applies its input.
+async fn browser_view(b: Arc<oxide_core::browser::AgentBrowser>, mut socket: WebSocket) {
+    use oxide_core::browser::{VIEW_H, VIEW_W};
+    if let Err(e) = b.ensure_started().await {
+        let _ = socket
+            .send(ws_json(serde_json::json!({ "type": "error", "message": e.to_string() })))
+            .await;
+        return;
+    }
+    let mut frames = match b.add_viewer().await {
+        Ok(rx) => rx,
+        Err(e) => {
+            let _ = socket
+                .send(ws_json(serde_json::json!({ "type": "error", "message": e.to_string() })))
+                .await;
+            return;
+        }
+    };
+    let mut last_state = (false, String::new(), String::new());
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
+    loop {
+        tokio::select! {
+            frame = frames.recv() => match frame {
+                Ok(f) => {
+                    let msg = serde_json::json!({ "type": "frame", "data": &*f.data, "w": f.width, "h": f.height });
+                    if socket.send(ws_json(msg)).await.is_err() { break; }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            _ = tick.tick() => {
+                let st = b.state().await;
+                let now = (st.running, st.url.clone(), st.title.clone());
+                if now != last_state {
+                    last_state = now;
+                    let msg = serde_json::json!({ "type": "state", "running": st.running, "url": st.url, "title": st.title });
+                    if socket.send(ws_json(msg)).await.is_err() { break; }
+                }
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(t))) => {
+                    let res = match serde_json::from_str::<ViewerMsg>(&t) {
+                        Ok(ViewerMsg::Navigate { url }) => b.navigate(&url).await.map(|_| ()),
+                        Ok(ViewerMsg::Click { x, y }) => {
+                            b.click_at(x.clamp(0.0, 1.0) * f64::from(VIEW_W), y.clamp(0.0, 1.0) * f64::from(VIEW_H)).await
+                        }
+                        Ok(ViewerMsg::Type { text }) => b.type_text(None, &text, false).await.map(|_| ()),
+                        Ok(ViewerMsg::Key { key }) => b.key(&key).await,
+                        Ok(ViewerMsg::Scroll { dy }) => b.scroll(dy.clamp(-3000.0, 3000.0)).await,
+                        Ok(ViewerMsg::Back) => b.history(-1).await,
+                        Ok(ViewerMsg::Forward) => b.history(1).await,
+                        Ok(ViewerMsg::Reload) => b.history(0).await,
+                        Err(_) => Ok(()),
+                    };
+                    if let Err(e) = res {
+                        let msg = serde_json::json!({ "type": "error", "message": e.to_string() });
+                        if socket.send(ws_json(msg)).await.is_err() { break; }
+                    }
+                    tick.reset_immediately();
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => {}
+            },
+        }
+    }
+    b.remove_viewer().await;
 }
 
 async fn term_list(State(st): State<AppState>) -> impl IntoResponse {

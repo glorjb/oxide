@@ -25,9 +25,10 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Continue Anywhere: any driver continues an imported chat; drivers now send as much recent history as fits a character budget (12k CLI / 24k API) instead of a fixed 6/12 turns, with a note naming the source app.
 - Later: native resume (`claude --resume <id>`, `codex resume`) when the chat continues on its own app's driver in its own folder.
 
-## ⏳ Chunk 3 — Real terminal + agent browser
-- `TERM`: live PTY (`portable-pty`) streamed over the authenticated WebSocket, multiple tabs, resize, scrollback; xterm.js-style renderer vendored locally.
-- `WEB`: built-in browser as a second WebView (wry) or CDP-driven Edge/Chrome. Agent tools: navigate, click, type, read text, console logs, screenshot. "Take over" toggle hands control to you.
+## ✅ Chunk 3 — Real terminal + agent browser
+- **Terminal:** `oxide-daemon::term` runs shells in a pseudo-terminal (ConPTY; PowerShell 7 when installed) streamed over `/api/term/{id}/ws`; 512 KB scrollback replays on reconnect. TERM tab uses vendored xterm.js with terminal tabs; shell code blocks get **▶ TERM** (pastes, never presses Enter).
+- **Agent browser:** `oxide-core::browser` drives headless Edge/Chrome over CDP with its own profile (`~/.oxide/browser-profile`, no personal logins), DevTools bound to 127.0.0.1, only http(s) pages. API-driver agents get `browser_open` / `browser_read` / `browser_click` / `browser_type`; open, click and type go through the Execution Gate (`BrowserAction`) in ASK and AUTO-EDIT. WEB tab shows a live screencast you can click, scroll and type into; STOP kills the process.
+- Later: expose the browser and terminal to CLI drivers (Claude Code, Codex) as an OXIDE MCP server; pop-out/fullscreen web view.
 
 ## ⏳ Chunk 4 — PC control (opt-in)
 - Screen/window capture (`xcap`) + mouse/keyboard (`enigo`) exposed as agent tools.
