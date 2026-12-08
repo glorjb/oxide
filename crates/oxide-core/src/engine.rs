@@ -674,6 +674,9 @@ impl OxideEngine {
             usage: SessionUsage::default(),
             created_at: now,
             updated_at: now,
+            home: None,
+            history_epoch: None,
+            parked_location: None,
         };
 
         self.store.save_session(&session)?;
@@ -908,6 +911,7 @@ impl OxideEngine {
                 text: req.text.clone(),
                 attachments: req.attachments.clone(),
                 created_at: Utc::now(),
+                origin: None,
             };
             sess.timeline.push(user_entry.clone());
             sess.status = SessionStatus::Thinking;
@@ -1258,6 +1262,7 @@ impl OxideEngine {
                     created_at: Utc::now(),
                     driver: Some(used_driver.clone()),
                     model: Some(effective_model_label.clone()),
+                    origin: None,
                 };
                 sess.timeline.push(reply_entry.clone());
                 sess.thinking_text = None;
@@ -1460,6 +1465,7 @@ impl OxideEngine {
             created_at: Utc::now(),
             driver: None,
             model: Some("oxide-compact".into()),
+            origin: None,
         }];
         sess.status = SessionStatus::Idle;
         sess.thinking_text = None;
@@ -2073,6 +2079,7 @@ impl OxideEngine {
             text: req.prompt.clone(),
             attachments: vec![],
             created_at: Utc::now(),
+            origin: None,
         });
         sess.timeline.push(TimelineEntry::ToolCall {
             id: Uuid::new_v4(),
@@ -2095,6 +2102,7 @@ impl OxideEngine {
             created_at: Utc::now(),
             driver: Some(final_driver.clone()),
             model: Some(final_model.clone()),
+            origin: None,
         });
 
         sess.driver = final_driver;
@@ -2390,6 +2398,7 @@ impl OxideEngine {
             text: format!("[PLAN] {goal}"),
             attachments: vec![],
             created_at: Utc::now(),
+            origin: None,
         });
         sess.timeline.push(TimelineEntry::ToolCall {
             id: Uuid::new_v4(),
@@ -2413,6 +2422,7 @@ impl OxideEngine {
             created_at: Utc::now(),
             driver: Some(planner_driver),
             model: Some(planner_model),
+            origin: None,
         });
         for step in &mut sess.tasks {
             step.status = TaskStatus::Done;
@@ -2830,6 +2840,7 @@ mod tests {
                 text: "continued in oxide".into(),
                 attachments: vec![],
                 created_at: Utc::now(),
+                origin: None,
             });
         }
 
@@ -3120,6 +3131,9 @@ mod tests {
             usage: SessionUsage::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            home: None,
+            history_epoch: None,
+            parked_location: None,
         };
         store.save_session(&crashed).expect("save crashed");
         drop(store);

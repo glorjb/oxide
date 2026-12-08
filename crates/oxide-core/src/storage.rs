@@ -532,6 +532,9 @@ mod tests {
             usage: SessionUsage::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            home: None,
+            history_epoch: None,
+            parked_location: None,
         };
         store.save_session(&sess).expect("save session");
         let loaded = store.load_sessions().expect("load sessions");
@@ -555,6 +558,7 @@ mod tests {
             text: "How do we fix the hyperion telemetry pipeline?".into(),
             attachments: vec![],
             created_at: Utc::now(),
+            origin: None,
         });
         store.save_session(&imported).expect("save imported");
 
