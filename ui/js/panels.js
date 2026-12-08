@@ -692,7 +692,7 @@
         </div>
         <div class="muted" style="font-size:10px; margin-top:4px; display:flex; justify-content:space-between; gap:6px;">
           <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.source && state.groupBy !== 'app' ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))}">⇩ ${esc(appLabel(s.source.app))}</span> ` : s.source ? '⇩ ' : ''}${esc(driverLabel(s.driver))}${s.forked_from ? ' · ⑂' : ''}${s.group && state.groupBy !== 'custom' ? ' · ⌗' + esc(s.group) : ''}</span>
-          <span>${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' · $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
+          <span>${homePill(s)} ${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' · $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
         </div>
         ${snip}
       </div>`;

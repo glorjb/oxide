@@ -200,7 +200,8 @@
         api('/api/models'), api('/api/mcps'), api('/api/voice'), api('/api/memory'), api('/api/extensions'), api('/api/ports'),
         api('/api/schedules').catch(() => []),
         api('/api/settings/autostart').catch(() => ({ enabled: false, supported: false })),
-        api('/api/recovery').catch(() => ({ recovered_ids: [] }))
+        api('/api/recovery').catch(() => ({ recovered_ids: [] })),
+        loadPeer()
       ]);
       state.pcArmed = health.pc_control_armed;
       updatePcBadge();
@@ -266,6 +267,14 @@
       } else if (msg.event === 'ports_detected') {
         state.ports = msg.ports;
         renderPorts();
+      } else if (msg.event === 'session_deleted') {
+        // Deleted here, on the server, or on the phone: drop it without a reload.
+        state.sessions = state.sessions.filter(s => s.id !== msg.session_id);
+        if (state.activeId === msg.session_id) state.activeId = state.sessions.find(s => !s.archived)?.id || state.sessions[0]?.id || null;
+        renderAll();
+      } else if (msg.event === 'peer_status') {
+        state.peer = { ...(state.peer || {}), pc_online: msg.pc_online, queued: msg.queued || {} };
+        renderFleet();
       } else if (msg.event === 'pc_control_halted') {
         state.pcArmed = false;
         updatePcBadge();
@@ -433,10 +442,13 @@
     state.attachments = [];
     renderAttachBar();
     try {
-      const updated = await api(`/api/sessions/${sess.id}/prompt`, {
+      const res = await api(`/api/sessions/${sess.id}/prompt`, {
         method: 'POST',
         body: JSON.stringify({ text, attachments })
       });
+      // A chat that runs on the server: the server runs it and the reply syncs back.
+      const updated = res.status && res.session ? res.session : res;
+      if (res.status === 'forwarded') toast('Running on the server');
       const idx = state.sessions.findIndex(s => s.id === updated.id);
       if (idx >= 0) state.sessions[idx] = updated;
       refreshQuotas();
@@ -622,6 +634,96 @@
     toast(state.pcArmed ? 'PC control ON — agents can see the screen; every action still asks at GATE: ASK' : 'PC control OFF');
   }
 
+  /* ===== Chat sync with the always-on server ===== */
+  async function loadPeer() {
+    try { state.peer = await api('/api/peer/status'); } catch { state.peer = null; }
+    return state.peer;
+  }
+  const syncOn = () => !!state.peer && (state.peer.role === 'server' || state.peer.configured);
+  const homeOf = s => s.home || (state.peer?.role === 'server' ? 'server' : 'pc');
+
+  /** SERVER / PC badge for a chat, when this PC syncs with a server. */
+  function homePill(s) {
+    if (!syncOn()) return '';
+    const h = homeOf(s);
+    const n = state.peer?.queued?.[s.id] || 0;
+    if (h === 'pc' && n > 0) return `<span class="home-pill wait" title="Prompts waiting for the PC">WAITING FOR PC · ${n}</span>`;
+    return `<span class="home-pill ${h}" title="Runs on the ${h === 'pc' ? 'PC' : 'server'}">${h === 'pc' ? 'PC' : 'SERVER'}</span>`;
+  }
+
+  async function moveHome(id, to) {
+    try {
+      const s = await api(`/api/sessions/${id}/home`, { method: 'POST', body: JSON.stringify({ to }) });
+      if (s?.id) { const i = state.sessions.findIndex(x => x.id === s.id); if (i >= 0) state.sessions[i] = s; }
+      toast('Continuing on the ' + (to === 'pc' ? 'PC' : 'server'));
+      renderAll();
+    } catch (e) { toast(e.message); }
+  }
+
+  function peerStatusLine(p) {
+    if (!p?.configured) return '<span class="muted">○ Not set up</span>';
+    const at = p.last_sync_at ? new Date(p.last_sync_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
+    return p.connected
+      ? `<span style="color:var(--success);">● Connected</span> <span class="muted">· last sync ${esc(at)} · ${esc(p.server_url || '')}</span>`
+      : `<span style="color:var(--error);">✕ Not connected${p.error ? ': ' + esc(p.error) : ''}</span> <span class="muted">· retrying · ${esc(p.server_url || '')}</span>`;
+  }
+
+  async function connectPeer() {
+    const url = document.getElementById('peer-url').value.trim();
+    const code = document.getElementById('peer-code').value.trim();
+    const fingerprint = document.getElementById('peer-fp').value.trim() || null;
+    if (!url || !code) { toast('Enter the server address and its pairing code'); return; }
+    const btn = document.getElementById('peer-connect'); if (btn) btn.disabled = true;
+    try {
+      state.peer = await api('/api/peer/link', { method: 'PUT', body: JSON.stringify({ url, code, fingerprint }) });
+      toast('Linked with the server');
+      setTimeout(async () => { await loadPeer(); renderAll(); if (state.settingsTab === 'remote') renderSettings(); }, 1500);
+    } catch (e) { toast(e.message); }
+    if (state.settingsTab === 'remote') renderSettings();
+  }
+
+  async function disconnectPeer() {
+    if (!confirm('Stop syncing chats with the server? Chats stay on both machines.')) return;
+    try { state.peer = await api('/api/peer/link', { method: 'DELETE' }); } catch (e) { toast(e.message); }
+    renderAll();
+    if (state.settingsTab === 'remote') renderSettings();
+  }
+
+  function syncBlockHtml() {
+    const p = state.peer;
+    if (!p) return '';
+    if (p.role === 'server') {
+      return `<div class="box" style="padding:12px; margin-bottom:14px;">
+        <strong>SYNC WITH PC</strong>
+        <div style="font-size:11px; margin-top:6px;">This is the server. ${p.pc_online ? '<span style="color:var(--success);">● PC connected</span>' : '<span class="muted">○ PC offline</span>'}</div>
+        <div class="muted" style="font-size:11px; margin-top:4px;">On the PC, run <code>ox pair --scope peer</code> here and enter the code in the PC's SYNC WITH SERVER block.</div>
+      </div>`;
+    }
+    return `<div class="box" style="padding:12px; margin-bottom:14px;">
+      <strong>SYNC WITH SERVER</strong>
+      <div class="muted" style="font-size:11px; margin:4px 0 8px;">Keeps every chat the same on this PC, your server and your phone. On the server run <code>ox pair --scope peer</code> for a code.</div>
+      <div id="peer-status-line" style="font-size:11px; margin-bottom:8px;">${peerStatusLine(p)}</div>
+      ${p.configured
+        ? `<button class="pill" onclick="disconnectPeer()">DISCONNECT</button>`
+        : `<div class="row" style="gap:6px; flex-wrap:wrap;">
+            <input id="peer-url" placeholder="https://oxide-server.your-tailnet.ts.net:4100" style="flex:2; min-width:220px; padding:6px;" />
+            <input id="peer-code" placeholder="XXXXX-XXXXX" style="width:120px; padding:6px;" class="mono" />
+            <button class="pill pill-primary" id="peer-connect" onclick="connectPeer()">CONNECT</button>
+          </div>
+          <details style="margin-top:6px; font-size:11px;"><summary class="muted" style="cursor:pointer;">Certificate fingerprint (only for a server without a Tailscale certificate)</summary>
+            <input id="peer-fp" placeholder="sha-256 fingerprint shown by ox pair" style="width:100%; padding:6px; margin-top:6px;" class="mono" />
+          </details>`}
+    </div>`;
+  }
+
+  // Keep the status line fresh while the devices tab is open (without wiping typed input).
+  setInterval(async () => {
+    if (!state.settingsOpen || state.settingsTab !== 'remote' || !state.peer?.configured) return;
+    const p = await loadPeer();
+    const el = document.getElementById('peer-status-line');
+    if (el) el.innerHTML = peerStatusLine(p);
+  }, 5000);
+
   /* ===== DEVICES & REMOTE (Settings 07) ===== */
   const REMOTE = { info: null, devices: [], offer: null, timer: null };
 
@@ -689,6 +791,7 @@
     const o = REMOTE.offer;
     body.innerHTML = `
       <h3 style="margin-bottom:12px;">07 / DEVICES & REMOTE ACCESS</h3>
+      ${syncBlockHtml()}
       <div class="box surface" style="padding:12px; margin-bottom:14px;">
         <strong>REMOTE ACCESS</strong>
         <div class="row" style="gap:6px; margin:8px 0;">

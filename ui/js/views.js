@@ -168,6 +168,10 @@
         <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(s.name)}</strong>
         <span class="badge drv">${esc(driverLabel(s.driver))}${s.model ? ' · ' + esc(s.model) : ''}</span>
         ${s.source ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))} · ${esc(cleanPath(s.source.path))}">⇩ ${esc(appLabel(s.source.app))}</span>` : ''}
+        ${homePill(s)}
+        ${syncOn() ? (homeOf(s) === 'pc'
+          ? `<button class="act" onclick="moveHome('${s.id}', 'server')" title="Run this chat on the always-on server from now on">CONTINUE ON SERVER</button>`
+          : `<button class="act" onclick="moveHome('${s.id}', 'pc')" title="Run this chat on this PC from now on">CONTINUE ON PC</button>`) : ''}
         ${s.status === 'thinking' || s.status === 'running' ? '<span class="pill pill-primary blink">● THINKING</span>' : ''}
       </div>
       <div class="row muted" style="font-size:11px;">
@@ -261,7 +265,15 @@
         Continue anywhere: pick any driver below and send — the recent history goes along as context.
         <button class="pill" style="padding:0 6px; font-size:10px;" onclick="reimportActive()" title="Pull in turns added in ${esc(appLabel(s.source.app))} since the import">↻ RE-SYNC</button>
       </div>` : '';
-    el.innerHTML = banner + s.timeline.map((item, idx) => {
+    // A line where the chat moved between the PC and the server (prompts carry `origin`).
+    const movedBefore = new Map();
+    let lastOrigin = null;
+    s.timeline.forEach((item, idx) => {
+      if (item.type !== 'user_prompt' || !item.origin) return;
+      if (lastOrigin && lastOrigin !== item.origin) movedBefore.set(idx, `<div class="moved-divider mono">CONTINUED ON ${item.origin === 'pc' ? 'PC' : 'SERVER'}</div>`);
+      lastOrigin = item.origin;
+    });
+    const entryHtmlAt = (item, idx) => {
       const key = entryKey(item);
       if (item.type === 'user_prompt') {
         COPY_STORE.set(key, item.text);
@@ -362,7 +374,8 @@
         </div>`;
       }
       return '';
-    }).join('') + (state.streamBuffers[s.id] ? `
+    };
+    el.innerHTML = banner + s.timeline.map((item, idx) => (movedBefore.get(idx) || '') + entryHtmlAt(item, idx)).join('') + (state.streamBuffers[s.id] ? `
       <div class="box surface pulse-glow" style="border-color:var(--primary); padding:12px;">
         <div class="mono muted" style="font-size:11px; margin-bottom:6px; display:flex; justify-content:space-between;">
           <span><span class="live-braille" style="color:var(--primary);">⠋</span> <strong style="color:var(--primary);">STREAMING</strong> · ${esc(driverLabel(s.driver))}</span>
@@ -782,7 +795,8 @@
     }
     inp.value = '';
     try {
-      const updated = await api(`/api/sessions/${s.id}/prompt`, { method: 'POST', body: JSON.stringify({ text, attachments: [] }) });
+      const res = await api(`/api/sessions/${s.id}/prompt`, { method: 'POST', body: JSON.stringify({ text, attachments: [] }) });
+      const updated = res.status && res.session ? res.session : res;
       const idx = state.sessions.findIndex(x => x.id === updated.id);
       if (idx >= 0) state.sessions[idx] = updated;
       renderSplit();

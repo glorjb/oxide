@@ -311,3 +311,10 @@
     html[data-ui-size="big"] .act, html[data-ui-size="huge"] .act { padding: 4px 9px; font-weight: 700; }
     html[data-ui-size="big"] strong, html[data-ui-size="huge"] strong { font-weight: 800; }
     html[data-ui-size="huge"] .pill { padding: 6px 12px; }
+
+    /* chat sync: which machine runs a chat, and where it moved */
+    .home-pill { font-size: 9px; padding: 0 5px; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); font-family: var(--mono, monospace); letter-spacing: .06em; white-space: nowrap; }
+    .home-pill.server { color: var(--fg); }
+    .home-pill.wait { color: var(--warning); border-color: var(--warning); }
+    .moved-divider { display: flex; align-items: center; gap: 10px; font-size: 10px; letter-spacing: .12em; color: var(--muted); margin: 6px 0; }
+    .moved-divider::before, .moved-divider::after { content: ""; flex: 1; border-top: 1px var(--border-style, solid) var(--border); }
