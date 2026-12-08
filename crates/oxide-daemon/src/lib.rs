@@ -11,9 +11,9 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
 use oxide_protocol::{
-    CreateSessionRequest, ForkSessionRequest, ImportRequest, PlanRunRequest, ProviderSettings,
-    RaceRequest, RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest, ScheduledAgent,
-    SendPromptRequest, SetGroupRequest, SwitchDriverRequest, UpdateAutonomyRequest,
+    CreateSessionRequest, ForkSessionRequest, ImportRequest, McpServerConfig, PlanRunRequest,
+    ProviderSettings, RaceRequest, RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest,
+    ScheduledAgent, SendPromptRequest, SetGroupRequest, SwitchDriverRequest, UpdateAutonomyRequest,
     UpsertMemoryRequest, VoiceConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -146,8 +146,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/providers", get(get_providers).put(update_providers))
         .route("/models", get(list_models))
         .route("/ports", get(detect_ports))
-        .route("/mcps", get(list_mcps))
+        .route("/mcps", get(list_mcps).post(upsert_mcp))
         .route("/mcps/{id}/toggle", post(toggle_mcp))
+        .route("/mcps/{id}/probe", post(probe_mcp))
         .route("/voice", get(get_voice).put(update_voice))
         .route("/memory", get(list_memory).post(upsert_memory))
         .route("/extensions", get(list_extensions))
@@ -168,6 +169,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pc-control/halt", post(halt_pc_control))
         .route("/pc-control/arm", post(arm_pc_control))
         .route("/pc-control", get(pc_status))
+        .route("/pc-control/windows", get(pc_windows))
+        .route("/pc-control/lock", post(pc_lock))
         .route("/pc-control/screen", get(pc_screen))
         .route("/pc-control/action", post(pc_action))
         .route("/pair", post(pair_device))
@@ -914,6 +917,44 @@ async fn set_autostart(Json(req): Json<AutostartRequest>) -> Result<impl IntoRes
     Ok(Json(serde_json::json!({ "enabled": req.enabled, "supported": cfg!(windows) })))
 }
 
+async fn upsert_mcp(
+    State(st): State<AppState>,
+    Json(cfg): Json<McpServerConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.upsert_mcp(cfg)?))
+}
+
+async fn probe_mcp(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tools = st.engine.probe_mcp(&id).await?;
+    Ok(Json(serde_json::json!({ "tools": tools, "count": tools.len() })))
+}
+
+async fn pc_windows(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let wins = st
+        .engine
+        .pc()
+        .list_windows_preview()
+        .await
+        .map_err(|e| ApiError(OxideError::InvalidInput(e.to_string())))?;
+    Ok(Json(wins))
+}
+
+#[derive(Deserialize)]
+struct PcLockRequest {
+    app: Option<String>,
+}
+
+async fn pc_lock(
+    State(st): State<AppState>,
+    Json(req): Json<PcLockRequest>,
+) -> impl IntoResponse {
+    let locked = st.engine.pc().set_locked_app(req.app);
+    Json(serde_json::json!({ "locked_app": locked }))
+}
+
 fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
@@ -1036,6 +1077,7 @@ async fn pc_status(State(st): State<AppState>) -> impl IntoResponse {
 fn pc_err(e: oxide_core::pc::PcError) -> Response {
     let status = match e {
         oxide_core::pc::PcError::NotArmed | oxide_core::pc::PcError::Failsafe => StatusCode::CONFLICT,
+        oxide_core::pc::PcError::WindowLocked(_) => StatusCode::FORBIDDEN,
         oxide_core::pc::PcError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()

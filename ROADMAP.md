@@ -91,6 +91,10 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - **Scheduled agents:** cron-like schedules (`every Nm`, `every Nh`, `daily HH:MM`, `M H * * *`) with a 60s daemon ticker, `GET/POST/DELETE /api/schedules`, manual `▶ RUN`, and Windows toast notifications on completion.
 - **Crash recovery & Start with Windows:** interrupted `Thinking`/`Running` sessions are recovered cleanly on restart (`GET /api/recovery` + auto-reopen), plus an optional `HKCU\...\Run` toggle in Settings → `06 / GENERAL`.
 
+## ✅ Chunk G — Real MCP client (stdio + HTTP) & PC window-scoped lock
+- Implemented real JSON-RPC 2.0 MCP client in `oxide-core::mcp` supporting both **stdio** and **Streamable HTTP** transports (`initialize`, `tools/list`, `tools/call`). Enabled external MCP servers automatically expose their tools (`mcp__<server>__<tool>`) to API drivers through the same Execution Gate (`GateKind::McpTool`), plus `POST /api/mcps` and `POST /api/mcps/{id}/probe` in Settings → `04`.
+- Added **window-scoped lock** to `oxide-core::pc` (`check_window_lock`, `GET /api/pc-control/windows`, `POST /api/pc-control/lock`): when locked to one app, pointer clicks outside that app's window bounds and keyboard input while another app is focused are refused (`PcError::WindowLocked`).
+
 ---
 
 ## How the APK can work while the PC is off

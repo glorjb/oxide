@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use oxide_protocol::{
-    ApprovalDecision, AutonomyMode, DriverKind, GateKind, ProviderSettings, QuotaSnapshot,
+    ApprovalDecision, AutonomyMode, DriverKind, GateKind, McpServerConfig, ProviderSettings,
+    QuotaSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,6 +122,8 @@ pub struct DriverRequest {
     pub pc: Option<Arc<crate::pc::PcControl>>,
     /// OXIDE's MCP server for this chat, given to CLI drivers so they get the same tools.
     pub mcp: Option<McpAccess>,
+    /// Enabled external MCP servers (stdio/HTTP) exposed as tools to API drivers via the Execution Gate.
+    pub external_mcps: Vec<McpServerConfig>,
 }
 
 /// Where a CLI reaches OXIDE's tools: a per-chat URL and a token that works only during
@@ -1050,6 +1053,10 @@ pub fn tool_gate(autonomy: AutonomyMode, tool: &str) -> Option<GateKind> {
         (AutonomyMode::Ask | AutonomyMode::AutoEdit, "pc_click" | "pc_type" | "pc_key" | "pc_scroll") => {
             Some(GateKind::PcControl)
         }
+        // External MCP server tools go through the Execution Gate in Ask and AutoEdit modes.
+        (AutonomyMode::Ask | AutonomyMode::AutoEdit, name) if name.starts_with("mcp__") => {
+            Some(GateKind::McpTool)
+        }
         _ => None,
     }
 }
@@ -1479,6 +1486,22 @@ impl AgentDriver for OpenAiCompatDriver {
         {
             list.extend(pc_tools.iter().cloned());
         }
+        // Discover tools from enabled external MCP servers (stdio + HTTP) so API drivers can call them.
+        let mut mcp_tool_map: std::collections::HashMap<String, (McpServerConfig, String)> =
+            std::collections::HashMap::new();
+        for srv in &req.external_mcps {
+            if !srv.enabled {
+                continue;
+            }
+            if let Ok(discovered) = crate::mcp::list_server_tools(srv).await {
+                for t in discovered {
+                    if let Some(list) = tools.as_array_mut() {
+                        list.push(crate::mcp::to_openai_tool_def(&t));
+                    }
+                    mcp_tool_map.insert(t.qualified_name, (srv.clone(), t.tool_name));
+                }
+            }
+        }
         let repo_root = PathBuf::from(&req.repo_path);
         let mut total_in = 0u64;
         let mut total_out = 0u64;
@@ -1591,6 +1614,18 @@ impl AgentDriver for OpenAiCompatDriver {
                             &call.function.arguments,
                         )
                         .await
+                    } else if let Some((srv, raw_tool)) = mcp_tool_map.get(&call.function.name) {
+                        let args_val: Value =
+                            serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}));
+                        match crate::mcp::call_server_tool(srv, raw_tool, args_val).await {
+                            Ok(res) => {
+                                if res.image_jpeg_b64.is_some() {
+                                    screenshot = res.image_jpeg_b64;
+                                }
+                                (format!("mcp:{}:{}", srv.name, raw_tool), res.text, res.ok)
+                            }
+                            Err(e) => (format!("mcp:{}:{}", srv.name, raw_tool), e, false),
+                        }
                     } else {
                         execute_native_tool(&repo_root, &call.function.name, &call.function.arguments)
                             .await

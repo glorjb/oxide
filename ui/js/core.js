@@ -96,6 +96,8 @@
     voice: null,
     extensions: null,
     pcArmed: false,
+    pcLockedApp: null,
+    pcWindows: [],
     browserUrl: 'about:blank',
     uiMode: savedPrefs.uiMode || 'simple',
     leftCollapsed: savedPrefs.leftCollapsed ?? false,

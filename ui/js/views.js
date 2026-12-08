@@ -624,6 +624,52 @@
     } catch (e) { toast('Run error: ' + e.message); }
   }
 
+  async function refreshPcWindows() {
+    try {
+      const [st, wins] = await Promise.all([api('/api/pc-control'), api('/api/pc-control/windows')]);
+      state.pcLockedApp = st?.locked_app || null;
+      state.pcWindows = wins || [];
+      if (state.settingsOpen && state.settingsTab === 'mcp') renderSettings();
+    } catch (e) { toast('Window list error: ' + e.message); }
+  }
+
+  async function setPcWindowLock(app) {
+    try {
+      const res = await api('/api/pc-control/lock', { method: 'POST', body: JSON.stringify({ app: app || null }) });
+      state.pcLockedApp = res?.locked_app || null;
+      renderSettings();
+      toast(state.pcLockedApp ? `PC control locked to: ${state.pcLockedApp}` : 'PC control unlocked (any window)');
+    } catch (e) { toast('Lock error: ' + e.message); }
+  }
+
+  async function addMcpServer() {
+    const name = document.getElementById('mcp-name')?.value.trim();
+    const transport = document.getElementById('mcp-transport')?.value || 'stdio';
+    const endpoint = document.getElementById('mcp-endpoint')?.value.trim();
+    const argsRaw = document.getElementById('mcp-args')?.value.trim() || '';
+    if (!name || !endpoint) { toast('Name and endpoint/command are required'); return; }
+    const id = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || ('mcp-' + Date.now());
+    const args = argsRaw ? argsRaw.split(/\s+/).filter(Boolean) : [];
+    try {
+      state.mcps = await api('/api/mcps', {
+        method: 'POST',
+        body: JSON.stringify({ id, name, transport, endpoint, args, enabled: true, description: `External ${transport.toUpperCase()} MCP server`, tool_count: 0 })
+      });
+      renderSettings();
+      toast('Added MCP server: ' + name);
+    } catch (e) { toast('MCP error: ' + e.message); }
+  }
+
+  async function probeMcpServer(id) {
+    toast('Probing MCP server…');
+    try {
+      const res = await api('/api/mcps/' + encodeURIComponent(id) + '/probe', { method: 'POST' });
+      state.mcps = await api('/api/mcps');
+      renderSettings();
+      toast(`Discovered ${res.count} tool(s) from ${id}`);
+    } catch (e) { toast('Probe failed: ' + e.message); }
+  }
+
   function renderSplit() {
     const pane = document.getElementById('split-pane');
     if (!pane) return;
@@ -1143,6 +1189,20 @@
             <li>Every click, keystroke and scroll asks for approval at <b>GATE: ASK</b> and <b>AUTO-EDIT</b>. Only <b>FULL AUTO</b> skips that.</li>
             <li>Stop it instantly: <b>â–  HALT PC</b> at the top, or move your mouse into the <b>top-left corner</b> of the screen.</li>
           </ul>
+          <div style="margin-top:10px; padding-top:10px; border-top:1px var(--border-style) var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div>
+              <strong>WINDOW-SCOPED LOCK</strong>
+              <div class="muted" style="font-size:10px;">Restrict agent mouse & keyboard actions to one chosen app.</div>
+            </div>
+            <span class="row" style="gap:4px;">
+              <select class="pill" style="font-size:10px; max-width:220px;" onchange="setPcWindowLock(this.value)">
+                <option value="">Any window (unlocked)</option>
+                ${state.pcLockedApp && !state.pcWindows.some(w => (w.app || w.title) === state.pcLockedApp) ? `<option value="${esc(state.pcLockedApp)}" selected>🔒 ${esc(state.pcLockedApp)}</option>` : ''}
+                ${[...new Set(state.pcWindows.map(w => w.app || w.title).filter(Boolean))].map(app => `<option value="${esc(app)}" ${state.pcLockedApp === app ? 'selected' : ''}>🔒 ${esc(app)}</option>`).join('')}
+              </select>
+              <button class="act" onclick="refreshPcWindows()" title="Refresh open windows">↻ APPS</button>
+            </span>
+          </div>
         </div>
         <div class="box" style="padding:12px; margin-bottom:14px;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
@@ -1157,13 +1217,29 @@
           </div>
           <div id="pc-info" class="muted" style="font-size:10px; margin-top:6px;">Press SNAPSHOT to see what an agent would see.</div>
         </div>
+        <div class="box surface" style="padding:12px; margin-bottom:10px; display:flex; flex-direction:column; gap:6px;">
+          <strong style="font-size:11px;">ADD EXTERNAL MCP SERVER (STDIO OR HTTP)</strong>
+          <div class="row" style="gap:6px; flex-wrap:wrap;">
+            <input id="mcp-name" placeholder="Name (e.g. GitHub)" style="flex:1; min-width:120px; padding:5px 8px; font-size:11px;" />
+            <select id="mcp-transport" class="pill" style="font-size:10px;">
+              <option value="stdio">STDIO</option>
+              <option value="http">HTTP</option>
+            </select>
+            <input id="mcp-endpoint" placeholder="Command or http://... URL" style="flex:2; min-width:160px; padding:5px 8px; font-size:11px;" />
+            <input id="mcp-args" placeholder="Args (optional)" style="flex:1; min-width:110px; padding:5px 8px; font-size:11px;" />
+            <button class="pill pill-primary" onclick="addMcpServer()">+ ADD</button>
+          </div>
+        </div>
         ${state.mcps.map(m => `
           <div class="box" style="padding:12px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
             <div>
               <strong>${m.enabled ? 'â—' : 'â—‹'} ${esc(m.name)}</strong>
               <div class="muted" style="font-size:11px; margin-top:4px;">${esc(m.description)} (${m.tool_count} tools Â· ${m.transport})</div>
             </div>
-            <button class="pill" onclick="toggleMcp('${m.id}')">${m.enabled ? 'ENABLED' : 'DISABLED'}</button>
+            <span class="row" style="gap:4px;">
+              <button class="act" onclick="probeMcpServer('${m.id}')" title="Test initialize + tools/list">PROBE</button>
+              <button class="pill" onclick="toggleMcp('${m.id}')">${m.enabled ? 'ENABLED' : 'DISABLED'}</button>
+            </span>
           </div>
         `).join('')}`;
     } else if (state.settingsTab === 'ext' && state.extensions) {

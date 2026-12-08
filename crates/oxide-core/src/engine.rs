@@ -1158,6 +1158,7 @@ impl OxideEngine {
                         browser: Some(self.browser()),
                         pc: Some(self.pc()),
                         mcp: self.mcp_access(session_id),
+                        external_mcps: self.enabled_external_mcps(),
                     },
                     Some(stream_tx.clone()),
                     cancel.clone(),
@@ -1530,6 +1531,46 @@ impl OxideEngine {
         self.store.load_mcps()
     }
 
+    fn enabled_external_mcps(&self) -> Vec<McpServerConfig> {
+        self.store
+            .load_mcps()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| {
+                m.enabled
+                    && m.id != "pc-control"
+                    && m.id != "browser-cdp"
+                    && !m.endpoint.trim().is_empty()
+            })
+            .collect()
+    }
+
+    pub fn upsert_mcp(&self, cfg: McpServerConfig) -> OxideResult<Vec<McpServerConfig>> {
+        if cfg.id.trim().is_empty() || cfg.name.trim().is_empty() || cfg.endpoint.trim().is_empty()
+        {
+            return Err(OxideError::InvalidInput(
+                "MCP id, name, and endpoint are required".into(),
+            ));
+        }
+        self.store.save_mcp(&cfg)?;
+        self.store.load_mcps()
+    }
+
+    /// Probes an MCP server (`initialize` + `tools/list`), updates its `tool_count` in SQLite,
+    /// and returns the discovered tools.
+    pub async fn probe_mcp(&self, id: &str) -> OxideResult<Vec<crate::mcp::ExternalMcpTool>> {
+        let mut all = self.store.load_mcps()?;
+        let Some(cfg) = all.iter_mut().find(|m| m.id == id) else {
+            return Err(OxideError::InvalidInput(format!("unknown MCP server: {id}")));
+        };
+        let tools = crate::mcp::list_server_tools(cfg)
+            .await
+            .map_err(OxideError::InvalidInput)?;
+        cfg.tool_count = tools.len() as u32;
+        self.store.save_mcp(cfg)?;
+        Ok(tools)
+    }
+
     pub fn toggle_mcp(&self, id: &str) -> OxideResult<Vec<McpServerConfig>> {
         let mut all = self.store.load_mcps()?;
         let mut found = false;
@@ -1794,6 +1835,7 @@ impl OxideEngine {
                             browser: Some(browser),
                             pc: Some(pc),
                             mcp,
+                            external_mcps: vec![],
                         },
                         None,
                         CancellationToken::new(),
@@ -1955,6 +1997,7 @@ impl OxideEngine {
                             browser: Some(self.browser()),
                             pc: Some(self.pc()),
                             mcp: self.mcp_access(session_id),
+                            external_mcps: vec![],
                         },
                         None,
                         CancellationToken::new(),
@@ -2111,6 +2154,7 @@ impl OxideEngine {
                     browser: Some(self.browser()),
                     pc: Some(self.pc()),
                     mcp: self.mcp_access(session_id),
+                    external_mcps: vec![],
                 },
                 None,
                 CancellationToken::new(),
@@ -2200,6 +2244,7 @@ impl OxideEngine {
                             browser: Some(browser),
                             pc: Some(pc),
                             mcp,
+                            external_mcps: vec![],
                         },
                         None,
                         CancellationToken::new(),

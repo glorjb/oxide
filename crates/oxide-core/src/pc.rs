@@ -33,6 +33,8 @@ pub enum PcError {
     NotArmed,
     #[error("PC control halted: the mouse is in the failsafe corner (top-left).")]
     Failsafe,
+    #[error("PC control is locked to \"{0}\"; action refused outside that window.")]
+    WindowLocked(String),
     #[error("{0}")]
     Other(String),
 }
@@ -71,6 +73,8 @@ pub struct PcStatus {
     pub armed: bool,
     pub screen_width: u32,
     pub screen_height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_app: Option<String>,
 }
 
 /// Where the primary monitor is and how screenshot pixels map onto it.
@@ -118,11 +122,29 @@ pub struct PcControl {
     events: broadcast::Sender<OxideEvent>,
     /// Serializes input so two agents never interleave keystrokes.
     input: Mutex<()>,
+    /// Optional window-scoped lock: when set, agents may only touch windows matching this app/title.
+    locked_app: Mutex<Option<String>>,
 }
 
 impl PcControl {
     pub fn new(events: broadcast::Sender<OxideEvent>) -> Self {
-        Self { armed: Arc::new(AtomicBool::new(false)), events, input: Mutex::new(()) }
+        Self {
+            armed: Arc::new(AtomicBool::new(false)),
+            events,
+            input: Mutex::new(()),
+            locked_app: Mutex::new(None),
+        }
+    }
+
+    pub fn locked_app(&self) -> Option<String> {
+        self.locked_app.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_locked_app(&self, app: Option<String>) -> Option<String> {
+        let cleaned = app.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let mut lock = self.locked_app.lock().unwrap_or_else(|e| e.into_inner());
+        *lock = cleaned.clone();
+        cleaned
     }
 
     pub fn is_armed(&self) -> bool {
@@ -141,6 +163,7 @@ impl PcControl {
     /// Disarms and tells every client why.
     pub fn halt(&self, reason: impl Into<String>) {
         self.armed.store(false, Ordering::SeqCst);
+        *self.locked_app.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.events.send(OxideEvent::PcControlHalted { reason: reason.into() });
     }
 
@@ -170,7 +193,17 @@ impl PcControl {
         let (w, h) = tokio::task::spawn_blocking(|| primary_geometry().map(|g| (g.mw, g.mh)).unwrap_or((0, 0)))
             .await
             .unwrap_or((0, 0));
-        PcStatus { armed: self.is_armed(), screen_width: w, screen_height: h }
+        PcStatus {
+            armed: self.is_armed(),
+            screen_width: w,
+            screen_height: h,
+            locked_app: self.locked_app(),
+        }
+    }
+
+    /// Read-only list of open windows for the Settings UI window-lock picker.
+    pub async fn list_windows_preview(&self) -> Result<Vec<WindowInfo>, PcError> {
+        tokio::task::spawn_blocking(list_windows).await.map_err(other)?
     }
 
     /// Screenshot of the primary monitor. Seeing is allowed only while armed too: the screen
@@ -198,7 +231,7 @@ impl PcControl {
             "middle" => Button::Middle,
             other => return Err(PcError::Other(format!("unknown button {other:?}"))),
         };
-        self.with_input(move |enigo, g| {
+        self.with_input(Some((x, y)), move |enigo, g| {
             let (sx, sy) = g.to_screen(x, y);
             enigo.move_mouse(sx, sy, Coordinate::Abs).map_err(other)?;
             std::thread::sleep(Duration::from_millis(40));
@@ -213,7 +246,7 @@ impl PcControl {
     }
 
     pub async fn move_to(&self, x: f64, y: f64) -> Result<String, PcError> {
-        self.with_input(move |enigo, g| {
+        self.with_input(Some((x, y)), move |enigo, g| {
             let (sx, sy) = g.to_screen(x, y);
             enigo.move_mouse(sx, sy, Coordinate::Abs).map_err(other)?;
             Ok(format!("moved to ({x:.0}, {y:.0})"))
@@ -226,7 +259,7 @@ impl PcControl {
             return Err(PcError::Other(format!("text too long (max {MAX_TYPE_CHARS} characters)")));
         }
         let text = text.to_string();
-        self.with_input(move |enigo, _| {
+        self.with_input(None, move |enigo, _| {
             enigo.text(&text).map_err(other)?;
             Ok(format!("typed {} characters", text.chars().count()))
         })
@@ -237,7 +270,7 @@ impl PcControl {
     pub async fn key(&self, combo: &str) -> Result<String, PcError> {
         let keys = parse_combo(combo)?;
         let combo = combo.to_string();
-        self.with_input(move |enigo, _| {
+        self.with_input(None, move |enigo, _| {
             let (mods, last) = keys.split_at(keys.len() - 1);
             for k in mods {
                 enigo.key(*k, Direction::Press).map_err(other)?;
@@ -256,7 +289,7 @@ impl PcControl {
     /// Scrolls at the cursor (or at x, y if given). Positive `dy` scrolls down, in notches.
     pub async fn scroll(&self, dy: i32, at: Option<(f64, f64)>) -> Result<String, PcError> {
         let dy = dy.clamp(-50, 50);
-        self.with_input(move |enigo, g| {
+        self.with_input(at, move |enigo, g| {
             if let Some((x, y)) = at {
                 let (sx, sy) = g.to_screen(x, y);
                 enigo.move_mouse(sx, sy, Coordinate::Abs).map_err(other)?;
@@ -271,13 +304,18 @@ impl PcControl {
         if self.is_armed() { Ok(()) } else { Err(PcError::NotArmed) }
     }
 
-    /// Runs one input action on a blocking thread, with the armed and failsafe checks
-    /// immediately before it.
-    async fn with_input<F>(&self, f: F) -> Result<String, PcError>
+    /// Runs one input action on a blocking thread, with the armed, window-lock, and failsafe
+    /// checks immediately before it.
+    async fn with_input<F>(&self, point: Option<(f64, f64)>, f: F) -> Result<String, PcError>
     where
         F: FnOnce(&mut Enigo, Geometry) -> Result<String, PcError> + Send + 'static,
     {
         self.check_armed()?;
+        let locked = self.locked_app();
+        if locked.is_some() {
+            let wins = tokio::task::spawn_blocking(list_windows).await.map_err(other)??;
+            check_window_lock(locked.as_deref(), &wins, point)?;
+        }
         let _guard = self.input.lock().unwrap_or_else(|e| e.into_inner());
         let armed = Arc::clone(&self.armed);
         let res = tokio::task::block_in_place(move || {
@@ -440,6 +478,47 @@ fn key_named(name: &str) -> Result<Key, PcError> {
     Ok(k)
 }
 
+/// Enforces the optional window-scoped PC control lock:
+/// - If `locked` is `Some(target)`, pointer actions at `(x, y)` must land inside a visible
+///   window whose app name or title contains `target` (case-insensitive).
+/// - Keyboard actions (`point == None`) require a matching window to be focused.
+pub fn check_window_lock(
+    locked: Option<&str>,
+    windows: &[WindowInfo],
+    point: Option<(f64, f64)>,
+) -> Result<(), PcError> {
+    let Some(target) = locked.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let needle = target.to_lowercase();
+    let matching: Vec<&WindowInfo> = windows
+        .iter()
+        .filter(|w| {
+            !w.minimized
+                && (w.app.to_lowercase().contains(&needle)
+                    || w.title.to_lowercase().contains(&needle))
+        })
+        .collect();
+    if matching.is_empty() {
+        return Err(PcError::WindowLocked(target.to_string()));
+    }
+    if let Some((px, py)) = point {
+        let inside = matching.iter().any(|w| {
+            let x0 = f64::from(w.x);
+            let y0 = f64::from(w.y);
+            let x1 = x0 + f64::from(w.width.max(0));
+            let y1 = y0 + f64::from(w.height.max(0));
+            px >= x0 && px <= x1 && py >= y0 && py <= y1
+        });
+        if !inside {
+            return Err(PcError::WindowLocked(target.to_string()));
+        }
+    } else if !matching.iter().any(|w| w.focused) {
+        return Err(PcError::WindowLocked(target.to_string()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +567,46 @@ mod tests {
         pc.halt("test");
         assert!(!pc.is_armed());
         assert!(matches!(rx.recv().await, Ok(OxideEvent::PcControlHalted { .. })));
+    }
+
+    #[test]
+    fn window_scope_lock_enforces_focus_and_bounds() {
+        let wins = vec![
+            WindowInfo {
+                title: "Notes - Notepad".into(),
+                app: "Notepad".into(),
+                focused: true,
+                minimized: false,
+                x: 100,
+                y: 100,
+                width: 400,
+                height: 300,
+            },
+            WindowInfo {
+                title: "Browser".into(),
+                app: "Chrome".into(),
+                focused: false,
+                minimized: false,
+                x: 600,
+                y: 100,
+                width: 500,
+                height: 400,
+            },
+        ];
+        // Unlocked allows everything.
+        assert!(check_window_lock(None, &wins, Some((700.0, 200.0))).is_ok());
+        // Locked to Notepad: click inside Notepad passes, click inside Chrome is refused.
+        assert!(check_window_lock(Some("notepad"), &wins, Some((200.0, 200.0))).is_ok());
+        assert!(matches!(
+            check_window_lock(Some("notepad"), &wins, Some((700.0, 200.0))),
+            Err(PcError::WindowLocked(_))
+        ));
+        // Keyboard action passes when Notepad is focused, fails when locked to Chrome (unfocused).
+        assert!(check_window_lock(Some("notepad"), &wins, None).is_ok());
+        assert!(matches!(
+            check_window_lock(Some("chrome"), &wins, None),
+            Err(PcError::WindowLocked(_))
+        ));
     }
 
     /// Captures the real screen and lists windows. No input is sent.
