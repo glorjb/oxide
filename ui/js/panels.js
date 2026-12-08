@@ -125,7 +125,7 @@
     bar.innerHTML = `<span class="muted" style="font-size:11px;">ATTACHED:</span>` + state.attachments.map((p, i) => `
       <span class="pill" style="display:inline-flex; align-items:center; gap:5px;">
         <span title="${esc(p)}">${esc(p.split(/[\\/]/).pop())}</span>
-        <button onclick="removeAttachment(${i})" style="color:var(--error);">Ã—</button>
+        <button onclick="removeAttachment(${i})" style="color:var(--error);">×</button>
       </span>
     `).join('');
   }
@@ -192,7 +192,7 @@
   function renderWebChrome() {
     const st = document.getElementById('web-status');
     if (st) st.innerHTML = WEB.error ? `<span style="color:var(--error);">${esc(WEB.error)}</span>`
-      : WEB.running ? `<span style="color:var(--success);">â—</span> ${esc(WEB.title || 'Untitled')}` : '<span class="muted">â—‹ not started</span>';
+      : WEB.running ? `<span style="color:var(--success);">●</span> ${esc(WEB.title || 'Untitled')}` : '<span class="muted">○ not started</span>';
     const inp = document.getElementById('web-url-in');
     if (inp && document.activeElement !== inp && WEB.url) inp.value = WEB.url === 'about:blank' ? '' : WEB.url;
     const empty = document.getElementById('web-empty');
@@ -210,9 +210,9 @@
     body.innerHTML = `
       <div style="display:flex; flex-direction:column; gap:6px;">
         <div class="row" style="gap:4px;">
-          <button class="pill" style="padding:2px 6px;" onclick="webSend({type:'back'})" title="Back">â—€</button>
-          <button class="pill" style="padding:2px 6px;" onclick="webSend({type:'forward'})" title="Forward">â–¶</button>
-          <button class="pill" style="padding:2px 6px;" onclick="webSend({type:'reload'})" title="Reload">â†»</button>
+          <button class="pill" style="padding:2px 6px;" onclick="webSend({type:'back'})" title="Back">◀</button>
+          <button class="pill" style="padding:2px 6px;" onclick="webSend({type:'forward'})" title="Forward">▶</button>
+          <button class="pill" style="padding:2px 6px;" onclick="webSend({type:'reload'})" title="Reload">↻</button>
           <input id="web-url-in" placeholder="URL or localhost:3000" value="${esc(WEB.url && WEB.url !== 'about:blank' ? WEB.url : '')}" onkeydown="if(event.key==='Enter') webGo();" style="flex:1; min-width:0; padding:5px 8px; font-size:11px;" />
           <button class="pill pill-primary" onclick="webGo()">GO</button>
         </div>
@@ -220,12 +220,12 @@
           <span id="web-status" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></span>
           <span class="row" style="gap:4px; flex-shrink:0;">
             ${state.ports.map(p => `<button class="act" onclick="webSend({type:'navigate', url:${jsArg(p.url)}})">:${p.port}</button>`).join('')}
-            <button class="act" onclick="refreshPorts()" title="Rescan localhost dev ports">â†» PORTS</button>
-            <button class="act" onclick="webStop()" title="Close the agent browser">â–  STOP</button>
+            <button class="act" onclick="refreshPorts()" title="Rescan localhost dev ports">↻ PORTS</button>
+            <button class="act" onclick="webStop()" title="Close the agent browser">■ STOP</button>
           </span>
         </div>
         <div id="web-view" class="web-view" tabindex="0" title="Click, scroll and type here to use the page"></div>
-        <div class="muted" style="font-size:10px; line-height:1.5;">Agent browser: a separate headless Edge/Chrome with its own profile (none of your logins). Agents on API drivers can open, read, click and type here â€” opening, clicking and typing ask for approval at GATE: ASK.</div>
+        <div class="muted" style="font-size:10px; line-height:1.5;">Agent browser: a separate headless Edge/Chrome with its own profile (none of your logins). Agents on API drivers can open, read, click and type here — opening, clicking and typing ask for approval at GATE: ASK.</div>
       </div>`;
     const view = document.getElementById('web-view');
     if (!WEB.img) {
@@ -234,7 +234,7 @@
       WEB.img.draggable = false;
     }
     view.appendChild(WEB.img);
-    view.insertAdjacentHTML('beforeend', `<div id="web-empty" class="web-empty">${WEB.error ? esc(WEB.error) : WEB.stopped ? 'Agent browser stopped.<br>Enter a URL and press GO to start it again.' : 'Starting the agent browserâ€¦<br>Enter a URL above, or click a dev-port button.'}</div>`);
+    view.insertAdjacentHTML('beforeend', `<div id="web-empty" class="web-empty">${WEB.error ? esc(WEB.error) : WEB.stopped ? 'Agent browser stopped.<br>Enter a URL and press GO to start it again.' : 'Starting the agent browser…<br>Enter a URL above, or click a dev-port button.'}</div>`);
     view.onclick = e => {
       const r = WEB.img.getBoundingClientRect();
       view.focus();
@@ -327,7 +327,7 @@
     if (!box) return;
     box.innerHTML = [...TERMS.values()].map(t => `
       <button class="term-tab ${t.info.id === activeTermId ? 'on' : ''} ${t.dead ? 'dead' : ''}" onclick="activeTermId='${t.info.id}'; renderInspector();" title="${esc(cleanPath(t.info.cwd))}">
-        â–¸ ${esc(t.info.title)} <span onclick="killTerminal('${t.info.id}', event)" title="Close terminal" style="color:var(--muted);">Ã—</span>
+        ▸ ${esc(t.info.title)} <span onclick="killTerminal('${t.info.id}', event)" title="Close terminal" style="color:var(--muted);">×</span>
       </button>`).join('') + `<button class="pill" style="padding:1px 8px;" onclick="newTerminal()" title="New terminal in the chat's folder">+</button>`;
   }
 
@@ -335,8 +335,8 @@
     body.innerHTML = `
       <div style="display:flex; flex-direction:column; gap:6px; height:100%;">
         <div id="term-tabs" class="term-tabs"></div>
-        <div id="term-slot" class="term-slot"><div class="muted mono" style="font-size:11px; padding:8px;">Starting shellâ€¦</div></div>
-        <div class="muted" style="font-size:10px;">Real shell (PowerShell on Windows) in the chat's folder. Code blocks in replies have <b>â–¶ TERM</b> to paste them here â€” nothing runs until you press Enter. Terminals named <b>agent â€¦</b> are the ones Claude Code / Codex use through OXIDE.</div>
+        <div id="term-slot" class="term-slot"><div class="muted mono" style="font-size:11px; padding:8px;">Starting shell…</div></div>
+        <div class="muted" style="font-size:10px;">Real shell (PowerShell on Windows) in the chat's folder. Code blocks in replies have <b>▶ TERM</b> to paste them here — nothing runs until you press Enter. Terminals named <b>agent …</b> are the ones Claude Code / Codex use through OXIDE.</div>
       </div>`;
     // Always look: CLI agents open their own terminals through the MCP server.
     await syncTerminals();
@@ -366,7 +366,7 @@
     if (!t) return;
     const send = () => t.ws.send(JSON.stringify({ type: 'input', data: text.replace(/\r?\n/g, '\r').replace(/\r$/, '') }));
     if (t.ws.readyState === 1) send(); else t.ws.addEventListener('open', send, { once: true });
-    toast('Pasted into the terminal â€” press Enter to run');
+    toast('Pasted into the terminal — press Enter to run');
   }
   function runCodeInTerm(idx) { const code = COPY_STORE.get('code:' + idx); if (code) sendToTerminal(code); }
 
@@ -464,7 +464,7 @@
   }
   function barHtml(w) {
     const p = w?.percent_remaining;
-    return `<div class="qbar ${p == null ? 'unknown' : ''}" title="${p == null ? '% unknown â€” calibrate in Settings â†’ Usage' : Math.round(p) + '% left'}"><i style="width:${p == null ? 100 : Math.max(2, p)}%; background:${pctColor(p)};"></i></div>`;
+    return `<div class="qbar ${p == null ? 'unknown' : ''}" title="${p == null ? '% unknown — calibrate in Settings → Usage' : Math.round(p) + '% left'}"><i style="width:${p == null ? 100 : Math.max(2, p)}%; background:${pctColor(p)};"></i></div>`;
   }
   function usageRows(q) {
     if (!q.windows?.length) return `<div class="muted" style="font-size:10px;">${esc(q.note || 'No limits reported.')}</div>`;
@@ -473,8 +473,8 @@
         <span>${esc(w.label.toUpperCase())} <span class="src ${esc(w.source)}">${w.source === 'live' ? 'LIVE' : w.source === 'estimated' ? 'EST' : w.source === 'manual' ? 'MAN' : '?'}</span></span>
         ${barHtml(w)}
         <span style="text-align:right; min-width:92px;">
-          <strong style="color:${pctColor(w.percent_remaining)};">${w.percent_remaining == null ? 'â€”' : Math.round(w.percent_remaining) + '%'}</strong>
-          <span class="muted"> Â· ${w.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : (w.label === '5h' ? 'idle' : 'â€”')}</span>
+          <strong style="color:${pctColor(w.percent_remaining)};">${w.percent_remaining == null ? '—' : Math.round(w.percent_remaining) + '%'}</strong>
+          <span class="muted"> · ${w.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : (w.label === '5h' ? 'idle' : '—')}</span>
         </span>
       </div>`).join('');
   }
@@ -486,10 +486,10 @@
     const q = s && quotaFor(s.driver);
     if (q && SUBSCRIPTION_DRIVERS.includes(q.driver) && q.windows?.length) {
       const w = tightestWindow(q);
-      pill.innerHTML = `<span class="mini-bars">${esc(driverLabel(q.driver))} ${esc(w.label)} ${barHtml(w)} ${w.percent_remaining != null ? Math.round(w.percent_remaining) + '%' : ''}${w.resets_at ? ` Â· <span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : ''}</span>`;
+      pill.innerHTML = `<span class="mini-bars">${esc(driverLabel(q.driver))} ${esc(w.label)} ${barHtml(w)} ${w.percent_remaining != null ? Math.round(w.percent_remaining) + '%' : ''}${w.resets_at ? ` · <span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : ''}</span>`;
     } else {
       const totalUsd = state.quotas.reduce((acc, x) => acc + (x.usd_spent_today || 0), 0);
-      pill.textContent = `USAGE Â· $${totalUsd.toFixed(2)} today`;
+      pill.textContent = `USAGE · $${totalUsd.toFixed(2)} today`;
     }
   }
 
@@ -515,7 +515,7 @@
           transform="rotate(-90 18 18)" style="transition:stroke-dashoffset 320ms var(--ease); opacity:${p == null ? 0.45 : 1};"></circle>
         <text x="18" y="21" text-anchor="middle" fill="var(--fg)" font-size="8.5" font-weight="700" font-family="var(--font-mono)">${esc(shortName)}</text>
       </svg>
-      <span class="muted" style="font-size:9.5px; white-space:nowrap;">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : 'â€”'}</span>
+      <span class="muted" style="font-size:9.5px; white-space:nowrap;">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : '—'}</span>
     </span>`;
   }
 
@@ -525,8 +525,8 @@
     const subs = state.quotas.filter(q => SUBSCRIPTION_DRIVERS.includes(q.driver) && q.connected);
     const isCircles = state.usageStyle === 'circles';
     const header = `<span style="display:flex; justify-content:space-between; align-items:center; width:100%;">
-      <span class="muted" style="letter-spacing:.1em;">USAGE â–¸</span>
-      <span class="act" style="padding:1px 5px; font-size:10px;" onclick="toggleUsageStyle(event)" title="Switch between 3 circles and 3 lines">${isCircles ? 'â•â•â•' : 'â—‹â—‹â—‹'}</span>
+      <span class="muted" style="letter-spacing:.1em;">USAGE ▸</span>
+      <span class="act" style="padding:1px 5px; font-size:10px;" onclick="toggleUsageStyle(event)" title="Switch between 3 circles and 3 lines">${isCircles ? '═══' : '○○○'}</span>
     </span>`;
     if (!subs.length) {
       dock.innerHTML = header + '<span class="muted">No subscription CLIs found</span>';
@@ -541,7 +541,7 @@
         const w = tightestWindow(q);
         return `<span style="display:grid; grid-template-columns: 70px 1fr auto; gap:6px; align-items:center;">
           <span>${esc(driverLabel(q.driver))}</span>${barHtml(w)}
-          <span class="muted">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : 'â€”'}</span>
+          <span class="muted">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : '—'}</span>
         </span>`;
       }).join('');
     }
@@ -555,7 +555,7 @@
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
         <strong style="letter-spacing:.08em;">USAGE & RESETS</strong>
         <span class="row" style="gap:4px;">
-          <button class="act" onclick="refreshQuotas()" title="Re-read the CLI logs">â†»</button>
+          <button class="act" onclick="refreshQuotas()" title="Re-read the CLI logs">↻</button>
           <button class="act" onclick="closeUsagePopover(); openSettings('usage');">CALIBRATE</button>
         </span>
       </div>
@@ -563,7 +563,7 @@
         <div class="q-card ${q.driver === s?.driver ? 'active' : ''}">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
             <strong style="font-size:11px;">${esc(q.provider)}${q.plan ? ` <span class="badge">${esc(q.plan.toUpperCase())}</span>` : ''}</strong>
-            <span style="font-size:10px; color:${q.connected ? 'var(--success)' : 'var(--muted)'};">${q.connected ? 'â—' : 'â—‹'}${q.usd_spent_today > 0 ? ' $' + q.usd_spent_today.toFixed(3) : ''}</span>
+            <span style="font-size:10px; color:${q.connected ? 'var(--success)' : 'var(--muted)'};">${q.connected ? '●' : '○'}${q.usd_spent_today > 0 ? ' $' + q.usd_spent_today.toFixed(3) : ''}</span>
           </div>
           ${q.windows?.length ? usageRows(q) : ''}
           ${q.window_tokens ? `<div class="muted" style="font-size:10px; margin-top:6px;">${q.window_tokens.toLocaleString()} tokens in this 5h window</div>` : ''}
@@ -636,7 +636,7 @@
   function renderPorts() {
     const box = document.getElementById('port-pills');
     box.innerHTML = state.ports.slice(0, 3).map(p =>
-      `<button class="pill" onclick="webOpen(${jsArg(p.url)})" title="Open ${esc(p.url)} in the agent browser">â— :${p.port}</button>`
+      `<button class="pill" onclick="webOpen(${jsArg(p.url)})" title="Open ${esc(p.url)} in the agent browser">● :${p.port}</button>`
     ).join('');
   }
 
@@ -645,11 +645,11 @@
     if (wsBox) {
       wsBox.innerHTML = `
         <button class="pill" style="text-align:left; font-size:11px; border-color:${!state.activeWorkspacePath ? 'var(--primary)' : 'var(--border)'};" onclick="selectWorkspace(null)">
-          â—† ALL WORKSPACES
+          ◆ ALL WORKSPACES
         </button>
         ${state.workspaces.map(w => `
           <button class="pill" style="text-align:left; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border-color:${state.activeWorkspacePath === w.path ? 'var(--primary)' : 'var(--border)'};" title="${esc(cleanPath(w.path))}" onclick="selectWorkspace(${jsArg(w.path)})">
-            â–¸ ${esc(w.name)}
+            ▸ ${esc(w.name)}
           </button>
         `).join('')}
       `;
@@ -702,8 +702,8 @@
     const rest = visible.filter(s => !s.pinned);
     const box = document.getElementById('fleet-list');
     renderGroupSeg();
-    const empty = `<div class="muted" style="font-size:11px; padding:8px;">${q ? 'No chats match â€œ' + esc(q) + 'â€.' : `No ${state.showArchived ? 'archived' : 'active'} chats here.`}</div>`;
-    const pinnedHtml = pinned.length ? `<div class="fleet-label">â˜… PINNED</div>${pinned.map(item).join('')}` : '';
+    const empty = `<div class="muted" style="font-size:11px; padding:8px;">${q ? 'No chats match “' + esc(q) + '”.' : `No ${state.showArchived ? 'archived' : 'active'} chats here.`}</div>`;
+    const pinnedHtml = pinned.length ? `<div class="fleet-label">★ PINNED</div>${pinned.map(item).join('')}` : '';
     if (state.groupBy === 'recent') {
       box.innerHTML = (pinned.length ? pinnedHtml + '<div class="fleet-label">CHATS</div>' : '') + rest.map(item).join('') || empty;
     } else {
@@ -719,7 +719,7 @@
       box.innerHTML = pinnedHtml + ordered.map(g => {
         const closed = !q && state.collapsedGroups[gid(g.key)];
         return `<button class="fleet-group ${closed ? 'closed' : ''}" onclick="toggleGroup(${jsArg(gid(g.key))})" title="${esc(g.title)}">
-            <span class="chev">â–¾</span><span class="gname">${esc(g.label)}</span><span>${g.items.length}</span>
+            <span class="chev">▾</span><span class="gname">${esc(g.label)}</span><span>${g.items.length}</span>
           </button>
           ${closed ? '' : `<div class="fleet-group-body">${g.items.map(item).join('')}</div>`}`;
       }).join('') || empty;

@@ -236,21 +236,6 @@ fn opencode_mcp_config_json(mcp: &McpAccess) -> String {
     .to_string()
 }
 
-/// Per-session `--settings` JSON for Antigravity CLI (`agy`).
-/// References `${OXIDE_MCP_TOKEN}` from the environment so the token never appears in argv.
-fn agy_mcp_settings_json(mcp: &McpAccess) -> String {
-    json!({
-        "mcpServers": {
-            "oxide": {
-                "type": "http",
-                "url": mcp.url,
-                "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") }
-            }
-        }
-    })
-    .to_string()
-}
-
 /// Accumulates streaming NDJSON events emitted by Claude, Codex, Antigravity, Gemini, and OpenCode.
 #[derive(Default)]
 struct CliStreamState {
@@ -260,6 +245,84 @@ struct CliStreamState {
     input_tokens: u64,
     output_tokens: u64,
     saw_json: bool,
+}
+
+/// One `agy --output-format stream-json` event: `init`, `step_update` (text deltas and tool
+/// steps) or `result`.
+fn parse_agy_event(
+    ev: &str,
+    val: &Value,
+    state: &mut CliStreamState,
+    tx: Option<&mpsc::UnboundedSender<DriverStreamEvent>>,
+) {
+    let body = val.get(ev).unwrap_or(&Value::Null);
+    if let Some(id) = body.get("conversation_id").and_then(|v| v.as_str())
+        && !id.is_empty()
+    {
+        state.session_id = Some(id.to_string());
+    }
+    if let Some(u) = body.get("usage") {
+        if let Some(i) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+            state.input_tokens = state.input_tokens.max(i);
+        }
+        if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+            state.output_tokens = state.output_tokens.max(o);
+        }
+    }
+    let field = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    match ev {
+        "step_update" => match field("step_type") {
+            "agent_response" => {
+                let t = field("text_delta");
+                if !t.is_empty() {
+                    state.streamed_text.push_str(t);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(DriverStreamEvent::AssistantDelta(t.to_string()));
+                    }
+                }
+            }
+            "tool" if matches!(field("state"), "DONE" | "ERROR") => {
+                let detail = match body.get("tool_info") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.send(DriverStreamEvent::ToolCall {
+                        tool_name: if field("tool_name").is_empty() {
+                            "tool"
+                        } else {
+                            field("tool_name")
+                        }
+                        .to_string(),
+                        detail: detail.chars().take(180).collect(),
+                        output: String::new(),
+                        duration_ms: body
+                            .get("duration_seconds")
+                            .and_then(|v| v.as_f64())
+                            .map(|s| (s * 1000.0) as u64)
+                            .unwrap_or(0),
+                        ok: field("state") == "DONE",
+                    });
+                }
+            }
+            _ => {}
+        },
+        "result" => {
+            let response = field("response").trim();
+            if !response.is_empty() {
+                state.final_result = Some(response.to_string());
+            } else if field("status") == "ERROR" && !field("error").is_empty() {
+                state.final_result = Some(format!("Antigravity error: {}", field("error")));
+            }
+            if state.streamed_text.is_empty()
+                && let (Some(r), Some(tx)) = (&state.final_result, tx)
+            {
+                let _ = tx.send(DriverStreamEvent::AssistantDelta(r.clone()));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Parses one stdout line from any CLI JSON streaming mode, emitting live `DriverStreamEvent`s
@@ -304,6 +367,12 @@ fn parse_cli_stream_line(
         if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
             state.output_tokens = state.output_tokens.max(o);
         }
+    }
+
+    // Antigravity CLI (`agy`) tags its events with "event" instead of "type".
+    if let Some(ev) = val.get("event").and_then(|v| v.as_str()) {
+        parse_agy_event(ev, &val, state, tx);
+        return;
     }
 
     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -549,11 +618,26 @@ impl CliAgentDriver {
         out
     }
 
+    /// What goes to the CLI's stdin: the plain prompt, or one NDJSON user message for agy.
+    fn stdin_payload(&self, prompt: &str) -> String {
+        match self.kind {
+            DriverKind::AntigravityCli => {
+                format!(
+                    "{}
+",
+                    json!({ "event": "user", "message": { "content": prompt } })
+                )
+            }
+            _ => prompt.to_string(),
+        }
+    }
+
     fn binary_and_args(
         &self,
         prompt: &str,
         mcp: Option<&McpAccess>,
         resume_id: Option<&str>,
+        autonomy: AutonomyMode,
     ) -> (&'static str, Vec<String>, bool) {
         let resume = resume_id.filter(|s| !s.trim().is_empty());
         match self.kind {
@@ -573,6 +657,16 @@ impl CliAgentDriver {
                     args.push("--model".into());
                     args.push(m.clone());
                 }
+                // Headless Claude can't ask, so without this it refuses every edit.
+                match autonomy {
+                    AutonomyMode::Ask => {}
+                    AutonomyMode::AutoEdit => {
+                        args.extend(["--permission-mode".into(), "acceptEdits".into()])
+                    }
+                    AutonomyMode::FullAuto => {
+                        args.extend(["--permission-mode".into(), "bypassPermissions".into()])
+                    }
+                }
                 if let Some(mcp) = mcp {
                     args.extend(claude_mcp_args(mcp));
                 }
@@ -588,6 +682,19 @@ impl CliAgentDriver {
                 if let Some(m) = &self.model_override {
                     args.push("-m".into());
                     args.push(m.clone());
+                }
+                // `codex exec` defaults to a read-only sandbox. `-c` works for both `exec` and
+                // `exec resume` (`resume` has no `-s` flag).
+                match autonomy {
+                    AutonomyMode::Ask => {}
+                    AutonomyMode::AutoEdit => args.extend([
+                        "-c".into(),
+                        format!("sandbox_mode={}", toml_string("workspace-write")),
+                    ]),
+                    AutonomyMode::FullAuto => args.extend([
+                        "-c".into(),
+                        format!("sandbox_mode={}", toml_string("danger-full-access")),
+                    ]),
                 }
                 if let Some(mcp) = mcp {
                     args.extend(codex_mcp_args(mcp));
@@ -617,7 +724,14 @@ impl CliAgentDriver {
                 ("gemini", args, true)
             }
             DriverKind::AntigravityCli => {
-                let mut args = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+                // The prompt goes over stdin as one NDJSON message (see `stdin_payload`), so it never
+                // lands in argv. `-p` would take the next argument as the prompt.
+                let mut args = vec![
+                    "--input-format".into(),
+                    "stream-json".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                ];
                 if let Some(id) = resume {
                     args.push("--conversation".into());
                     args.push(id.to_string());
@@ -628,10 +742,14 @@ impl CliAgentDriver {
                     args.push("--model".into());
                     args.push(m.clone());
                 }
-                if let Some(mcp) = mcp {
-                    args.push("--settings".into());
-                    args.push(agy_mcp_settings_json(mcp));
+                // Headless agy auto-denies anything that needs review.
+                match autonomy {
+                    AutonomyMode::Ask => {}
+                    AutonomyMode::AutoEdit => args.extend(["--mode".into(), "accept-edits".into()]),
+                    AutonomyMode::FullAuto => args.push("--dangerously-skip-permissions".into()),
                 }
+                // agy's `--settings` has no MCP key and `agy mcp add` is permanent, so agy runs with
+                // its own built-in browser and terminal tools instead of OXIDE's MCP server.
                 ("agy", args, true)
             }
             DriverKind::OpenCodeCli => {
@@ -677,14 +795,14 @@ impl AgentDriver for CliAgentDriver {
                 DriverKind::ClaudeCli
                     | DriverKind::CodexCli
                     | DriverKind::GeminiCli
-                    | DriverKind::AntigravityCli
                     | DriverKind::OpenCodeCli
             )
         });
         if mcp.is_some() {
             full_prompt.push_str(MCP_PROMPT_NOTE);
         }
-        let (bin, args, pipe_stdin) = self.binary_and_args(&full_prompt, mcp, resume_id);
+        let (bin, args, pipe_stdin) =
+            self.binary_and_args(&full_prompt, mcp, resume_id, req.autonomy);
         let resolved = resolve_cli_binary(bin).ok_or_else(|| OxideError::Driver {
             driver: self.kind.display_name().into(),
             message: format!("could not find `{bin}` on PATH (checked .exe/.cmd/.bat)"),
@@ -729,7 +847,9 @@ impl AgentDriver for CliAgentDriver {
         })?;
 
         if pipe_stdin && let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(full_prompt.as_bytes()).await;
+            let _ = stdin
+                .write_all(self.stdin_payload(&full_prompt).as_bytes())
+                .await;
             let _ = stdin.shutdown().await;
         }
 
@@ -2012,7 +2132,7 @@ mod mcp_cli_tests {
         assert_eq!(parsed["mcpServers"]["oxide"]["trust"], true);
 
         let drv = CliAgentDriver::new(DriverKind::GeminiCli, Some("gemini-2.5-pro".into()), vec![]);
-        let (bin, args, pipe_stdin) = drv.binary_and_args("hello \"world\"\nline 2", Some(&mcp), Some("gem-sess-1"));
+        let (bin, args, pipe_stdin) = drv.binary_and_args("hello \"world\"\nline 2", Some(&mcp), Some("gem-sess-1"), AutonomyMode::AutoEdit);
         assert_eq!(bin, "gemini");
         assert!(pipe_stdin, "Gemini prompt should go over stdin");
         assert!(args.iter().all(|a| !a.contains(&mcp.token)));
@@ -2040,7 +2160,7 @@ mod mcp_cli_tests {
         );
 
         let drv = CliAgentDriver::new(DriverKind::OpenCodeCli, None, vec![]);
-        let (bin, args, pipe_stdin) = drv.binary_and_args("multi\nline prompt", Some(&mcp), Some("oc-99"));
+        let (bin, args, pipe_stdin) = drv.binary_and_args("multi\nline prompt", Some(&mcp), Some("oc-99"), AutonomyMode::AutoEdit);
         assert_eq!(bin, "opencode");
         assert!(pipe_stdin, "OpenCode prompt should go over stdin");
         assert!(args.iter().all(|a| !a.contains(&mcp.token)));
@@ -2052,30 +2172,123 @@ mod mcp_cli_tests {
     }
 
     #[test]
-    fn antigravity_cli_uses_stream_json_resume_and_settings_mcp() {
+    fn antigravity_cli_reads_prompt_from_stdin_ndjson() {
         let mcp = sample_mcp();
-        let drv = CliAgentDriver::new(DriverKind::AntigravityCli, Some("gemini-4-neon".into()), vec![]);
-        let (bin, args, pipe_stdin) = drv.binary_and_args("hello from oxide", Some(&mcp), Some("conv-42"));
+        let drv = CliAgentDriver::new(
+            DriverKind::AntigravityCli,
+            Some("gemini-4-neon".into()),
+            vec![],
+        );
+        let (bin, args, pipe_stdin) = drv.binary_and_args(
+            "hello from oxide",
+            Some(&mcp),
+            Some("conv-42"),
+            AutonomyMode::AutoEdit,
+        );
         assert_eq!(bin, "agy");
         assert!(pipe_stdin);
-        assert!(args.contains(&"-p".to_string()));
-        assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(
+            !args.contains(&"-p".to_string()),
+            "-p would swallow the next flag as the prompt"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
         assert!(args.windows(2).any(|w| w == ["--conversation", "conv-42"]));
         assert!(args.windows(2).any(|w| w == ["--model", "gemini-4-neon"]));
-        assert!(args.contains(&"--settings".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--mode", "accept-edits"]));
+        assert!(
+            !args.contains(&"--settings".to_string()),
+            "agy --settings rejects mcpServers"
+        );
         assert!(args.iter().all(|a| !a.contains(&mcp.token)));
         assert!(args.iter().all(|a| !a.contains("hello")));
+        let payload: Value =
+            serde_json::from_str(drv.stdin_payload("hi \"there\"").trim()).unwrap();
+        assert_eq!(payload["event"], "user");
+        assert_eq!(payload["message"]["content"], "hi \"there\"");
+        let (_, ask_args, _) = drv.binary_and_args("x", None, None, AutonomyMode::Ask);
+        assert!(!ask_args.contains(&"--mode".to_string()));
+        let (_, full_args, _) = drv.binary_and_args("x", None, None, AutonomyMode::FullAuto);
+        assert!(full_args.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn agy_stream_events_are_parsed() {
+        let mut st = CliStreamState::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for line in [
+            r#"{"event":"init","conversation_id":"c-1","init":{"permission_mode":"request-review"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c-1","step_type":"agent_response","state":"ACTIVE","text_delta":"PO"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c-1","step_type":"tool","state":"DONE","tool_name":"write_file","tool_info":"{'name': 'write_file'}","duration_seconds":0.5}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c-1","step_type":"agent_response","state":"DONE","text_delta":"NG"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"PONG\n","usage":{"input_tokens":20,"output_tokens":3}}}"#,
+        ] {
+            parse_cli_stream_line(line, &mut st, Some(&tx));
+        }
+        assert_eq!(st.session_id.as_deref(), Some("c-1"));
+        assert_eq!(st.streamed_text, "PONG");
+        assert_eq!(st.final_result.as_deref(), Some("PONG"));
+        assert_eq!((st.input_tokens, st.output_tokens), (20, 3));
+        let mut tools = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if let DriverStreamEvent::ToolCall {
+                tool_name,
+                ok,
+                duration_ms,
+                ..
+            } = ev
+            {
+                assert_eq!(
+                    (tool_name.as_str(), ok, duration_ms),
+                    ("write_file", true, 500)
+                );
+                tools += 1;
+            }
+        }
+        assert_eq!(tools, 1);
     }
 
     #[test]
     fn claude_and_codex_use_stream_json_and_native_resume() {
         let claude = CliAgentDriver::new(DriverKind::ClaudeCli, None, vec![]);
-        let (_, c_args, _) = claude.binary_and_args("hi", None, Some("cl-abc"));
-        assert!(c_args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        let (_, c_args, _) =
+            claude.binary_and_args("hi", None, Some("cl-abc"), AutonomyMode::AutoEdit);
+        assert!(
+            c_args
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
         assert!(c_args.windows(2).any(|w| w == ["--resume", "cl-abc"]));
+        assert!(
+            c_args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        let (_, c_ask, _) = claude.binary_and_args("hi", None, None, AutonomyMode::Ask);
+        assert!(!c_ask.contains(&"--permission-mode".to_string()));
+        let (_, c_full, _) = claude.binary_and_args("hi", None, None, AutonomyMode::FullAuto);
+        assert!(
+            c_full
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "bypassPermissions"])
+        );
 
         let codex = CliAgentDriver::new(DriverKind::CodexCli, None, vec![]);
-        let (_, x_args, _) = codex.binary_and_args("hi", None, Some("thr-123"));
+        let (_, x_args, _) =
+            codex.binary_and_args("hi", None, Some("thr-123"), AutonomyMode::AutoEdit);
+        assert!(
+            x_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""])
+        );
+        let (_, x_ask, _) = codex.binary_and_args("hi", None, None, AutonomyMode::Ask);
+        assert!(!x_ask.iter().any(|a| a.starts_with("sandbox_mode")));
         assert_eq!(x_args[0], "exec");
         assert_eq!(x_args[1], "resume");
         assert!(x_args.contains(&"--json".to_string()));

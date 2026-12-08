@@ -57,7 +57,7 @@
         continue;
       }
       if ((m = line.match(/^(#{1,3})\s+(.*)$/))) { flushPara(); flushList(); html += `<h${m[1].length}>${inlineMd(m[2])}</h${m[1].length}>`; continue; }
-      if ((m = line.match(/^\s*[-*â€¢]\s+(.*)$/))) { flushPara(); if (list?.tag !== 'ul') { flushList(); list = { tag: 'ul', items: [] }; } list.items.push(m[1]); continue; }
+      if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) { flushPara(); if (list?.tag !== 'ul') { flushList(); list = { tag: 'ul', items: [] }; } list.items.push(m[1]); continue; }
       if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { flushPara(); if (list?.tag !== 'ol') { flushList(); list = { tag: 'ol', items: [] }; } list.items.push(m[1]); continue; }
       if ((m = line.match(/^>\s?(.*)$/))) { flushPara(); flushList(); html += `<blockquote>${inlineMd(m[1])}</blockquote>`; continue; }
       flushList(); para.push(line);
@@ -78,7 +78,7 @@
       const idx = ++codeBlockSeq;
       COPY_STORE.set('code:' + idx, code);
       const shellish = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1?|cmd|bat)$/i.test(lang);
-      html += `<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><span class="row" style="gap:4px;">${shellish ? `<button class="act" onclick="runCodeInTerm(${idx})" title="Paste into the terminal (you press Enter)">â–¶ TERM</button>` : ''}<button class="act" onclick="copyCode(${idx}, this)">COPY</button></span></div><pre>${highlight(code, lang)}</pre></div>`;
+      html += `<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><span class="row" style="gap:4px;">${shellish ? `<button class="act" onclick="runCodeInTerm(${idx})" title="Paste into the terminal (you press Enter)">▶ TERM</button>` : ''}<button class="act" onclick="copyCode(${idx}, this)">COPY</button></span></div><pre>${highlight(code, lang)}</pre></div>`;
       last = m.index + m[0].length;
       if (m[0].length === 0) break;
     }
@@ -88,7 +88,7 @@
 
   const CMD_ITEMS = [
     { label: 'NEW SESSION', hint: '^N', run: () => createNewSession() },
-    { label: 'IMPORT CHATS (CLAUDE, CODEX, ANTIGRAVITYâ€¦)', hint: 'IMPORT', run: () => openImport() },
+    { label: 'IMPORT CHATS (CLAUDE, CODEX, ANTIGRAVITY…)', hint: 'IMPORT', run: () => openImport() },
     { label: 'GROUP CHATS BY APP', hint: 'GROUP', run: () => setGroupBy('app') },
     { label: 'GROUP CHATS BY PROJECT FOLDER', hint: 'GROUP', run: () => setGroupBy('project') },
     { label: 'GROUP CHATS BY CUSTOM GROUP', hint: 'GROUP', run: () => setGroupBy('custom') },
@@ -103,8 +103,8 @@
     { label: 'INSPECTOR -> CHANGED FILES & DIFF', hint: 'DIFF', run: () => setInspector('diff') },
     { label: 'AGENT BROWSER (WEB)', hint: 'WEB', run: () => { if (state.uiMode === 'simple') setUiMode('pro'); setInspector('web'); } },
     { label: 'OPEN MY /COMMANDS FOLDER (~/.oxide/prompts)', hint: '/', run: async () => { await loadSlashPrompts(true); openPromptsFolder(); } },
-    { label: 'SPLIT VIEW: OPEN THE PREVIOUS CHAT ON THE RIGHT', hint: 'â—«', run: () => { const other = [...state.sessions].filter(x => x.id !== state.activeId && !x.archived).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0]; if (other) openSplit(other.id); else toast('No other chat to open'); } },
-    { label: 'SPLIT VIEW: CLOSE', hint: 'â—«', run: () => closeSplit() },
+    { label: 'SPLIT VIEW: OPEN THE PREVIOUS CHAT ON THE RIGHT', hint: '◫', run: () => { const other = [...state.sessions].filter(x => x.id !== state.activeId && !x.archived).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0]; if (other) openSplit(other.id); else toast('No other chat to open'); } },
+    { label: 'SPLIT VIEW: CLOSE', hint: '◫', run: () => closeSplit() },
     { label: 'TERMINAL (REAL SHELL)', hint: 'TERM', run: () => { if (state.uiMode === 'simple') setUiMode('pro'); setInspector('term'); } },
     { label: 'NEW TERMINAL', hint: 'TERM', run: async () => { if (state.uiMode === 'simple') setUiMode('pro'); await newTerminal(); setInspector('term'); } },
     { label: 'EXPORT MARKDOWN SESSION REPORT', hint: 'MD', run: () => exportReport() },
@@ -135,7 +135,7 @@
   }
 
   /* ===== LIVE SPINNER + DECOUPLED REACTIVE CANVAS BACKDROP ===== */
-  const BRAILLE = ['â ‹','â ™','â ¹','â ¸','â ¼','â ´','â ¦','â §','â ‡','â '];
+  const BRAILLE = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
   let brailleIdx = 0, liveElapsed = 0;
   setInterval(() => {
     brailleIdx = (brailleIdx + 1) % BRAILLE.length;
@@ -159,7 +159,7 @@
   addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
   addEventListener('mousedown', e => { ripples.push({ x: e.clientX, y: e.clientY, r: 4, a: 0.35 }); if (ripples.length > 6) ripples.shift(); });
   addEventListener('keydown', e => {
-    // Keys typed into a terminal belong to the shell (Ctrl+F, Ctrl+B, Esc in vimâ€¦).
+    // Keys typed into a terminal belong to the shell (Ctrl+F, Ctrl+B, Esc in vim…).
     if (e.target?.closest?.('.xterm')) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewSession(); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmd(); }
@@ -201,7 +201,7 @@
           if (lvl > (BAYER[(y / 10) & 3][(x / 10) & 3] + 0.5) / 16) { ctx.globalAlpha = d < 180 ? 0.14 : 0.06; ctx.fillRect(x, y, 3, 3); }
         }
       } else if (mode === 'ascii') {
-        const g = ['.', ':', '+', '-', 'â–‘', 'Â·'];
+        const g = ['.', ':', '+', '-', '░', '·'];
         ctx.font = '11px monospace';
         for (let y = 28; y < h; y += 28) for (let x = 28; x < w; x += 28) {
           const d = Math.hypot(x - sx, y - sy);

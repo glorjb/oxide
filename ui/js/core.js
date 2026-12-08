@@ -147,7 +147,7 @@
     return Math.floor(d / 86400) + 'd';
   }
   function fmtCountdown(iso) {
-    if (!iso) return 'â€”';
+    if (!iso) return '—';
     let sec = Math.max(0, Math.floor((new Date(iso).getTime() - Date.now()) / 1000));
     const d = Math.floor(sec / 86400); sec %= 86400;
     const h = Math.floor(sec / 3600); sec %= 3600;
@@ -335,7 +335,7 @@
 
   async function openPromptsFolder() {
     const dir = SLASH.prompts.find(p => p.source === 'oxide')?.path?.replace(/[\\/][^\\/]+$/, '');
-    if (!dir) { toast('Add .md files to ~/.oxide/prompts â€” each becomes a /command'); return; }
+    if (!dir) { toast('Add .md files to ~/.oxide/prompts — each becomes a /command'); return; }
     try { await api('/api/fs/reveal', { method: 'POST', body: JSON.stringify({ path: dir }) }); } catch (e) { toast(e.message); }
   }
 
@@ -355,7 +355,7 @@
     pop.innerHTML = SLASH.items.map((c, i) => `
       <div class="slash-item ${i === SLASH.sel ? 'sel' : ''}" onmousedown="event.preventDefault(); pickSlash(${i})">
         <b>/${esc(c.name)}</b><span class="muted">${esc(c.description || '')}</span><span class="src muted">${esc(c.source)}</span>
-      </div>`).join('') + `<div class="muted" style="font-size:10px; padding:4px 8px;">â†‘â†“ choose Â· Tab/Enter insert Â· Esc close Â· your own: ~/.oxide/prompts/*.md</div>`;
+      </div>`).join('') + `<div class="muted" style="font-size:10px; padding:4px 8px;">↑↓ choose · Tab/Enter insert · Esc close · your own: ~/.oxide/prompts/*.md</div>`;
     pop.querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
   }
 
@@ -377,7 +377,7 @@
     inp.focus();
   }
 
-  /** `/name args` â†’ the expanded prompt, or null when it isn't a known command. */
+  /** `/name args` → the expanded prompt, or null when it isn't a known command. */
   function expandSlash(text) {
     const m = /^\/([\w-]+)(?:\s+([\s\S]*))?$/.exec(text);
     if (!m) return null;
@@ -424,7 +424,7 @@
       if (cmd?.run) { inp.value = ''; cmd.run(); return; }
       if (cmd?.text) text = cmd.text;
     }
-    if (sess.status === 'thinking' || sess.status === 'running') { toast('Still working â€” Esc to stop first'); return; }
+    if (sess.status === 'thinking' || sess.status === 'running') { toast('Still working — Esc to stop first'); return; }
     inp.value = '';
     inp.style.height = '';
     const attachments = [...state.attachments];
@@ -617,7 +617,7 @@
     state.pcArmed = res.armed;
     updatePcBadge();
     renderSettings();
-    toast(state.pcArmed ? 'PC control ON â€” agents can see the screen; every action still asks at GATE: ASK' : 'PC control OFF');
+    toast(state.pcArmed ? 'PC control ON — agents can see the screen; every action still asks at GATE: ASK' : 'PC control OFF');
   }
 
   /* ===== DEVICES & REMOTE (Settings 07) ===== */
@@ -676,7 +676,7 @@
   }
 
   async function renderRemoteTab(body) {
-    if (!REMOTE.info) { body.innerHTML = '<div class="muted">Loadingâ€¦</div>'; await loadRemote(); if (state.settingsTab !== 'remote') return; }
+    if (!REMOTE.info) { body.innerHTML = '<div class="muted">Loading…</div>'; await loadRemote(); if (state.settingsTab !== 'remote') return; }
     const cfg = REMOTE.info?.config || { mode: 'off', port: 4100, ntfy_topic: '' };
     const st = REMOTE.info?.status || {};
     const modes = [
@@ -695,9 +695,9 @@
         </div>
         <div class="muted" style="font-size:11px;">${esc(modes.find(m => m[0] === cfg.mode)?.[2] || '')}</div>
         <div style="font-size:11px; margin-top:8px;">
-          ${st.error ? `<span style="color:var(--error);">âœ• ${esc(st.error)}</span>`
-            : st.running ? `<span style="color:var(--success);">â— Listening (HTTPS)</span> ${st.urls.map(u => `<code>${esc(u)}</code>`).join(' ')}`
-            : '<span class="muted">â—‹ Not listening</span>'}
+          ${st.error ? `<span style="color:var(--error);">✕ ${esc(st.error)}</span>`
+            : st.running ? `<span style="color:var(--success);">● Listening (HTTPS)</span> ${st.urls.map(u => `<code>${esc(u)}</code>`).join(' ')}`
+            : '<span class="muted">○ Not listening</span>'}
         </div>
         ${st.fingerprint ? `<div class="muted mono" style="font-size:10px; margin-top:6px; word-break:break-all;">Certificate fingerprint (devices pin this): ${esc(st.fingerprint.match(/.{1,8}/g).join(' '))}</div>` : ''}
         <div class="muted" style="font-size:10px; margin-top:6px;">The remote address serves the API only, over TLS, to paired devices. It never serves this page or its owner token.</div>
@@ -717,7 +717,7 @@
             <div>
               <div class="muted" style="font-size:11px;">Scan with the OXIDE app, or type the code:</div>
               <div class="pair-code" style="margin:6px 0;">${esc(o.code.slice(0, 5))}-${esc(o.code.slice(5))}</div>
-              <div class="muted" style="font-size:11px;">${o.scope === 'chat' ? 'Chat-only access' : 'Full access'} Â· works once Â· <span id="pair-left">expires in 5:00</span></div>
+              <div class="muted" style="font-size:11px;">${o.scope === 'chat' ? 'Chat-only access' : 'Full access'} · works once · <span id="pair-left">expires in 5:00</span></div>
               ${!st.running ? '<div style="font-size:11px; margin-top:8px; color:var(--warning);">Remote access is off, so the code has no address in it. Turn on TAILSCALE or LAN first for a phone.</div>' : ''}
               <button class="act" style="margin-top:10px;" onclick="REMOTE.offer=null; renderSettings();">CANCEL</button>
             </div>
@@ -730,8 +730,8 @@
           ${REMOTE.devices.map(d => `
             <div class="dev-row">
               <div>
-                <div>${d.platform === 'android' ? 'â–£' : d.platform === 'web' ? 'â—«' : 'â–¢'} ${esc(d.name)} <span class="muted" style="font-size:10px;">${d.scope === 'chat' ? 'CHAT ONLY' : 'FULL'}</span></div>
-                <div class="muted" style="font-size:10px;">paired ${ago(d.created_at)} Â· last seen ${ago(d.last_seen)}</div>
+                <div>${d.platform === 'android' ? '▣' : d.platform === 'web' ? '◫' : '▢'} ${esc(d.name)} <span class="muted" style="font-size:10px;">${d.scope === 'chat' ? 'CHAT ONLY' : 'FULL'}</span></div>
+                <div class="muted" style="font-size:10px;">paired ${ago(d.created_at)} · last seen ${ago(d.last_seen)}</div>
               </div>
               <button class="act" style="color:var(--error);" onclick="revokeDevice('${d.id}', ${jsArg(d.name)})">REMOVE</button>
             </div>`).join('') || '<div class="muted" style="font-size:11px;">None yet.</div>'}
@@ -795,10 +795,10 @@
     const b = document.getElementById('pc-kill-btn');
     if (!b) return;
     b.classList.toggle('armed', !!state.pcArmed);
-    b.title = state.pcArmed ? 'PC control is ON â€” click to halt it now (or move the mouse to the top-left corner)' : 'PC control is off. Kill switch.';
+    b.title = state.pcArmed ? 'PC control is ON — click to halt it now (or move the mouse to the top-left corner)' : 'PC control is off. Kill switch.';
   }
 
-  /* Live view of the user's own screen in Settings â†’ PC CONTROL. */
+  /* Live view of the user's own screen in Settings → PC CONTROL. */
   const PCV = { timer: null, busy: false, w: 0, h: 0 };
   async function pcRefresh() {
     const img = document.getElementById('pc-shot');
@@ -809,7 +809,7 @@
       img.src = 'data:image/jpeg;base64,' + shot.jpeg_b64;
       PCV.w = shot.width; PCV.h = shot.height;
       const info = document.getElementById('pc-info');
-      if (info) info.textContent = `${shot.screen_width}Ã—${shot.screen_height} screen Â· shown at ${shot.width}Ã—${shot.height} (agents use these coordinates)`;
+      if (info) info.textContent = `${shot.screen_width}×${shot.screen_height} screen · shown at ${shot.width}×${shot.height} (agents use these coordinates)`;
     } catch (e) { toast('Screen capture failed: ' + e.message); pcLive(false); }
     finally { PCV.busy = false; }
   }
@@ -817,7 +817,7 @@
     clearInterval(PCV.timer); PCV.timer = null;
     if (on) { pcRefresh(); PCV.timer = setInterval(() => { if (!document.getElementById('pc-shot')) return pcLive(false); pcRefresh(); }, 1500); }
     const btn = document.getElementById('pc-live-btn');
-    if (btn) btn.textContent = on ? 'â–  STOP LIVE' : 'â— LIVE';
+    if (btn) btn.textContent = on ? '■ STOP LIVE' : '● LIVE';
   }
   async function pcClickView(e) {
     if (!state.pcArmed || !PCV.w) return;
@@ -855,16 +855,16 @@
 
   function toggleSttMic() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { toast('Browser WebSpeech STT unavailable â€” daemon Whisper ready'); return; }
+    if (!SR) { toast('Browser WebSpeech STT unavailable — daemon Whisper ready'); return; }
     const rec = new SR();
     rec.lang = 'en-US';
-    document.getElementById('stt-btn').textContent = 'â— LISTENING';
+    document.getElementById('stt-btn').textContent = '● LISTENING';
     rec.onresult = (e) => {
       document.getElementById('prompt-input').value = e.results[0][0].transcript;
-      document.getElementById('stt-btn').textContent = 'â—‰ MIC';
+      document.getElementById('stt-btn').textContent = '◉ MIC';
       toast('Transcribed voice prompt');
     };
-    rec.onerror = () => { document.getElementById('stt-btn').textContent = 'â—‰ MIC'; };
+    rec.onerror = () => { document.getElementById('stt-btn').textContent = '◉ MIC'; };
     rec.start();
   }
 
