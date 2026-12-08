@@ -1,0 +1,6 @@
+/target/
+*.pdb
+*.db
+*.sqlite
+.env
+.DS_Store

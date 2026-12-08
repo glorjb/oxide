@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oxide-protocol",
+    "crates/oxide-core",
+    "crates/oxide-daemon",
+    "crates/oxide-cli",
+    "crates/oxide-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["OXIDE Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rfd = "0.15"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0" }
+tao = "0.32"
+thiserror = { version = "2.0" }
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7" }
+toml = { version = "0.8" }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = { version = "0.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+wry = "0.50"

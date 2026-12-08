@@ -1,0 +1,785 @@
+use axum::{
+    Json, Router,
+    extract::{
+        Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
+use oxide_protocol::{
+    CreateSessionRequest, ProviderSettings, ResolveApprovalRequest, SendPromptRequest,
+    SwitchDriverRequest, UpdateAutonomyRequest, UpsertMemoryRequest, VoiceConfig,
+};
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
+use tower_http::{cors::CorsLayer, services::ServeDir};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<OxideEngine>,
+    pub started_at: Instant,
+}
+
+struct ApiError(OxideError);
+
+impl From<OxideError> for ApiError {
+    fn from(value: OxideError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match &self.0 {
+            OxideError::SessionNotFound(_)
+            | OxideError::GateNotFound(_)
+            | OxideError::CheckpointNotFound(_) => StatusCode::NOT_FOUND,
+            OxideError::InvalidInput(_) | OxideError::Voice(_) => StatusCode::BAD_REQUEST,
+            OxideError::Cancelled => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let body = serde_json::json!({ "error": self.0.to_string() });
+        (status, Json(body)).into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    name: &'static str,
+    version: &'static str,
+    uptime_ms: u64,
+    pc_control_armed: bool,
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+struct MemoryQuery {
+    repo_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetRepoRequest {
+    repo_path: String,
+}
+
+#[derive(Deserialize)]
+struct PcArmRequest {
+    armed: bool,
+}
+
+#[derive(Deserialize)]
+struct ShellRunRequest {
+    cwd: Option<String>,
+    command: String,
+}
+
+#[derive(Serialize)]
+struct FsEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    size_bytes: u64,
+}
+
+pub fn build_router(state: AppState, ui_dir: PathBuf) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/sessions", get(list_sessions).post(create_session))
+        .route("/sessions/{id}", get(get_session).delete(delete_session))
+        .route("/sessions/{id}/archive", post(toggle_archive))
+        .route("/sessions/{id}/prompt", post(send_prompt))
+        .route("/sessions/{id}/stop", post(stop_session))
+        .route("/sessions/{id}/driver", post(switch_driver))
+        .route("/sessions/{id}/autonomy", post(set_autonomy))
+        .route("/sessions/{id}/repo", post(set_repo))
+        .route("/sessions/{id}/rewind/{cp}", post(rewind_checkpoint))
+        .route("/sessions/{id}/compact", post(compact_session))
+        .route("/sessions/{id}/commit", post(commit_session))
+        .route("/sessions/{id}/merge", post(merge_session))
+        .route("/sessions/{id}/report", get(export_report))
+        .route("/workspaces", get(list_workspaces).post(add_workspace))
+        .route("/workspaces/{id}", axum::routing::delete(delete_workspace))
+        .route("/gates/{gate_id}/resolve", post(resolve_gate))
+        .route("/quotas", get(get_quotas).put(update_quotas))
+        .route("/providers", get(get_providers).put(update_providers))
+        .route("/models", get(list_models))
+        .route("/ports", get(detect_ports))
+        .route("/mcps", get(list_mcps))
+        .route("/mcps/{id}/toggle", post(toggle_mcp))
+        .route("/voice", get(get_voice).put(update_voice))
+        .route("/memory", get(list_memory).post(upsert_memory))
+        .route("/extensions", get(list_extensions))
+        .route("/fs/list", get(fs_list))
+        .route("/fs/read", get(fs_read))
+        .route("/fs/pick-folder", post(fs_pick_folder))
+        .route("/fs/pick-file", post(fs_pick_file))
+        .route("/fs/reveal", post(fs_reveal))
+        .route("/git/diff", get(git_diff))
+        .route("/shell/run", post(shell_run))
+        .route("/pc-control/halt", post(halt_pc_control))
+        .route("/pc-control/arm", post(arm_pc_control));
+
+    Router::new()
+        .nest("/api", api)
+        .route("/ws", get(ws_handler))
+        .fallback_service(ServeDir::new(ui_dir).append_index_html_on_directories(true))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+/// Starts the OXIDE daemon server on `addr` and returns the bound `SocketAddr` + server task handle.
+pub async fn spawn_daemon(
+    addr: SocketAddr,
+    ui_dir: PathBuf,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let home = default_oxide_home();
+    let db_path = home.join("oxide.db");
+    let store = OxideStore::open_file(&db_path)?;
+    let engine = OxideEngine::new(store, Some(home))?;
+
+    let state = AppState {
+        engine,
+        started_at: Instant::now(),
+    };
+    let app = build_router(state, ui_dir);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((bound, handle))
+}
+
+async fn health(State(st): State<AppState>) -> Json<HealthResponse> {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".into());
+    Json(HealthResponse {
+        name: "oxide-daemon",
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_ms: st.started_at.elapsed().as_millis() as u64,
+        pc_control_armed: st.engine.is_pc_control_armed().await,
+        cwd,
+    })
+}
+
+async fn list_sessions(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.list_sessions().await)
+}
+
+async fn create_session(
+    State(st): State<AppState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let sess = st.engine.create_session(req).await?;
+    Ok((StatusCode::CREATED, Json(sess)))
+}
+
+async fn get_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.get_session(id).await?))
+}
+
+async fn delete_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.delete_session(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn toggle_archive(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.toggle_archive(id).await?))
+}
+
+#[derive(Deserialize)]
+struct AddWorkspaceRequest {
+    path: String,
+    name: Option<String>,
+}
+
+async fn list_workspaces(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.list_workspaces()?))
+}
+
+async fn add_workspace(
+    State(st): State<AppState>,
+    Json(req): Json<AddWorkspaceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ws = st.engine.add_workspace(&req.path, req.name.as_deref())?;
+    Ok((StatusCode::CREATED, Json(ws)))
+}
+
+async fn delete_workspace(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.delete_workspace(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn send_prompt(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SendPromptRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let updated = st.engine.send_prompt(id, req).await?;
+    Ok(Json(updated))
+}
+
+async fn stop_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.stop_session(id).await?))
+}
+
+async fn switch_driver(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SwitchDriverRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        st.engine.switch_driver(id, req.driver, req.model).await?,
+    ))
+}
+
+async fn set_autonomy(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateAutonomyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.set_autonomy(id, req.autonomy).await?))
+}
+
+async fn set_repo(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SetRepoRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.set_repo_path(id, req.repo_path).await?))
+}
+
+async fn rewind_checkpoint(
+    State(st): State<AppState>,
+    Path((id, cp)): Path<(Uuid, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.rewind_checkpoint(id, &cp).await?))
+}
+
+async fn compact_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.compact_session(id).await?))
+}
+
+#[derive(Deserialize)]
+struct CommitRequest {
+    message: String,
+}
+
+async fn commit_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CommitRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let summary = st.engine.commit_session(id, &req.message).await?;
+    Ok(Json(serde_json::json!({ "summary": summary })))
+}
+
+async fn merge_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (session, summary) = st.engine.merge_session(id).await?;
+    Ok(Json(serde_json::json!({ "session": session, "summary": summary })))
+}
+
+async fn export_report(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let md = st.engine.export_report(id).await?;
+    Ok(Json(serde_json::json!({ "markdown": md })))
+}
+
+async fn resolve_gate(
+    State(st): State<AppState>,
+    Path(gate_id): Path<Uuid>,
+    Json(req): Json<ResolveApprovalRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.resolve_approval(gate_id, req.decision).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_quotas(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.get_quotas().await)
+}
+
+async fn update_quotas(
+    State(st): State<AppState>,
+    Json(limits): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.save_provider_limits(limits)?;
+    Ok(Json(st.engine.get_quotas().await))
+}
+
+async fn get_providers(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.get_provider_settings())
+}
+
+async fn update_providers(
+    State(st): State<AppState>,
+    Json(cfg): Json<ProviderSettings>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.save_provider_settings(&cfg)?;
+    Ok(Json(st.engine.get_provider_settings()))
+}
+
+async fn list_models() -> impl IntoResponse {
+    let mut codex = oxide_core::drivers::discover_codex_models();
+    codex.push("default".into());
+    Json(serde_json::json!({
+        "claude_cli": ["sonnet", "opus", "haiku", "default"],
+        "codex_cli": codex,
+        "gemini_cli": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "default"],
+        "open_code_cli": ["opencode-default", "default"],
+        "groq_api": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "deepseek-r1-distill-llama-70b", "qwen-qwq-32b", "mixtral-8x7b-32768"],
+        "open_ai_compatible": ["gpt-4.1", "gpt-4.1-mini", "o3", "o4-mini", "gpt-4o"],
+        "local_server": ["qwen2.5-coder-32b", "deepseek-r1:14b", "llama3.2:latest", "codellama:13b"],
+        "mock": ["oxide-sim-v1"]
+    }))
+}
+
+async fn detect_ports(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.detect_ports().await)
+}
+
+async fn list_mcps(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.list_mcps()?))
+}
+
+async fn toggle_mcp(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.toggle_mcp(&id)?))
+}
+
+async fn get_voice(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.get_voice_config()?))
+}
+
+async fn update_voice(
+    State(st): State<AppState>,
+    Json(cfg): Json<VoiceConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.update_voice_config(cfg)?))
+}
+
+async fn list_memory(
+    State(st): State<AppState>,
+    Query(q): Query<MemoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.list_memory(q.repo_path.as_deref())?))
+}
+
+async fn upsert_memory(
+    State(st): State<AppState>,
+    Json(req): Json<UpsertMemoryRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let entry = st
+        .engine
+        .upsert_memory(&req.repo_path, &req.key, &req.value, req.source_driver)?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn list_extensions(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.list_extensions())
+}
+
+/// Native local filesystem listing for the active workspace folder.
+async fn fs_list(Query(q): Query<PathQuery>) -> Result<impl IntoResponse, ApiError> {
+    let base = q
+        .path
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    if !base.is_dir() {
+        return Err(OxideError::InvalidInput(format!(
+            "not a directory: {}",
+            base.display()
+        ))
+        .into());
+    }
+
+    let mut entries = Vec::new();
+    for item in std::fs::read_dir(&base).map_err(OxideError::Io)?.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name == "target" || name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let path = item.path();
+        let meta = item.metadata().ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        entries.push(FsEntry {
+            name,
+            path: path.display().to_string(),
+            is_dir,
+            size_bytes,
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    let canonical = std::fs::canonicalize(&base).unwrap_or(base);
+    let parent = canonical.parent().map(|p| p.display().to_string());
+    Ok(Json(serde_json::json!({
+        "dir": canonical.display().to_string(),
+        "parent": parent,
+        "entries": entries
+    })))
+}
+
+/// Native local file reader (capped at 128KB for safe instant preview).
+async fn fs_read(Query(q): Query<PathQuery>) -> Result<impl IntoResponse, ApiError> {
+    let p = q
+        .path
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| OxideError::InvalidInput("missing path query parameter".into()))?;
+    let path = PathBuf::from(&p);
+    if !path.is_file() {
+        return Err(OxideError::InvalidInput(format!("not a file: {p}")).into());
+    }
+    let bytes = std::fs::read(&path).map_err(OxideError::Io)?;
+    let truncated = bytes.len() > 131_072;
+    let slice = if truncated { &bytes[..131_072] } else { &bytes[..] };
+    let content = String::from_utf8_lossy(slice).to_string();
+    Ok(Json(serde_json::json!({
+        "path": path.display().to_string(),
+        "content": content,
+        "truncated": truncated
+    })))
+}
+
+/// Opens the native OS folder picker dialog so the user can attach any local repo/project.
+async fn fs_pick_folder() -> impl IntoResponse {
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.display().to_string());
+    Json(serde_json::json!({ "path": picked }))
+}
+
+/// Opens the native OS file picker dialog to attach one or more files to the prompt.
+async fn fs_pick_file() -> impl IntoResponse {
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_files())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({ "paths": picked }))
+}
+
+/// Reveals a file or folder in the native OS file manager (Windows Explorer / Finder / xdg-open).
+async fn fs_reveal(Json(body): Json<serde_json::Value>) -> Result<impl IntoResponse, ApiError> {
+    let Some(path_str) = body.get("path").and_then(|v| v.as_str()) else {
+        return Err(OxideError::InvalidInput("missing path".into()).into());
+    };
+    let path = PathBuf::from(path_str);
+    if !path.exists() {
+        return Err(OxideError::InvalidInput(format!("path not found: {path_str}")).into());
+    }
+    if cfg!(windows) {
+        let arg = if path.is_file() {
+            format!("/select,{}", path.display())
+        } else {
+            path.display().to_string()
+        };
+        let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+    } else if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("open").args(["-R", path_str]).spawn();
+    } else {
+        let target = if path.is_file() {
+            path.parent().unwrap_or(&path)
+        } else {
+            &path
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Inspects live git status, changed file list, and diff in the requested repository folder.
+async fn git_diff(Query(q): Query<PathQuery>) -> impl IntoResponse {
+    let dir = q
+        .path
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| ".".into());
+
+    let status_out = tokio::process::Command::new("git")
+        .args(["status", "--short", "--branch"])
+        .current_dir(&dir)
+        .output()
+        .await;
+
+    let Ok(st) = status_out else {
+        return Json(serde_json::json!({ "is_git": false, "status": "", "changed_files": [], "diff": "" }));
+    };
+    if !st.status.success() {
+        return Json(serde_json::json!({ "is_git": false, "status": "", "changed_files": [], "diff": "" }));
+    }
+
+    let diff_out = tokio::process::Command::new("git")
+        .args(["diff"])
+        .current_dir(&dir)
+        .output()
+        .await;
+
+    let status_str = String::from_utf8_lossy(&st.stdout).to_string();
+    let base_dir = PathBuf::from(&dir);
+    let changed_files: Vec<serde_json::Value> = status_str
+        .lines()
+        .filter(|l| !l.starts_with("##") && l.len() > 3)
+        .map(|l| {
+            let code = l[..2].trim().to_string();
+            let rel = l[3..].trim().trim_matches('"').to_string();
+            let full = base_dir.join(&rel).display().to_string();
+            serde_json::json!({ "status": code, "rel_path": rel, "full_path": full })
+        })
+        .collect();
+
+    let mut diff_str = diff_out
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    if diff_str.len() > 65_536 {
+        diff_str.truncate(65_536);
+        diff_str.push_str("\n... [diff truncated at 64KB]");
+    }
+
+    Json(serde_json::json!({
+        "is_git": true,
+        "status": status_str,
+        "changed_files": changed_files,
+        "diff": diff_str
+    }))
+}
+
+/// Runs a bounded shell command inside the active project folder for the live TERM inspector tab.
+async fn shell_run(Json(req): Json<ShellRunRequest>) -> Result<impl IntoResponse, ApiError> {
+    let command = req.command.trim();
+    if command.is_empty() {
+        return Err(OxideError::InvalidInput("command cannot be empty".into()).into());
+    }
+    let cwd = req
+        .cwd
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| ".".into());
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-Command", command]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(&cwd).kill_on_drop(true);
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| OxideError::InvalidInput("command timed out after 60s".into()))?
+        .map_err(OxideError::Io)?;
+
+    Ok(Json(serde_json::json!({
+        "exit_code": out.status.code().unwrap_or(-1),
+        "stdout": String::from_utf8_lossy(&out.stdout),
+        "stderr": String::from_utf8_lossy(&out.stderr)
+    })))
+}
+
+async fn halt_pc_control(State(st): State<AppState>) -> impl IntoResponse {
+    st.engine
+        .halt_pc_control("Emergency kill switch triggered")
+        .await;
+    Json(serde_json::json!({ "armed": false }))
+}
+
+async fn arm_pc_control(
+    State(st): State<AppState>,
+    Json(req): Json<PcArmRequest>,
+) -> impl IntoResponse {
+    let armed = st.engine.set_pc_control_armed(req.armed).await;
+    Json(serde_json::json!({ "armed": armed }))
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, st))
+}
+
+async fn handle_ws(socket: WebSocket, state: AppState) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = state.engine.subscribe();
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(evt) = rx.recv().await {
+            if let Ok(json) = serde_json::to_string(&evt)
+                && sender.send(Message::Text(json.into())).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+    }
+    send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxide_protocol::DriverKind;
+
+    #[tokio::test]
+    async fn end_to_end_daemon_http_api_smoke_test() {
+        let store = OxideStore::open_in_memory().expect("in-memory store");
+        let engine = OxideEngine::new(store, None).expect("engine");
+        let state = AppState {
+            engine,
+            started_at: Instant::now(),
+        };
+        let app = build_router(state, PathBuf::from("ui"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Health
+        let health: serde_json::Value = client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .expect("health")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(health["name"], "oxide-daemon");
+
+        // 2. Create session + send prompt with file attachment
+        let created: oxide_protocol::Session = client
+            .post(format!("{base}/api/sessions"))
+            .json(&CreateSessionRequest {
+                name: Some("e2e-test".into()),
+                repo_path: ".".into(),
+                driver: DriverKind::Mock,
+                model: None,
+                autonomy: None,
+                isolate_worktree: Some(true),
+            })
+            .send()
+            .await
+            .expect("create")
+            .json()
+            .await
+            .expect("sess json");
+
+        let prompted: oxide_protocol::Session = client
+            .post(format!("{base}/api/sessions/{}/prompt", created.id))
+            .json(&SendPromptRequest {
+                text: "Summarize workspace".into(),
+                attachments: vec!["Cargo.toml".into()],
+            })
+            .send()
+            .await
+            .expect("prompt")
+            .json()
+            .await
+            .expect("prompt json");
+        assert_eq!(prompted.status, oxide_protocol::SessionStatus::ReadyToReview);
+
+        // 3. Linked quotas PUT -> GET persistence
+        let updated_quotas: Vec<oxide_protocol::QuotaSnapshot> = client
+            .put(format!("{base}/api/quotas"))
+            .json(&serde_json::json!([
+                { "provider": "Claude Code", "five_hour_percent_remaining": 62.0, "weekly_percent_remaining": 81.0 }
+            ]))
+            .send()
+            .await
+            .expect("put quotas")
+            .json()
+            .await
+            .expect("quotas json");
+        let claude = updated_quotas
+            .iter()
+            .find(|q| q.provider == "Claude Code")
+            .expect("claude quota");
+        assert_eq!(claude.five_hour_percent_remaining, Some(62.0));
+        assert_eq!(claude.weekly_percent_remaining, Some(81.0));
+
+        // 4. Native FS list + git diff + shell run
+        let fs_res: serde_json::Value = client
+            .get(format!("{base}/api/fs/list?path=."))
+            .send()
+            .await
+            .expect("fs list")
+            .json()
+            .await
+            .expect("fs json");
+        assert!(fs_res["entries"].is_array());
+
+        let shell_res: serde_json::Value = client
+            .post(format!("{base}/api/shell/run"))
+            .json(&serde_json::json!({ "cwd": ".", "command": "echo oxide-ok" }))
+            .send()
+            .await
+            .expect("shell")
+            .json()
+            .await
+            .expect("shell json");
+        assert_eq!(shell_res["exit_code"], 0);
+        assert!(shell_res["stdout"].as_str().unwrap_or("").contains("oxide-ok"));
+
+        // 5. Delete session
+        let del_status = client
+            .delete(format!("{base}/api/sessions/{}", created.id))
+            .send()
+            .await
+            .expect("delete")
+            .status();
+        assert_eq!(del_status, StatusCode::NO_CONTENT);
+
+        server.abort();
+    }
+}

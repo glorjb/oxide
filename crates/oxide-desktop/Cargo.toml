@@ -1,0 +1,21 @@
+[package]
+name = "oxide-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "oxide"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+oxide-daemon = { path = "../oxide-daemon" }
+tao = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+wry = { workspace = true }
