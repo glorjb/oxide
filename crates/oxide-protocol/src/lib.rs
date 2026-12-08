@@ -287,6 +287,7 @@ pub enum OxideEvent {
     QuotaUpdated { snapshots: Vec<QuotaSnapshot> },
     PortsDetected { ports: Vec<DetectedPort> },
     PcControlHalted { reason: String },
+    SessionDeleted { session_id: Uuid },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

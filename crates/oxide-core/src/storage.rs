@@ -10,11 +10,19 @@ use uuid::Uuid;
 
 use crate::error::{OxideError, OxideResult};
 
+/// A chat was written or removed; chat sync listens to these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreChange {
+    Saved(Uuid),
+    Deleted(Uuid),
+}
+
 /// Thread-safe bundled SQLite persistence for sessions, cross-driver project memory,
 /// MCP server configs, voice settings, and spend telemetry.
 pub struct OxideStore {
     conn: Mutex<Connection>,
     persistent: bool,
+    changes: tokio::sync::broadcast::Sender<StoreChange>,
 }
 
 impl OxideStore {
@@ -28,6 +36,7 @@ impl OxideStore {
         let store = Self {
             conn: Mutex::new(conn),
             persistent: true,
+            changes: tokio::sync::broadcast::channel(1024).0,
         };
         store.migrate()?;
         Ok(store)
@@ -43,6 +52,7 @@ impl OxideStore {
         let store = Self {
             conn: Mutex::new(conn),
             persistent: false,
+            changes: tokio::sync::broadcast::channel(1024).0,
         };
         store.migrate()?;
         Ok(store)
@@ -80,6 +90,11 @@ impl OxideStore {
             CREATE TABLE IF NOT EXISTS mcp_servers (
                 id TEXT PRIMARY KEY,
                 payload TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS session_tombstones (
+                id TEXT PRIMARY KEY,
+                deleted_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS kv_settings (
@@ -177,15 +192,55 @@ impl OxideStore {
             params![session.id.to_string(), payload, session.updated_at.to_rfc3339()],
         )?;
         let _ = Self::upsert_fts(&conn, session);
+        drop(conn);
+        let _ = self.changes.send(StoreChange::Saved(session.id));
         Ok(())
     }
 
+    /// Removes a chat and remembers when, so a sync never brings an older copy back.
     pub fn delete_session(&self, id: Uuid) -> OxideResult<()> {
+        self.delete_session_at(id, Utc::now())
+    }
+
+    /// [`Self::delete_session`] with the deletion time the other machine reported.
+    pub fn delete_session_at(&self, id: Uuid, deleted_at: DateTime<Utc>) -> OxideResult<()> {
         let conn = self.lock()?;
         let sid = id.to_string();
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![&sid])?;
         let _ = conn.execute("DELETE FROM sessions_fts WHERE session_id = ?1", params![&sid]);
+        drop(conn);
+        self.add_tombstone(id, deleted_at)?;
+        let _ = self.changes.send(StoreChange::Deleted(id));
         Ok(())
+    }
+
+    /// Every `save_session` and `delete_session` from now on.
+    pub fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<StoreChange> {
+        self.changes.subscribe()
+    }
+
+    /// Records a deletion (keeps the later time if one exists).
+    pub fn add_tombstone(&self, id: Uuid, at: DateTime<Utc>) -> OxideResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO session_tombstones (id, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET deleted_at = max(deleted_at, excluded.deleted_at)",
+            params![id.to_string(), at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn tombstones(&self) -> OxideResult<Vec<(Uuid, DateTime<Utc>)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT id, deleted_at FROM session_tombstones")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            if let (Ok(id), Ok(at)) = (Uuid::parse_str(&row.0), DateTime::parse_from_rfc3339(&row.1)) {
+                out.push((id, at.with_timezone(&Utc)));
+            }
+        }
+        Ok(out)
     }
 
     /// Full-text search across all native and imported sessions using SQLite FTS5.
