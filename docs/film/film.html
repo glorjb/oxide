@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OXIDE — intro film</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;600;700;800;900&family=JetBrains+Mono:wght@500;600;700;800&display=swap">
+<style>
+  html, body { margin: 0; background: #050506; color: #eee; font-family: "Inter Tight", system-ui, sans-serif; }
+  .wrap { max-width: 1280px; margin: 24px auto; padding: 0 16px; display: grid; gap: 12px; }
+  canvas { width: 100%; aspect-ratio: 16/9; display: block; background: #000; border-radius: 10px; }
+  .bar { display: flex; gap: 12px; align-items: center; font: 600 12px "JetBrains Mono", monospace; }
+  button { font: inherit; background: #15161a; color: #eee; border: 1px solid #2a2b31; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+  input[type=range] { flex: 1; }
+  body.render .wrap { margin: 0; padding: 0; max-width: none; }
+  body.render .bar { display: none; }
+  body.render canvas { width: 1920px; height: 1080px; border-radius: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="cv" width="1920" height="1080"></canvas>
+  <div class="bar"><button id="play">Play</button><input id="scrub" type="range" min="0" max="42" step="0.01" value="0"><span id="tc">0.00</span></div>
+</div>
+<script>
+'use strict';
+// ─────────────────────────────────────────────────────────────
+// OXIDE intro film. Deterministic: render(t) draws frame t (seconds).
+// Rendered offline frame by frame (tools/render.mjs), so nothing drops.
+// Timings line up with tools/soundtrack.py (120 bpm, cuts on CUTS).
+// ─────────────────────────────────────────────────────────────
+const W = 1920, H = 1080, DUR = 42, FPS = 60;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const C = {
+  bg: '#070708', ink: '#f4f4f2', dim: 'rgba(244,244,242,0.62)', faint: 'rgba(244,244,242,0.32)',
+  line: 'rgba(244,244,242,0.10)', accent: '#ff5a1f', lime: '#c6ff00', ok: '#3ddc84',
+};
+const F = { d: '"Inter Tight", system-ui, sans-serif', m: '"JetBrains Mono", Consolas, monospace' };
+
+// ── easing + helpers
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const seg = (t, a, b) => (a === Infinity ? 0 : clamp((t - a) / (b - a)));
+const lerp = (a, b, k) => a + (b - a) * k;
+const E = {
+  outCubic: k => 1 - Math.pow(1 - k, 3),
+  inOutCubic: k => k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2,
+  outExpo: k => k === 1 ? 1 : 1 - Math.pow(2, -10 * k),
+  inOutExpo: k => k === 0 ? 0 : k === 1 ? 1 : k < 0.5 ? Math.pow(2, 20 * k - 10) / 2 : (2 - Math.pow(2, -20 * k + 10)) / 2,
+  outBack: k => { const c1 = 1.4, c3 = c1 + 1; return 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); },
+};
+// deterministic hash noise
+const hash = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+
+// ── assets: screenshots captured at 3840×2160 (2×) from a clean demo install
+const SHOTS = ['tests', 'hero', 'gate', 'approved', 'web', 'term', 'split', 'review', 'usage', 'slash', 'simple',
+  'theme-swiss_dark', 'theme-swiss', 'theme-carbon', 'theme-dither', 'theme-ascii', 'theme-crt', 'theme-blueprint'];
+const IMG = {};
+const loadAll = Promise.all(SHOTS.map(n => new Promise(r => {
+  const im = new Image(); im.onload = () => { IMG[n] = im; r(); }; im.onerror = () => r(); im.src = `shots/${n}.png`;
+})));
+
+// ── backdrop: fine grid + drifting glow, pre-rendered grid
+const grid = document.createElement('canvas'); grid.width = W; grid.height = H;
+{
+  const g = grid.getContext('2d');
+  g.strokeStyle = 'rgba(255,255,255,0.035)'; g.lineWidth = 1;
+  for (let x = 0; x <= W; x += 48) { g.beginPath(); g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, H); g.stroke(); }
+  for (let y = 0; y <= H; y += 48) { g.beginPath(); g.moveTo(0, y + 0.5); g.lineTo(W, y + 0.5); g.stroke(); }
+}
+function backdrop(t, glow = 1, hue = C.accent) {
+  ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 0.9; ctx.drawImage(grid, 0, ((t * 12) % 48) - 48); ctx.globalAlpha = 1;
+  const gx = W * (0.5 + 0.22 * Math.sin(t * 0.21)), gy = H * (0.55 + 0.15 * Math.cos(t * 0.17));
+  const rg = ctx.createRadialGradient(gx, gy, 0, gx, gy, 900);
+  rg.addColorStop(0, hexA(hue, 0.16 * glow)); rg.addColorStop(1, hexA(hue, 0));
+  ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.95);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.7)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+}
+function hexA(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+// ── text
+function txt(s, x, y, { size = 40, weight = 700, family = F.d, color = C.ink, align = 'left', ls = 0, alpha = 1, base = 'alphabetic' } = {}) {
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.font = `${weight} ${size}px ${family}`;
+  ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = base;
+  if ('letterSpacing' in ctx) ctx.letterSpacing = `${ls}px`;
+  ctx.fillText(s, x, y);
+  ctx.restore();
+}
+function measure(s, size, weight, family = F.d, ls = 0) {
+  ctx.save(); ctx.font = `${weight} ${size}px ${family}`; if ('letterSpacing' in ctx) ctx.letterSpacing = `${ls}px`;
+  const w = ctx.measureText(s).width; ctx.restore(); return w;
+}
+/** Per-letter rise + fade. */
+function kinetic(s, x, y, t, tIn, o = {}) {
+  const { size = 64, weight = 800, family = F.d, color = C.ink, align = 'left', ls = 0, stagger = 0.018, dur = 0.55, tOut = Infinity, rise = 0.5 } = o;
+  const total = measure(s, size, weight, family, ls);
+  let cx = align === 'center' ? x - total / 2 : align === 'right' ? x - total : x;
+  const out = seg(t, tOut, tOut + 0.35);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const k = E.outExpo(seg(t, tIn + i * stagger, tIn + i * stagger + dur));
+    const w = measure(ch, size, weight, family, ls);
+    if (k > 0 && ch !== ' ') {
+      txt(ch, cx, y + (1 - k) * size * rise - out * size * 0.3, { size, weight, family, color, ls, alpha: k * (1 - out) });
+    }
+    cx += w;
+  }
+}
+/** Mono text that types on with a block cursor. */
+function typeOn(s, x, y, t, tIn, { size = 22, color = C.dim, cps = 38, weight = 600, cursor = true, tOut = Infinity } = {}) {
+  const n = Math.floor(clamp((t - tIn) * cps, 0, s.length));
+  if (t < tIn) return;
+  const out = seg(t, tOut, tOut + 0.3);
+  txt(s.slice(0, n), x, y, { size, family: F.m, color, weight, alpha: 1 - out });
+  if (cursor && n < s.length + 1 && Math.floor(t * 2.5) % 2 === 0 && out === 0) {
+    const w = measure(s.slice(0, n), size, weight, F.m);
+    ctx.fillStyle = C.accent; ctx.fillRect(x + w + 3, y - size * 0.8, size * 0.55, size * 0.95);
+  }
+}
+/** Small uppercase chapter label: "02 / GATES". */
+function kicker(num, label, x, y, t, tIn, tOut = Infinity) {
+  const k = E.outCubic(seg(t, tIn, tIn + 0.4)) * (1 - seg(t, tOut, tOut + 0.3));
+  if (k <= 0) return;
+  ctx.save(); ctx.globalAlpha = k;
+  ctx.fillStyle = C.accent; ctx.fillRect(x, y - 15, 10 * k, 10);
+  txt(`${num}  /  ${label}`, x + 22, y - 5, { size: 17, family: F.m, weight: 700, color: C.dim, ls: 3 });
+  ctx.restore();
+}
+
+// ── screens: a screenshot shown as a floating app window with a camera move.
+// src rect is in screenshot pixels at 1× (1920×1080 space); images are 2×.
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function screen(name, { x, y, w, h, src = [0, 0, 1920, 1080], alpha = 1, radius = 18, shadow = 1, tilt = 0, border = true }) {
+  const im = IMG[name]; if (!im || alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  if (tilt) { ctx.translate(x + w / 2, y + h / 2); ctx.transform(1, tilt * 0.08, 0, 1, 0, 0); ctx.scale(1 - Math.abs(tilt) * 0.04, 1); ctx.translate(-(x + w / 2), -(y + h / 2)); }
+  if (shadow) { ctx.shadowColor = 'rgba(0,0,0,0.65)'; ctx.shadowBlur = 80 * shadow; ctx.shadowOffsetY = 30 * shadow; }
+  rr(x, y, w, h, radius); ctx.fillStyle = '#000'; ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.clip();
+  const s = im.width / 1920;
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(im, src[0] * s, src[1] * s, src[2] * s, src[3] * s, x, y, w, h);
+  ctx.restore();
+  if (border) {
+    ctx.save(); ctx.globalAlpha = alpha * 0.9;
+    rr(x + 0.5, y + 0.5, w - 1, h - 1, radius); ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.restore();
+  }
+}
+const lerpRect = (a, b, k) => a.map((v, i) => lerp(v, b[i], k));
+/** Highlight ring around a rect given in *canvas* coords. */
+function ring(x, y, w, h, t, tIn, tOut = Infinity, color = C.accent) {
+  const k = E.outCubic(seg(t, tIn, tIn + 0.45)) * (1 - seg(t, tOut, tOut + 0.25));
+  if (k <= 0) return;
+  const pad = 10 + 30 * (1 - k);
+  ctx.save(); ctx.globalAlpha = k;
+  rr(x - pad, y - pad, w + pad * 2, h + pad * 2, 14);
+  ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.stroke();
+  ctx.globalAlpha = k * 0.12 * (0.6 + 0.4 * Math.sin(t * 6)); ctx.fillStyle = color; ctx.fill();
+  ctx.restore();
+}
+/** Map a rect from screenshot space into the canvas, given the current camera. */
+function mapRect(r, cam, box) {
+  const sx = box.w / cam[2], sy = box.h / cam[3];
+  return [box.x + (r[0] - cam[0]) * sx, box.y + (r[1] - cam[1]) * sy, r[2] * sx, r[3] * sy];
+}
+function cursor(x, y, alpha = 1, press = 0) {
+  if (alpha <= 0) return;
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, y); ctx.scale(1.6 - press * 0.15, 1.6 - press * 0.15);
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 22); ctx.lineTo(6, 17); ctx.lineTo(10, 26); ctx.lineTo(14, 24); ctx.lineTo(10, 15); ctx.lineTo(17, 15); ctx.closePath();
+  ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = '#000'; ctx.lineWidth = 1.4; ctx.stroke();
+  ctx.restore();
+}
+function ripple(x, y, t, tAt) {
+  const k = seg(t, tAt, tAt + 0.6); if (k <= 0 || k >= 1) return;
+  ctx.save(); ctx.globalAlpha = 1 - k; ctx.strokeStyle = C.accent; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(x, y, 10 + 60 * E.outCubic(k), 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+}
+
+// ── the OXIDE mark: ring + dot (same as the tray icon)
+function mark(cx, cy, r, t, tIn, color = C.accent) {
+  const k = E.outExpo(seg(t, tIn, tIn + 0.9));
+  if (k <= 0) return;
+  ctx.save();
+  ctx.strokeStyle = color; ctx.lineWidth = r * 0.34; ctx.lineCap = 'butt';
+  ctx.beginPath(); ctx.arc(cx, cy, r * 0.73, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * k); ctx.stroke();
+  const d = E.outBack(seg(t, tIn + 0.35, tIn + 0.85));
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(cx, cy, r * 0.25 * d, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+// ── flash on hard cuts
+function flash(t, at, strength = 0.5) {
+  const k = 1 - seg(t, at, at + 0.35);
+  if (t < at || k <= 0) return;
+  ctx.fillStyle = `rgba(255,255,255,${strength * k * k})`; ctx.fillRect(0, 0, W, H);
+}
+
+// ─────────────────────────── SCENES ───────────────────────────
+// Cut points (s): 0 cold open · 4 logo · 10 drivers · 15 gate · 20 tools · 25 side by side · 30 themes · 35 end
+const CUTS = [4, 10, 15, 20, 25, 30, 35];
+const AGENTS = [
+  ['CLAUDE CODE', 'subscription · 5h / weekly'],
+  ['CODEX', 'subscription · 5h / weekly'],
+  ['GEMINI CLI', 'subscription · daily'],
+  ['ANTIGRAVITY', 'subscription · agy'],
+  ['OPENCODE', 'any provider'],
+  ['GROQ', 'API · pay per token'],
+  ['LOCAL GPU', 'vLLM · Ollama · llama.cpp · $0'],
+];
+
+function sceneCold(t) {               // 0 – 4
+  backdrop(t, 0.5);
+  const x = 260, y0 = 250, lh = 76;
+  AGENTS.forEach(([name, sub], i) => {
+    const tIn = 0.25 + i * 0.28;
+    const k = E.outExpo(seg(t, tIn, tIn + 0.5));
+    if (k <= 0) return;
+    const y = y0 + i * lh;
+    const merge = E.inOutExpo(seg(t, 3.25, 3.95));
+    const yy = lerp(y, H / 2 + 14, merge), xx = lerp(x, W / 2 - 140, merge);
+    ctx.save(); ctx.globalAlpha = k * Math.pow(1 - merge, 3);
+    ctx.fillStyle = i < 4 ? C.accent : C.faint; ctx.beginPath(); ctx.arc(xx - 30 + (1 - k) * -20, yy - 14, 7, 0, Math.PI * 2); ctx.fill();
+    txt(name, xx + (1 - k) * -40, yy, { size: 46, weight: 800, ls: 1 });
+    txt(sub, xx + 470, yy - 4, { size: 19, family: F.m, weight: 500, color: C.faint, alpha: k });
+    ctx.restore();
+  });
+  // right side: the problem statement
+  kinetic('Seven agents.', 1240, 470, t, 1.6, { size: 64, weight: 800, tOut: 3.2 });
+  kinetic('Seven windows.', 1240, 548, t, 1.95, { size: 64, weight: 800, color: C.faint, tOut: 3.2 });
+  const k = E.outExpo(seg(t, 3.6, 4.0));
+  kinetic('One window.', W / 2, H / 2 + 30, t, 3.55, { size: 92, weight: 900, align: 'center', stagger: 0.02, tOut: 3.95 });
+  void k;
+}
+
+function sceneLogo(t) {               // 4 – 10
+  backdrop(t, 1);
+  const lt = t - 4;
+  // phase A (4–5.8): big mark + wordmark centered
+  const up = E.inOutExpo(seg(t, 5.7, 6.5));             // move up & shrink
+  const cx = W / 2, cy = lerp(H / 2 - 10, 118, up), sc = lerp(1, 0.42, up);
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(sc, sc);
+  mark(-350, 0, 92, t, 4.05);
+  kinetic('OXIDE', -238, 62, t, 4.25, { size: 190, weight: 900, ls: 6, stagger: 0.05, dur: 0.7, rise: 0.35 });
+  ctx.restore();
+  const subK = 1 - up;
+  if (subK > 0) {
+    ctx.save(); ctx.globalAlpha = subK;
+    kinetic('The control center for every coding agent you already pay for.', W / 2, H / 2 + 150, t, 4.8, { size: 36, weight: 500, align: 'center', color: C.dim, stagger: 0.006 });
+    ctx.restore();
+  }
+  // phase B (6.3–10): hero screenshot rises in, camera settles
+  const rise = E.outExpo(seg(t, 6.2, 7.4));
+  if (rise > 0) {
+    const w = 1500, h = w * 9 / 16;
+    const x = (W - w) / 2, y = lerp(H + 40, 230, rise);
+    const zoom = E.inOutCubic(seg(t, 8.0, 9.9));
+    const cam = lerpRect([0, 0, 1920, 1080], [260, 70, 1180, 664], zoom);
+    screen('hero', { x, y, w, h, src: cam, alpha: rise, tilt: (1 - rise) * -0.6 });
+    // caption under the window
+    kicker('01', 'ONE WINDOW', 120, 205, t, 7.0, 9.7);
+  }
+  flash(t, 4, 0.35);
+}
+
+function sceneDrivers(t) {            // 10 – 15
+  backdrop(t, 0.8);
+  kicker('02', 'ANY AGENT, ANY TIME', 120, 150, t, 10.1, 14.7);
+  kinetic('Switch agents mid-chat.', 120, 250, t, 10.15, { size: 76, weight: 900, tOut: 14.7 });
+  kinetic('The next one gets the whole history. Your subscriptions, not API bills.', 122, 312, t, 10.5, { size: 28, weight: 500, color: C.dim, stagger: 0.005, tOut: 14.7 });
+  // three real chats from three different agents, fanned out
+  const cards = [['hero', 'CLAUDE CODE', 'wrote the 5-day forecast'], ['review', 'ANTIGRAVITY', 'reviewed it for bugs'], ['tests', 'CODEX', 'added a test and ran it']];
+  cards.forEach(([img, who, what], i) => {
+    const tIn = 10.6 + i * 0.35;
+    const k = E.outExpo(seg(t, tIn, tIn + 0.9));
+    const out = E.inOutExpo(seg(t, 14.55, 15));
+    if (k <= 0) return;
+    const w = 560, h = 315, gap = 40;
+    const x = 120 + i * (w + gap) + (1 - k) * 120, y = 420 + (1 - k) * 80 - out * 40;
+    const drift = (t - tIn) * 6;
+    screen(img, { x, y, w, h, src: [250 + drift, 60, 1150, 647], alpha: k * (1 - out), radius: 14, shadow: 0.7 });
+    ctx.save(); ctx.globalAlpha = k * (1 - out);
+    ctx.fillStyle = i === 0 ? C.accent : 'rgba(255,255,255,0.85)'; ctx.fillRect(x, y + h + 28, 8, 8);
+    txt(who, x + 20, y + h + 38, { size: 20, family: F.m, weight: 800, ls: 2 });
+    txt(what, x, y + h + 74, { size: 26, weight: 500, color: C.dim });
+    ctx.restore();
+  });
+  // usage meters strip
+  const uk = E.outCubic(seg(t, 12.2, 12.8)) * (1 - seg(t, 14.6, 14.9));
+  if (uk > 0) {
+    const bars = [['CLAUDE CODE · 5h', 0.38], ['CODEX · weekly', 0.13], ['GEMINI · daily', 0.22]];
+    bars.forEach(([lab, v], i) => {
+      const x = 120 + i * 600, y = 900;
+      ctx.save(); ctx.globalAlpha = uk;
+      txt(lab, x, y, { size: 17, family: F.m, weight: 700, color: C.faint, ls: 2 });
+      rr(x, y + 16, 520, 8, 4); ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fill();
+      rr(x, y + 16, 520 * v * E.outCubic(seg(t, 12.4 + i * 0.15, 13.6 + i * 0.15)), 8, 4); ctx.fillStyle = C.ok; ctx.fill();
+      ctx.restore();
+    });
+    txt('Live 5-hour and weekly limits, with reset countdowns.', 120, 990, { size: 22, weight: 500, color: C.faint, alpha: uk });
+  }
+  flash(t, 10, 0.25);
+}
+
+function sceneGate(t) {               // 15 – 20
+  backdrop(t, 0.9);
+  kicker('03', 'EXECUTION GATE', 120, 150, t, 15.1, 19.7);
+  kinetic('Nothing runs', 120, 250, t, 15.15, { size: 76, weight: 900, tOut: 19.7 });
+  kinetic('without you.', 120, 336, t, 15.35, { size: 76, weight: 900, color: C.accent, tOut: 19.7 });
+  kinetic('Shell commands, file writes, browser clicks and PC input', 122, 410, t, 15.7, { size: 26, weight: 500, color: C.dim, stagger: 0.005, tOut: 19.7 });
+  kinetic('ask first, per chat: ASK · AUTO-EDIT · FULL AUTO.', 122, 448, t, 15.85, { size: 26, weight: 500, color: C.dim, stagger: 0.005, tOut: 19.7 });
+  const k = E.outExpo(seg(t, 15.3, 16.3));
+  const box = { x: 860, y: 330, w: 960, h: 595 };
+  const cam = GATE_CAM;
+  const after = t >= 18.15;
+  const fade = 1 - seg(t, 19.6, 20);
+  screen(after ? 'approved' : 'gate', { x: box.x + (1 - k) * 200, y: box.y, w: box.w, h: box.h, src: cam, alpha: k * fade, radius: 16 });
+  // cursor travels to APPROVE and clicks
+  const [ax, ay, aw, ah] = mapRect(GATE_BTN, cam, box);
+  const tx = ax + aw / 2, ty = ay + ah / 2;
+  const mv = E.inOutCubic(seg(t, 16.6, 17.75));
+  const press = seg(t, 17.8, 17.9) * (1 - seg(t, 17.95, 18.1));
+  if (!after) ring(ax, ay, aw, ah, t, 16.9, 18.0);
+  cursor(lerp(W - 140, tx, mv), lerp(H - 60, ty, mv), seg(t, 16.4, 16.7) * fade, press);
+  ripple(tx, ty, t, 17.85);
+  if (after) {
+    const [rx, ry, rw, rh] = mapRect(GATE_RESULT, cam, box);
+    ring(rx, ry, rw, rh, t, 18.35, 19.55, C.ok);
+  }
+  flash(t, 15, 0.25);
+}
+
+function sceneTools(t) {              // 20 – 25
+  backdrop(t, 0.8);
+  kicker('04', 'REAL TOOLS', 120, 150, t, 20.1, 24.7);
+  kinetic('A real browser and terminal', 120, 250, t, 20.15, { size: 72, weight: 900, tOut: 24.7 });
+  kinetic('for every agent.', 120, 330, t, 20.35, { size: 72, weight: 900, color: C.accent, tOut: 24.7 });
+  kinetic('Claude Code, Codex, Gemini and OpenCode get them through OXIDE\'s own MCP server. You watch and can take over.', 122, 395, t, 20.7, { size: 25, weight: 500, color: C.dim, stagger: 0.004, tOut: 24.7 });
+  const out = E.inOutExpo(seg(t, 24.55, 25));
+  const items = [['web', WEB_CAM, 'WEB  ·  the agent opened your app'], ['term', TERM_CAM, 'TERM  ·  its dev server, live']];
+  items.forEach(([img, cam, cap], i) => {
+    const tIn = 20.6 + i * 0.4;
+    const k = E.outExpo(seg(t, tIn, tIn + 1));
+    if (k <= 0) return;
+    const w = 800, h = 450, x = 120 + i * 860, y = 470 + (1 - k) * 120 + out * 60;
+    const z = E.inOutCubic(seg(t, 21.8 + i * 0.3, 24.4));
+    screen(img, { x, y, w, h, src: lerpRect(cam[0], cam[1], z), alpha: k * (1 - out), radius: 14 });
+    txt(cap, x, y + h + 44, { size: 20, family: F.m, weight: 700, color: C.dim, ls: 1.5, alpha: k * (1 - out) });
+  });
+  flash(t, 20, 0.25);
+}
+
+function sceneSplit(t) {              // 25 – 30
+  backdrop(t, 0.9);
+  kicker('05', 'SIDE BY SIDE', 120, 150, t, 25.1, 29.7);
+  kinetic('Run them side by side.', 120, 250, t, 25.15, { size: 76, weight: 900, tOut: 29.7 });
+  kinetic('Split view, rewind any turn (files too), slash prompts, chat import from five apps.', 122, 312, t, 25.5, { size: 27, weight: 500, color: C.dim, stagger: 0.004, tOut: 29.7 });
+  const k = E.outExpo(seg(t, 25.35, 26.5));
+  const out = E.inOutExpo(seg(t, 29.55, 30));
+  const w = 1680, h = 945 * 0.66;
+  const z = E.inOutCubic(seg(t, 26.2, 29.6));
+  screen('split', { x: 120, y: 380 + (1 - k) * 140, w, h, src: lerpRect(SPLIT_CAM[0], SPLIT_CAM[1], z), alpha: k * (1 - out), radius: 16 });
+  flash(t, 25, 0.25);
+}
+
+const THEME_SEQ = [['theme-swiss_dark', 'DARK SWISS'], ['theme-carbon', 'CARBON'], ['theme-dither', '1-BIT DITHER'], ['theme-ascii', 'ASCII // TUI'], ['theme-crt', 'PHOSPHOR CRT'], ['theme-blueprint', 'BLUEPRINT'], ['theme-swiss', 'SWISS LIGHT']];
+function sceneThemes(t) {             // 30 – 35
+  backdrop(t, 0.7);
+  kicker('06', 'MAKE IT YOURS', 120, 150, t, 30.1, 34.7);
+  kinetic('Seven looks. One click.', 120, 250, t, 30.15, { size: 76, weight: 900, tOut: 34.7 });
+  const step = 0.5, t0 = 30.5;
+  const i = clamp(Math.floor((t - t0) / step), 0, THEME_SEQ.length - 1);
+  const k = E.outExpo(seg(t, 30.3, 31.1));
+  const out = E.inOutExpo(seg(t, 34.55, 35));
+  const w = 1380, h = w * 9 / 16 * 0.8;
+  const x = (W - w) / 2 + 120, y = 320 + (1 - k) * 100;
+  const cam = [120, 40, 1700, 1700 * 0.45];
+  const [img, name] = THEME_SEQ[t < t0 ? 0 : i];
+  screen(img, { x, y, w, h, src: cam, alpha: k * (1 - out), radius: 16 });
+  // label + dots
+  ctx.save(); ctx.globalAlpha = k * (1 - out);
+  txt(name, 120, 360, { size: 22, family: F.m, weight: 800, ls: 2, color: C.accent });
+  THEME_SEQ.forEach((_, j) => { ctx.fillStyle = j === i ? C.accent : 'rgba(255,255,255,0.18)'; ctx.fillRect(120, 400 + j * 22, j === i ? 26 : 12, 6); });
+  ctx.restore();
+  const tick = t0 + (i) * step;
+  if (t >= t0) flash(t, tick, 0.08);
+  flash(t, 30, 0.25);
+}
+
+function sceneEnd(t) {                // 35 – 42
+  backdrop(t, 1.2);
+  const fadeOut = 1 - seg(t, 40.6, 42);
+  ctx.save(); ctx.globalAlpha = fadeOut;
+  mark(W / 2 - 350, H / 2 - 70, 92, t, 35.1);
+  ctx.save(); ctx.translate(W / 2, H / 2 - 70);
+  kinetic('OXIDE', -238, 62, t, 35.3, { size: 190, weight: 900, ls: 6, stagger: 0.05, dur: 0.7, rise: 0.35 });
+  ctx.restore();
+  kinetic('One window for every coding agent.', W / 2, H / 2 + 90, t, 35.9, { size: 40, weight: 600, align: 'center', color: C.dim, stagger: 0.008 });
+  const chips = ['RUST', 'WEBVIEW2, NOT ELECTRON', 'LOCAL-FIRST', 'MIT'];
+  const total = chips.reduce((a, c) => a + measure(c, 18, 700, F.m, 3) + 48, 0) + (chips.length - 1) * 16;
+  let x = W / 2 - total / 2;
+  chips.forEach((c, i) => {
+    const k = E.outCubic(seg(t, 36.6 + i * 0.12, 37.1 + i * 0.12));
+    const w = measure(c, 18, 700, F.m, 3) + 48;
+    ctx.save(); ctx.globalAlpha *= k;
+    rr(x, H / 2 + 150 + (1 - k) * 20, w, 46, 23); ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1.5; ctx.stroke();
+    txt(c, x + 24, H / 2 + 180 + (1 - k) * 20, { size: 18, family: F.m, weight: 700, ls: 3, color: C.ink });
+    ctx.restore();
+    x += w + 16;
+  });
+  typeOn('cargo run --release -p oxide-desktop', W / 2 - 270, H / 2 + 290, t, 37.6, { size: 26, color: C.ok, cps: 30 });
+  ctx.restore();
+  flash(t, 35, 0.4);
+}
+
+// Camera rects (screenshot space, 1×) — tuned to the captured screens.
+const GATE_CAM = [255, 130, 1100, 682], GATE_BTN = [281, 350, 115, 21], GATE_RESULT = [268, 506, 1070, 31];
+const WEB_CAM = [[1100, 40, 820, 461], [1572, 92, 345, 194]], TERM_CAM = [[1100, 40, 820, 461], [1568, 88, 350, 197]];
+const SPLIT_CAM = [[0, 160, 1920, 713], [255, 40, 1320, 490]];
+
+function render(t) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+  if (t < 4) sceneCold(t);
+  else if (t < 10) sceneLogo(t);
+  else if (t < 15) sceneDrivers(t);
+  else if (t < 20) sceneGate(t);
+  else if (t < 25) sceneTools(t);
+  else if (t < 30) sceneSplit(t);
+  else if (t < 35) sceneThemes(t);
+  else sceneEnd(t);
+  // film grain
+  ctx.globalAlpha = 0.035;
+  const f = Math.floor(t * FPS);
+  for (let i = 0; i < 240; i++) {
+    const x = hash(f * 977 + i) * W, y = hash(f * 131 + i * 7) * H;
+    ctx.fillStyle = i % 2 ? '#fff' : '#000'; ctx.fillRect(x, y, 2, 2);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── preview player (not used when rendering)
+const RENDER = location.search.includes('render');
+if (RENDER) document.body.classList.add('render');
+let playing = false, t = 0, last = 0;
+const tc = document.getElementById('tc'), scrub = document.getElementById('scrub');
+document.getElementById('play').onclick = () => { playing = !playing; last = performance.now(); if (playing) requestAnimationFrame(loop); };
+scrub.oninput = () => { t = +scrub.value; render(t); tc.textContent = t.toFixed(2); };
+function loop(now) {
+  if (!playing) return;
+  t += (now - last) / 1000; last = now;
+  if (t > DUR) { t = 0; }
+  render(t); scrub.value = t; tc.textContent = t.toFixed(2);
+  requestAnimationFrame(loop);
+}
+window.READY = (async () => {
+  await Promise.race([Promise.all(['900 100px "Inter Tight"', '800 100px "Inter Tight"', '600 40px "Inter Tight"', '500 30px "Inter Tight"', '700 20px "JetBrains Mono"', '800 20px "JetBrains Mono"', '600 20px "JetBrains Mono"'].map(f => document.fonts.load(f))), new Promise(r => setTimeout(r, 4000))]);
+  await loadAll;
+  render(0);
+  return true;
+})();
+window.render = render;
+window.frameJPEG = (tt, q = 0.93) => { render(tt); return cv.toDataURL('image/jpeg', q).slice(23); };
+</script>
+</body>
+</html>
