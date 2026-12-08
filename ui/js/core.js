@@ -111,6 +111,9 @@
     importApp: 'all',
     importBusy: false,
     groupTarget: null,
+    searchHits: {},
+    schedules: [],
+    autostart: { enabled: false, supported: false },
     race: { open: false, running: false, merging: false, drivers: ['claude_cli', 'codex_cli'], prompt: '', results: [], judgeDriver: 'claude_cli' }
   };
 
@@ -188,9 +191,12 @@
       if (wc) wc.style.display = 'none';
     }
     try {
-      const [health, sessions, workspaces, quotas, providers, models, mcps, voice, memory, ext, ports] = await Promise.all([
+      const [health, sessions, workspaces, quotas, providers, models, mcps, voice, memory, ext, ports, schedules, autostart, recovery] = await Promise.all([
         api('/api/health'), api('/api/sessions'), api('/api/workspaces'), api('/api/quotas'), api('/api/providers'),
-        api('/api/models'), api('/api/mcps'), api('/api/voice'), api('/api/memory'), api('/api/extensions'), api('/api/ports')
+        api('/api/models'), api('/api/mcps'), api('/api/voice'), api('/api/memory'), api('/api/extensions'), api('/api/ports'),
+        api('/api/schedules').catch(() => []),
+        api('/api/settings/autostart').catch(() => ({ enabled: false, supported: false })),
+        api('/api/recovery').catch(() => ({ recovered_ids: [] }))
       ]);
       state.pcArmed = health.pc_control_armed;
       updatePcBadge();
@@ -204,13 +210,18 @@
       state.memory = memory;
       state.extensions = ext;
       state.ports = ports;
-      document.getElementById('daemon-status').textContent = `v${health.version} Â· LIVE`;
+      state.schedules = schedules || [];
+      state.autostart = autostart || { enabled: false, supported: false };
+      document.getElementById('daemon-status').textContent = `v${health.version} · LIVE`;
       if (!state.sessions.length) {
         await createNewSession();
       } else {
         state.sessions.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
-        state.activeId = state.sessions[0].id;
-        await ensureTimeline(state.sessions[0]);
+        const recId = (recovery?.recovered_ids || []).find(id => state.sessions.some(s => s.id === id));
+        state.activeId = recId || state.sessions[0].id;
+        const first = state.sessions.find(s => s.id === state.activeId) || state.sessions[0];
+        await ensureTimeline(first);
+        if (recId) toast(`Recovered ${recovery.recovered_ids.length} interrupted chat(s) after restart`);
       }
       await loadFiles(activeSession()?.repo_path || health.cwd || '.');
       renderAll();

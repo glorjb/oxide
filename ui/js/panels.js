@@ -668,6 +668,7 @@
       if (Boolean(s.archived) !== state.showArchived) return false;
       if (state.activeWorkspacePath && norm(s.repo_path) !== norm(state.activeWorkspacePath)) return false;
       if (q) {
+        if (state.searchHits && state.searchHits[s.id] !== undefined) return true;
         const said = (s.timeline || []).map(e => e.type === 'user_prompt' || e.type === 'assistant_message' ? e.text : '').join(' ');
         const hay = [s.name, driverLabel(s.driver), s.model, cleanPath(s.repo_path), said, s.group || '', s.source ? appLabel(s.source.app) + ' ' + cleanPath(s.source.project_dir) : ''].join(' ').toLowerCase();
         if (!q.split(/\s+/).every(t => hay.includes(t))) return false;
@@ -675,23 +676,27 @@
       return true;
     }).sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
 
-    const item = s => `
+    const item = s => {
+      const snip = q && state.searchHits?.[s.id] ? `<div class="muted" style="font-size:10px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🔎 ${esc(state.searchHits[s.id])}</div>` : '';
+      return `
       <div class="session-btn ${s.id === state.activeId ? 'active' : ''}" style="cursor:pointer;" onclick="selectSession('${s.id}')">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
           <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.name)}"><span class="dot ${esc(s.status)}"></span>${esc(s.name)}</strong>
           <div class="s-actions" style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-            <button class="star ${s.pinned ? 'on' : ''}" onclick="togglePin('${s.id}', event)" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${s.pinned ? 'â˜…' : 'â˜†'}</button>
-            <button onclick="openSplit('${s.id}', event)" title="Open side by side with the current chat" style="color:var(--muted); font-size:11px;">â—«</button>
-            <button onclick="openGroupModal('${s.id}', event)" title="Move to a custom group" style="color:var(--muted); font-size:11px;">âŒ—</button>
-            <button onclick="toggleArchiveSession('${s.id}', event)" title="${s.archived ? 'Restore from archive' : 'Archive chat'}" style="color:var(--muted); font-size:11px;">${s.archived ? 'â†©' : 'â—«'}</button>
-            <button onclick="requestDeleteSession('${s.id}', event)" title="Delete chat" style="color:var(--muted); font-size:12px;">Ã—</button>
+            <button class="star ${s.pinned ? 'on' : ''}" onclick="togglePin('${s.id}', event)" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${s.pinned ? '★' : '☆'}</button>
+            <button onclick="openSplit('${s.id}', event)" title="Open side by side with the current chat" style="color:var(--muted); font-size:11px;">◫</button>
+            <button onclick="openGroupModal('${s.id}', event)" title="Move to a custom group" style="color:var(--muted); font-size:11px;">⌗</button>
+            <button onclick="toggleArchiveSession('${s.id}', event)" title="${s.archived ? 'Restore from archive' : 'Archive chat'}" style="color:var(--muted); font-size:11px;">${s.archived ? '↩' : '◫'}</button>
+            <button onclick="requestDeleteSession('${s.id}', event)" title="Delete chat" style="color:var(--muted); font-size:12px;">×</button>
           </div>
         </div>
         <div class="muted" style="font-size:10px; margin-top:4px; display:flex; justify-content:space-between; gap:6px;">
-          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.source && state.groupBy !== 'app' ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))}">â‡© ${esc(appLabel(s.source.app))}</span> ` : s.source ? 'â‡© ' : ''}${esc(driverLabel(s.driver))}${s.forked_from ? ' Â· â‘‚' : ''}${s.group && state.groupBy !== 'custom' ? ' Â· âŒ—' + esc(s.group) : ''}</span>
-          <span>${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' Â· $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
+          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.source && state.groupBy !== 'app' ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))}">⇩ ${esc(appLabel(s.source.app))}</span> ` : s.source ? '⇩ ' : ''}${esc(driverLabel(s.driver))}${s.forked_from ? ' · ⑂' : ''}${s.group && state.groupBy !== 'custom' ? ' · ⌗' + esc(s.group) : ''}</span>
+          <span>${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' · $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
         </div>
+        ${snip}
       </div>`;
+    };
 
     const pinned = visible.filter(s => s.pinned);
     const rest = visible.filter(s => !s.pinned);

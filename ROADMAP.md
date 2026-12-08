@@ -85,6 +85,12 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Real `git worktree add` isolation in `oxide-core::worktree` (`create_worktree`, `remove_worktree`, `diff_worktree`, `merge_worktree_branch`). Sessions with `isolate_worktree` in a git repo now get a real checkout under `<OXIDE_HOME>/worktrees/` on branch `wt/<slug>-<short>`, merge cleanly on `MERGE`, and clean up on delete.
 - Added `POST /api/sessions/{id}/plan-run` (`OxideEngine::run_planner_workers`): planner decomposes a goal into 2–4 subtasks, each worker runs in parallel on a chosen driver in its own git worktree, changes merge back sequentially, and the combined diff opens for review in the `DIFF` tab (accessible from `TASKS` tab or `/plan`).
 
+## ✅ Chunk F — Daily-use features
+- **Full-text search (SQLite FTS5):** `sessions_fts` virtual table indexes all native and imported chats; `GET /api/sessions/search?q=...` powers live sidebar search with inline match snippets.
+- **Per-hunk accept/reject:** `parse_diff_hunks` + `apply_hunk` (`POST /api/git/hunk`) let you stage (`✓ STAGE`) or revert (`✕ REVERT`) individual diff hunks right inside the `DIFF` tab.
+- **Scheduled agents:** cron-like schedules (`every Nm`, `every Nh`, `daily HH:MM`, `M H * * *`) with a 60s daemon ticker, `GET/POST/DELETE /api/schedules`, manual `▶ RUN`, and Windows toast notifications on completion.
+- **Crash recovery & Start with Windows:** interrupted `Thinking`/`Running` sessions are recovered cleanly on restart (`GET /api/recovery` + auto-reopen), plus an optional `HKCU\...\Run` toggle in Settings → `06 / GENERAL`.
+
 ---
 
 ## How the APK can work while the PC is off

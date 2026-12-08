@@ -534,6 +534,96 @@
     }
   }
 
+  let searchTimer = null;
+  function onFleetSearch(val) {
+    state.search = val;
+    const q = (val || '').trim();
+    if (!q) {
+      state.searchHits = {};
+      clearTimeout(searchTimer);
+      renderFleet();
+      return;
+    }
+    renderFleet();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(async () => {
+      try {
+        const hits = await api('/api/sessions/search?q=' + encodeURIComponent(q) + '&limit=40');
+        const map = {};
+        for (const h of hits || []) map[h.session_id] = h.snippet || '';
+        if ((state.search || '').trim() === q) {
+          state.searchHits = map;
+          renderFleet();
+        }
+      } catch {}
+    }, 180);
+  }
+
+  async function applyDiffHunk(idx, accept) {
+    const h = (state.gitDiff?.hunks || [])[idx];
+    if (!h) return;
+    try {
+      await api('/api/git/hunk', {
+        method: 'POST',
+        body: JSON.stringify({ path: state.fsDir || '.', patch: h.patch, accept })
+      });
+      await loadGitDiff(state.fsDir);
+      renderInspector();
+      toast(accept ? `Staged hunk in ${h.file}` : `Reverted hunk in ${h.file}`);
+    } catch (e) { toast('Hunk error: ' + e.message); }
+  }
+
+  async function toggleAutostart(enabled) {
+    try {
+      state.autostart = await api('/api/settings/autostart', { method: 'PUT', body: JSON.stringify({ enabled }) });
+      toast(enabled ? 'OXIDE will start with Windows' : 'Removed from Windows startup');
+    } catch (e) { toast('Startup setting error: ' + e.message); renderSettings(); }
+  }
+
+  async function addSchedule() {
+    const name = document.getElementById('sch-name')?.value.trim();
+    const schedule = document.getElementById('sch-cron')?.value.trim() || 'daily 09:00';
+    const driver = document.getElementById('sch-drv')?.value || 'auto';
+    const prompt = document.getElementById('sch-prompt')?.value.trim();
+    if (!name || !prompt) { toast('Name and prompt are required'); return; }
+    try {
+      await api('/api/schedules', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: '00000000-0000-0000-0000-000000000000',
+          name,
+          schedule,
+          prompt,
+          repo_path: state.activeWorkspacePath || state.fsDir || '.',
+          driver,
+          enabled: true
+        })
+      });
+      state.schedules = await api('/api/schedules');
+      renderSettings();
+      toast('Saved scheduled agent: ' + name);
+    } catch (e) { toast('Schedule error: ' + e.message); }
+  }
+
+  async function deleteSchedule(id) {
+    try {
+      await api('/api/schedules/' + id, { method: 'DELETE' });
+      state.schedules = state.schedules.filter(x => x.id !== id);
+      renderSettings();
+      toast('Deleted scheduled agent');
+    } catch (e) { toast('Delete error: ' + e.message); }
+  }
+
+  async function runScheduleNow(id) {
+    toast('Running scheduled agent…');
+    try {
+      await api('/api/schedules/' + id + '/run', { method: 'POST' });
+      state.schedules = await api('/api/schedules');
+      renderSettings();
+      toast('Scheduled agent finished');
+    } catch (e) { toast('Run error: ' + e.message); }
+  }
+
   function renderSplit() {
     const pane = document.getElementById('split-pane');
     if (!pane) return;
@@ -805,10 +895,26 @@
                 <button style="flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" onclick="previewFile(${jsArg(f.full_path)})">
                   <span style="color:var(--primary); font-weight:700;">${esc(f.status)}</span> ${esc(f.rel_path)}
                 </button>
-                <button class="pill" style="padding:1px 5px;" title="Jump to file in Explorer" onclick="revealInExplorer(${jsArg(f.full_path)})">â†—</button>
+                <button class="pill" style="padding:1px 5px;" title="Jump to file in Explorer" onclick="revealInExplorer(${jsArg(f.full_path)})">↗</button>
               </div>
             `).join('') || '<div class="muted" style="font-size:11px;">Working tree clean.</div>'}
-            ${gd.diff ? `<pre class="box mono" style="padding:8px; font-size:11px; white-space:pre-wrap; word-break:break-all; line-height:1.45; user-select:text;">${lines}</pre>` : ''}
+            ${(gd.hunks && gd.hunks.length) ? gd.hunks.map((h, idx) => {
+              const hlines = (h.preview || '').split('\n').map(l => {
+                if (l.startsWith('+')) return `<span class="diff-add">${esc(l)}</span>`;
+                if (l.startsWith('-')) return `<span class="diff-del">${esc(l)}</span>`;
+                return `<span style="display:block; padding:0 4px;">${esc(l)}</span>`;
+              }).join('');
+              return `<div class="box" style="overflow:hidden;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; padding:5px 8px; border-bottom:1px var(--border-style) var(--border); font-size:10px; background:color-mix(in srgb, var(--bg) 50%, var(--card));">
+                  <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(h.file + ' ' + h.header)}"><b>${esc(h.file)}</b> <span class="muted">${esc(h.header)}</span></span>
+                  <span class="row" style="gap:4px; flex-shrink:0;">
+                    <button class="act" style="color:var(--success);" onclick="applyDiffHunk(${idx}, true)" title="Stage this hunk">✓ STAGE</button>
+                    <button class="act" style="color:var(--error);" onclick="applyDiffHunk(${idx}, false)" title="Revert this hunk">✕ REVERT</button>
+                  </span>
+                </div>
+                <pre class="mono" style="padding:6px; font-size:11px; white-space:pre-wrap; word-break:break-all; line-height:1.4; user-select:text; margin:0;">${hlines}</pre>
+              </div>`;
+            }).join('') : (gd.diff ? `<pre class="box mono" style="padding:8px; font-size:11px; white-space:pre-wrap; word-break:break-all; line-height:1.45; user-select:text;">${lines}</pre>` : '')}
           `}
         </div>`;
     } else if (state.inspector === 'term') {
@@ -1100,6 +1206,39 @@
             <div><strong>Auto-Isolate New Sessions in Git Worktrees</strong><div class="muted" style="font-size:11px;">Assign a dedicated wt/ branch per agent</div></div>
             <input type="checkbox" ${state.autoWorktree ? 'checked' : ''} onchange="state.autoWorktree=this.checked; persistPrefs();" />
           </label>
+          ${state.autostart?.supported ? `
+          <label style="display:flex; justify-content:space-between; align-items:center; padding-top:10px; border-top:1px var(--border-style) var(--border); cursor:pointer;">
+            <div><strong>Start OXIDE with Windows</strong><div class="muted" style="font-size:11px;">Adds an optional HKCU Run entry so OXIDE launches at sign-in</div></div>
+            <input type="checkbox" ${state.autostart.enabled ? 'checked' : ''} onchange="toggleAutostart(this.checked)" />
+          </label>` : ''}
+        </div>
+        <h3 style="margin:16px 0 8px;">SCHEDULED AGENTS (CRON + WINDOWS TOAST)</h3>
+        <div class="box surface" style="padding:12px; display:flex; flex-direction:column; gap:8px;">
+          <div class="row" style="gap:6px; flex-wrap:wrap;">
+            <input id="sch-name" placeholder="Name (e.g. Morning Tests)" style="flex:1; min-width:140px; padding:5px 8px; font-size:11px;" />
+            <input id="sch-cron" placeholder="every 60m | daily 09:00 | 0 9 * * *" value="daily 09:00" style="width:200px; padding:5px 8px; font-size:11px;" />
+            <select id="sch-drv" class="pill" style="font-size:10px;">
+              <option value="auto">AUTO</option>
+              ${RACE_DRIVERS.map(d => `<option value="${d}">${esc(driverLabel(d))}</option>`).join('')}
+            </select>
+          </div>
+          <div class="row" style="gap:6px;">
+            <input id="sch-prompt" placeholder="Prompt to run (e.g. Run tests and summarize any failures)" style="flex:1; padding:5px 8px; font-size:11px;" />
+            <button class="pill pill-primary" onclick="addSchedule()">+ ADD</button>
+          </div>
+          ${(state.schedules || []).map(sc => `
+            <div class="box" style="padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px;">
+              <div style="min-width:0;">
+                <strong>${esc(sc.name)}</strong> <span class="badge">${esc(sc.schedule)}</span> <span class="muted">${esc(driverLabel(sc.driver))}</span>
+                <div class="muted" style="font-size:10px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(sc.prompt)}</div>
+                ${sc.last_summary ? `<div class="muted" style="font-size:10px; margin-top:2px;">Last: ${esc(sc.last_summary)}</div>` : ''}
+              </div>
+              <span class="row" style="gap:4px; flex-shrink:0;">
+                <button class="act" onclick="runScheduleNow('${sc.id}')">▶ RUN</button>
+                <button class="act" onclick="deleteSchedule('${sc.id}')">×</button>
+              </span>
+            </div>
+          `).join('') || '<div class="muted" style="font-size:11px;">No scheduled agents yet.</div>'}
         </div>`;
     }
   }

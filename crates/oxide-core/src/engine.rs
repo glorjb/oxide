@@ -4,8 +4,8 @@ use oxide_protocol::{
     DriverKind, ExtensionsCatalog, GateKind, McpServerConfig, MemoryEntry, OxideEvent,
     ImportCandidate, ImportKey, ImportReport, ImportRequest, PlanRunRequest, PlanRunResponse,
     ProviderSettings, QuotaSnapshot, RaceCandidateResult, RaceRequest, RaceResolveRequest,
-    RaceResponse, SendPromptRequest, Session, SessionStatus, SessionUsage, TaskStatus, TaskStep,
-    TimelineEntry, VoiceConfig, WorkerTaskReport, Workspace,
+    RaceResponse, ScheduledAgent, SearchHit, SendPromptRequest, Session, SessionStatus,
+    SessionUsage, TaskStatus, TaskStep, TimelineEntry, VoiceConfig, WorkerTaskReport, Workspace,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -46,13 +46,31 @@ pub struct OxideEngine {
     /// Chats with a turn running, and where their tool calls are reported.
     active_turns: RwLock<HashMap<Uuid, mpsc::UnboundedSender<DriverStreamEvent>>>,
     browser: Arc<crate::browser::AgentBrowser>,
+    /// Sessions that were Thinking/Running when the previous process crashed/exited.
+    recovered_sessions: Vec<Uuid>,
 }
 
 impl OxideEngine {
     pub fn new(store: OxideStore, oxide_home: Option<PathBuf>) -> OxideResult<Arc<Self>> {
         let loaded = store.load_sessions()?;
         let mut map = HashMap::new();
-        for s in loaded {
+        let mut recovered_sessions = Vec::new();
+        for mut s in loaded {
+            if matches!(s.status, SessionStatus::Thinking | SessionStatus::Running) {
+                recovered_sessions.push(s.id);
+                s.status = SessionStatus::Idle;
+                s.thinking_text = None;
+                s.timeline.push(TimelineEntry::ToolCall {
+                    id: Uuid::new_v4(),
+                    tool_name: "crash_recovery".into(),
+                    detail: "Session was interrupted when OXIDE closed — ready to resume".into(),
+                    output: String::new(),
+                    duration_ms: 0,
+                    ok: true,
+                    created_at: Utc::now(),
+                });
+                let _ = store.save_session(&s);
+            }
             map.insert(s.id, s);
         }
         let (events_tx, _) = broadcast::channel(512);
@@ -70,7 +88,131 @@ impl OxideEngine {
             cancellations: RwLock::new(HashMap::new()),
             pending_gates: RwLock::new(HashMap::new()),
             events_tx,
+            recovered_sessions,
         }))
+    }
+
+    /// Returns IDs of sessions that were running when OXIDE last exited unexpectedly.
+    pub fn recovered_sessions(&self) -> Vec<Uuid> {
+        self.recovered_sessions.clone()
+    }
+
+    /// Full-text search across all chats (including imported ones) via SQLite FTS5.
+    pub fn search_sessions(&self, query: &str, limit: usize) -> OxideResult<Vec<SearchHit>> {
+        self.store.search_sessions(query, limit)
+    }
+
+    /// Lists all configured scheduled agents.
+    pub fn list_schedules(&self) -> Vec<ScheduledAgent> {
+        self.store
+            .load_kv_json("scheduled_agents")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_schedules(&self, list: &[ScheduledAgent]) -> OxideResult<()> {
+        let v = serde_json::to_value(list)?;
+        self.store.save_kv_json("scheduled_agents", &v)
+    }
+
+    pub fn upsert_schedule(&self, sched: ScheduledAgent) -> OxideResult<ScheduledAgent> {
+        if sched.name.trim().is_empty() || sched.prompt.trim().is_empty() {
+            return Err(OxideError::InvalidInput(
+                "schedule name and prompt are required".into(),
+            ));
+        }
+        let mut list = self.list_schedules();
+        if let Some(existing) = list.iter_mut().find(|s| s.id == sched.id) {
+            *existing = sched.clone();
+        } else {
+            list.push(sched.clone());
+        }
+        self.save_schedules(&list)?;
+        Ok(sched)
+    }
+
+    pub fn delete_schedule(&self, id: Uuid) -> OxideResult<()> {
+        let mut list = self.list_schedules();
+        list.retain(|s| s.id != id);
+        self.save_schedules(&list)
+    }
+
+    /// Executes one scheduled agent immediately, updating `last_run_at` & `last_summary`,
+    /// and firing a Windows toast notification on completion (skipped in tests).
+    pub async fn run_scheduled_agent(self: &Arc<Self>, id: Uuid) -> OxideResult<ScheduledAgent> {
+        let sched = self
+            .list_schedules()
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| OxideError::InvalidInput(format!("schedule {id} not found")))?;
+
+        let sess = self
+            .create_session(CreateSessionRequest {
+                name: Some(format!("[SCHED] {}", sched.name)),
+                repo_path: sched.repo_path.clone(),
+                driver: sched.driver.clone(),
+                model: None,
+                autonomy: Some(AutonomyMode::AutoEdit),
+                isolate_worktree: Some(false),
+            })
+            .await?;
+
+        let summary = match self
+            .send_prompt(
+                sess.id,
+                SendPromptRequest {
+                    text: sched.prompt.clone(),
+                    attachments: vec![],
+                },
+            )
+            .await
+        {
+            Ok(done) => done
+                .timeline
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    TimelineEntry::AssistantMessage { text, .. } => {
+                        Some(text.chars().take(180).collect::<String>())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| "Completed".into()),
+            Err(e) => format!("Error: {e}"),
+        };
+
+        let mut list = self.list_schedules();
+        let mut updated = sched.clone();
+        updated.last_run_at = Some(Utc::now());
+        updated.last_summary = Some(summary.clone());
+        if let Some(item) = list.iter_mut().find(|s| s.id == id) {
+            *item = updated.clone();
+        }
+        self.save_schedules(&list)?;
+
+        #[cfg(all(windows, not(test)))]
+        send_windows_toast(&format!("OXIDE: {}", updated.name), &summary);
+
+        Ok(updated)
+    }
+
+    /// Checks all enabled schedules and runs any that are due at `Utc::now()`.
+    pub async fn tick_schedules(self: &Arc<Self>) {
+        let now = Utc::now();
+        let due: Vec<Uuid> = self
+            .list_schedules()
+            .into_iter()
+            .filter(|s| s.enabled && is_schedule_due(&s.schedule, s.last_run_at, now))
+            .map(|s| s.id)
+            .collect();
+        for id in due {
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = eng.run_scheduled_agent(id).await;
+            });
+        }
     }
 
     /// Lets CLI drivers reach OXIDE's tools at `<base_url>/mcp/<chat>`.
@@ -2217,6 +2359,92 @@ impl OxideEngine {
     }
 }
 
+/// Evaluates simple human-friendly & 5-field cron schedules:
+/// - `"every <N>m"` / `"every <N>h"`
+/// - `"daily HH:MM"` / `"HH:MM"` (local time)
+/// - `"M H * * *"` (standard 5-field cron, minute/hour in local time)
+pub fn is_schedule_due(
+    schedule: &str,
+    last_run: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let s = schedule.trim().to_lowercase();
+    if let Some(rest) = s.strip_prefix("every ") {
+        let rest = rest.trim();
+        let secs = if let Some(m) = rest.strip_suffix('m') {
+            m.trim().parse::<i64>().ok().map(|v| v.max(1) * 60)
+        } else if let Some(h) = rest.strip_suffix('h') {
+            h.trim().parse::<i64>().ok().map(|v| v.max(1) * 3600)
+        } else {
+            None
+        };
+        if let Some(interval) = secs {
+            return match last_run {
+                None => true,
+                Some(prev) => (now - prev).num_seconds() >= interval,
+            };
+        }
+        return false;
+    }
+
+    let local_now = now.with_timezone(&chrono::Local);
+    let local_last = last_run.map(|t| t.with_timezone(&chrono::Local));
+    let same_minute = |a: chrono::DateTime<chrono::Local>, b: chrono::DateTime<chrono::Local>| {
+        a.format("%Y-%m-%d %H:%M").to_string() == b.format("%Y-%m-%d %H:%M").to_string()
+    };
+    if let Some(prev) = local_last
+        && same_minute(prev, local_now)
+    {
+        return false;
+    }
+
+    // "daily HH:MM" or "HH:MM"
+    let hhmm = s.strip_prefix("daily ").unwrap_or(&s).trim();
+    if let Some((h_str, m_str)) = hhmm.split_once(':')
+        && let (Ok(h), Ok(m)) = (h_str.trim().parse::<u32>(), m_str.trim().parse::<u32>())
+    {
+        use chrono::Timelike;
+        return local_now.hour() == h && local_now.minute() == m;
+    }
+
+    // Standard 5-field cron: "M H * * *" (supports `*`, `*/N`, or exact integer for M and H)
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() == 5 {
+        use chrono::Timelike;
+        let matches_field = |expr: &str, val: u32| -> bool {
+            if expr == "*" {
+                return true;
+            }
+            if let Some(step) = expr.strip_prefix("*/") {
+                return step.parse::<u32>().ok().is_some_and(|n| n > 0 && val.is_multiple_of(n));
+            }
+            expr.parse::<u32>().ok() == Some(val)
+        };
+        return matches_field(parts[0], local_now.minute())
+            && matches_field(parts[1], local_now.hour());
+    }
+    false
+}
+
+#[cfg(all(windows, not(test)))]
+fn send_windows_toast(title: &str, body: &str) {
+    let esc = |s: &str| s.replace('\'', "''").replace(['\r', '\n'], " ");
+    let t = esc(title);
+    let b = esc(body);
+    let ps = format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+         $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+         $nodes = $xml.GetElementsByTagName('text'); \
+         $nodes.Item(0).AppendChild($xml.CreateTextNode('{t}')) | Out-Null; \
+         $nodes.Item(1).AppendChild($xml.CreateTextNode('{b}')) | Out-Null; \
+         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OXIDE').Show($toast)"
+    );
+    let _ = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+        .spawn();
+}
+
 /// Extracts up to `max_tasks` numbered or bulleted subtasks from a planner reply,
 /// falling back to 2 sensible subtasks if the planner returned free-form prose.
 fn parse_plan_steps(reply: &str, goal: &str, max_tasks: usize) -> Vec<String> {
@@ -2775,5 +3003,79 @@ mod tests {
         engine.delete_session(sess.id).await.expect("delete session");
         assert!(!std::path::Path::new(wt).exists());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_reopens_interrupted_sessions_and_schedules_work() {
+        let dir = std::env::temp_dir().join(format!("oxide-rec-{}", Uuid::new_v4()));
+        let db = dir.join("oxide.db");
+        let store = OxideStore::open_file(&db).expect("open db");
+
+        // Simulate a session left in `Running` state when the app crashed.
+        let sid = Uuid::new_v4();
+        let crashed = Session {
+            id: sid,
+            name: "interrupted-chat".into(),
+            repo_path: dir.display().to_string(),
+            branch: "main".into(),
+            worktree_path: None,
+            driver: DriverKind::Mock,
+            model: "oxide-sim-v1".into(),
+            autonomy: AutonomyMode::Ask,
+            status: SessionStatus::Running,
+            archived: false,
+            pinned: false,
+            forked_from: None,
+            source: None,
+            group: None,
+            title_generated: true,
+            cli_session_id: None,
+            thinking_text: Some("working...".into()),
+            tasks: vec![],
+            timeline: vec![],
+            usage: SessionUsage::default(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save_session(&crashed).expect("save crashed");
+        drop(store);
+
+        // Reopen engine -> should recover the session cleanly.
+        let store2 = OxideStore::open_file(&db).expect("reopen db");
+        let engine = OxideEngine::new(store2, Some(dir.clone())).expect("engine");
+        assert_eq!(engine.recovered_sessions(), vec![sid]);
+        let recovered = engine.get_session(sid).await.expect("recovered session");
+        assert_eq!(recovered.status, SessionStatus::Idle);
+        assert!(recovered.timeline.iter().any(|e| matches!(
+            e,
+            TimelineEntry::ToolCall { tool_name, .. } if tool_name == "crash_recovery"
+        )));
+
+        // Scheduled agent CRUD + due evaluation + manual run.
+        let now = Utc::now();
+        assert!(is_schedule_due("every 15m", None, now));
+        assert!(!is_schedule_due("every 15m", Some(now - chrono::Duration::minutes(5)), now));
+        assert!(is_schedule_due("every 15m", Some(now - chrono::Duration::minutes(20)), now));
+
+        let sched = ScheduledAgent {
+            id: Uuid::new_v4(),
+            name: "Morning check".into(),
+            schedule: "every 60m".into(),
+            prompt: "Summarize repo health".into(),
+            repo_path: dir.display().to_string(),
+            driver: DriverKind::Mock,
+            enabled: true,
+            last_run_at: None,
+            last_summary: None,
+        };
+        engine.upsert_schedule(sched.clone()).expect("upsert");
+        assert_eq!(engine.list_schedules().len(), 1);
+        let ran = engine.run_scheduled_agent(sched.id).await.expect("run schedule");
+        assert!(ran.last_run_at.is_some());
+        assert!(ran.last_summary.as_deref().is_some_and(|s| !s.is_empty()));
+        engine.delete_schedule(sched.id).expect("delete");
+        assert!(engine.list_schedules().is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use oxide_protocol::{
-    DriverKind, McpServerConfig, McpTransport, MemoryEntry, Session, VoiceConfig, Workspace,
+    DriverKind, McpServerConfig, McpTransport, MemoryEntry, SearchHit, Session, TimelineEntry,
+    VoiceConfig, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -92,7 +93,77 @@ impl OxideStore {
                 path TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL
             );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+                session_id UNINDEXED,
+                title,
+                repo_path,
+                body
+            );
             "#,
+        )?;
+        // Backfill FTS5 index once for any pre-existing sessions.
+        let missing: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id NOT IN (SELECT session_id FROM sessions_fts)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if missing > 0 {
+            let mut stmt = conn.prepare("SELECT payload FROM sessions")?;
+            let payloads: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+            for raw in payloads {
+                if let Ok(sess) = serde_json::from_str::<Session>(&raw) {
+                    let _ = Self::upsert_fts(&conn, &sess);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn session_fts_body(session: &Session) -> String {
+        let mut body = String::new();
+        if let Some(src) = &session.source {
+            body.push_str(&src.app);
+            body.push(' ');
+            body.push_str(&src.project_dir);
+            body.push('\n');
+        }
+        if let Some(g) = &session.group {
+            body.push_str(g);
+            body.push('\n');
+        }
+        for entry in &session.timeline {
+            match entry {
+                TimelineEntry::UserPrompt { text, .. }
+                | TimelineEntry::AssistantMessage { text, .. } => {
+                    body.push_str(text);
+                    body.push('\n');
+                }
+                TimelineEntry::ToolCall { tool_name, detail, .. } => {
+                    body.push_str(tool_name);
+                    body.push(' ');
+                    body.push_str(detail);
+                    body.push('\n');
+                }
+                _ => {}
+            }
+        }
+        body
+    }
+
+    fn upsert_fts(conn: &Connection, session: &Session) -> OxideResult<()> {
+        let sid = session.id.to_string();
+        let body = Self::session_fts_body(session);
+        conn.execute("DELETE FROM sessions_fts WHERE session_id = ?1", params![&sid])?;
+        conn.execute(
+            "INSERT INTO sessions_fts (session_id, title, repo_path, body) VALUES (?1, ?2, ?3, ?4)",
+            params![&sid, &session.name, &session.repo_path, &body],
         )?;
         Ok(())
     }
@@ -105,13 +176,57 @@ impl OxideStore {
              ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
             params![session.id.to_string(), payload, session.updated_at.to_rfc3339()],
         )?;
+        let _ = Self::upsert_fts(&conn, session);
         Ok(())
     }
 
     pub fn delete_session(&self, id: Uuid) -> OxideResult<()> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id.to_string()])?;
+        let sid = id.to_string();
+        conn.execute("DELETE FROM sessions WHERE id = ?1", params![&sid])?;
+        let _ = conn.execute("DELETE FROM sessions_fts WHERE session_id = ?1", params![&sid]);
         Ok(())
+    }
+
+    /// Full-text search across all native and imported sessions using SQLite FTS5.
+    pub fn search_sessions(&self, raw_query: &str, limit: usize) -> OxideResult<Vec<SearchHit>> {
+        let terms: Vec<String> = raw_query
+            .split_whitespace()
+            .filter_map(|t| {
+                let clean: String = t.chars().filter(|c| *c != '"').collect();
+                (!clean.is_empty()).then(|| format!("\"{clean}\"*"))
+            })
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let match_expr = terms.join(" AND ");
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, title, snippet(sessions_fts, 3, '[', ']', '…', 18)
+             FROM sessions_fts
+             WHERE sessions_fts MATCH ?1
+             ORDER BY rank
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![match_expr, limit.clamp(1, 100) as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut hits = Vec::new();
+        for row in rows.flatten() {
+            if let Ok(session_id) = Uuid::parse_str(&row.0) {
+                hits.push(SearchHit {
+                    session_id,
+                    title: row.1,
+                    snippet: row.2,
+                });
+            }
+        }
+        Ok(hits)
     }
 
     pub fn load_sessions(&self) -> OxideResult<Vec<Session>> {
@@ -429,5 +544,23 @@ mod tests {
         let mem = store.list_memory(Some("/repo")).expect("list memory");
         assert_eq!(mem.len(), 1);
         assert_eq!(mem[0].value, "cargo test --workspace");
+
+        // Full-text search (FTS5) finds terms inside timeline entries (including imported chats).
+        let mut imported = sess.clone();
+        imported.id = Uuid::new_v4();
+        imported.name = "Imported Codex thread".into();
+        imported.timeline.push(TimelineEntry::UserPrompt {
+            id: Uuid::new_v4(),
+            turn: 1,
+            text: "How do we fix the hyperion telemetry pipeline?".into(),
+            attachments: vec![],
+            created_at: Utc::now(),
+        });
+        store.save_session(&imported).expect("save imported");
+
+        let hits = store.search_sessions("hyperion telemetry", 10).expect("fts5 search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, imported.id);
+        assert!(hits[0].snippet.contains("hyperion"));
     }
 }

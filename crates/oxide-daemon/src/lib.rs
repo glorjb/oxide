@@ -12,8 +12,9 @@ use futures_util::{SinkExt, StreamExt};
 use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
 use oxide_protocol::{
     CreateSessionRequest, ForkSessionRequest, ImportRequest, PlanRunRequest, ProviderSettings,
-    RaceRequest, RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest, SendPromptRequest,
-    SetGroupRequest, SwitchDriverRequest, UpdateAutonomyRequest, UpsertMemoryRequest, VoiceConfig,
+    RaceRequest, RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest, ScheduledAgent,
+    SendPromptRequest, SetGroupRequest, SwitchDriverRequest, UpdateAutonomyRequest,
+    UpsertMemoryRequest, VoiceConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
@@ -108,6 +109,7 @@ pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/sessions", get(list_sessions).post(create_session))
+        .route("/sessions/search", get(search_sessions))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/archive", post(toggle_archive))
         .route("/sessions/{id}/pin", post(toggle_pin))
@@ -156,6 +158,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fs/pick-file", post(fs_pick_file))
         .route("/fs/reveal", post(fs_reveal))
         .route("/git/diff", get(git_diff))
+        .route("/git/hunk", post(git_hunk))
+        .route("/schedules", get(list_schedules).post(upsert_schedule))
+        .route("/schedules/{id}", axum::routing::delete(delete_schedule))
+        .route("/schedules/{id}/run", post(run_schedule))
+        .route("/recovery", get(list_recovery))
+        .route("/settings/autostart", get(get_autostart).put(set_autostart))
         .route("/shell/run", post(shell_run))
         .route("/pc-control/halt", post(halt_pc_control))
         .route("/pc-control/arm", post(arm_pc_control))
@@ -233,6 +241,7 @@ pub async fn spawn_daemon(
     // CLI drivers reach OXIDE's browser/terminal/PC tools through /mcp/{chat}.
     engine.set_mcp_endpoint(format!("http://{bound}"), auth.token());
 
+    let sched_engine = Arc::clone(&engine);
     let state = AppState {
         engine,
         started_at: Instant::now(),
@@ -250,6 +259,16 @@ pub async fn spawn_daemon(
         }
     }
     let app = build_router(state);
+
+    // Background scheduled-agent ticker (every 60s).
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            sched_engine.tick_schedules().await;
+        }
+    });
 
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -806,12 +825,159 @@ async fn git_diff(Query(q): Query<PathQuery>) -> impl IntoResponse {
         diff_str.push_str("\n... [diff truncated at 64KB]");
     }
 
+    let hunks = oxide_core::worktree::parse_diff_hunks(&diff_str);
     Json(serde_json::json!({
         "is_git": true,
         "status": status_str,
         "changed_files": changed_files,
-        "diff": diff_str
+        "diff": diff_str,
+        "hunks": hunks
     }))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn search_sessions(
+    State(st): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let query = q.q.unwrap_or_default();
+    let hits = st.engine.search_sessions(&query, q.limit.unwrap_or(30))?;
+    Ok(Json(hits))
+}
+
+#[derive(Deserialize)]
+struct GitHunkRequest {
+    path: Option<String>,
+    patch: String,
+    accept: bool,
+}
+
+async fn git_hunk(Json(req): Json<GitHunkRequest>) -> Result<impl IntoResponse, ApiError> {
+    let dir = req
+        .path
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| ".".into());
+    oxide_core::worktree::apply_hunk(std::path::Path::new(&dir), &req.patch, req.accept).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_schedules(State(st): State<AppState>) -> impl IntoResponse {
+    Json(st.engine.list_schedules())
+}
+
+async fn upsert_schedule(
+    State(st): State<AppState>,
+    Json(mut req): Json<ScheduledAgent>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.id.is_nil() {
+        req.id = Uuid::new_v4();
+    }
+    Ok(Json(st.engine.upsert_schedule(req)?))
+}
+
+async fn delete_schedule(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.delete_schedule(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run_schedule(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.run_scheduled_agent(id).await?))
+}
+
+async fn list_recovery(State(st): State<AppState>) -> impl IntoResponse {
+    let ids = st.engine.recovered_sessions();
+    Json(serde_json::json!({ "recovered_ids": ids }))
+}
+
+#[derive(Deserialize)]
+struct AutostartRequest {
+    enabled: bool,
+}
+
+async fn get_autostart() -> impl IntoResponse {
+    Json(serde_json::json!({ "enabled": is_autostart_enabled(), "supported": cfg!(windows) }))
+}
+
+async fn set_autostart(Json(req): Json<AutostartRequest>) -> Result<impl IntoResponse, ApiError> {
+    apply_autostart(req.enabled)?;
+    Ok(Json(serde_json::json!({ "enabled": req.enabled, "supported": cfg!(windows) })))
+}
+
+fn is_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "OXIDE",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn apply_autostart(enabled: bool) -> Result<(), ApiError> {
+    #[cfg(windows)]
+    {
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| ApiError(OxideError::InvalidInput(e.to_string())))?;
+            let val = format!("\"{}\"", exe.display());
+            let out = std::process::Command::new("reg.exe")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "OXIDE",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .output()
+                .map_err(|e| ApiError(OxideError::InvalidInput(e.to_string())))?;
+            if !out.status.success() {
+                return Err(ApiError(OxideError::InvalidInput(
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                )));
+            }
+        } else {
+            let _ = std::process::Command::new("reg.exe")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "OXIDE",
+                    "/f",
+                ])
+                .output();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
 }
 
 /// Runs a bounded shell command inside the active project folder for the live TERM inspector tab.

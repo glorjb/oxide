@@ -72,7 +72,7 @@
           <button class="pill" id="filter-active" style="flex:1; padding:3px;" onclick="state.showArchived=false; renderFleet();">ACTIVE</button>
           <button class="pill" id="filter-archived" style="flex:1; padding:3px;" onclick="state.showArchived=true; renderFleet();">ARCHIVED</button>
         </div>
-        <input id="fleet-search" class="search" placeholder="Search chatsâ€¦  Ctrl+F" oninput="state.search=this.value; renderFleet();" onkeydown="if(event.key==='Escape'){this.value=''; state.search=''; renderFleet(); this.blur();}" />
+        <input id="fleet-search" class="search" placeholder="Search all chats (FTS5)…  Ctrl+F" oninput="onFleetSearch(this.value)" onkeydown="if(event.key==='Escape'){this.value=''; onFleetSearch(''); this.blur();}" />
         <div style="display:flex; gap:4px; align-items:center;">
           <div id="group-seg" class="group-seg" style="flex:1;" title="Group chats by"></div>
           <button class="pill" style="padding:1px 6px; font-size:10px;" onclick="openImport()" title="Import chats from Claude Code, Codex, Antigravity, Gemini CLI, OpenCode">â‡© IMPORT</button>

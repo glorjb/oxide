@@ -467,6 +467,46 @@ pub struct PlanRunResponse {
     pub combined_diff: String,
 }
 
+/// Full-text search hit across native and imported sessions (SQLite FTS5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub session_id: Uuid,
+    pub title: String,
+    pub snippet: String,
+}
+
+/// One unified-diff hunk that can be staged (accepted) or reverted (rejected) individually.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub id: String,
+    pub file: String,
+    pub header: String,
+    pub patch: String,
+    pub preview: String,
+}
+
+/// Cron-like scheduled agent job persisted in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledAgent {
+    pub id: Uuid,
+    pub name: String,
+    /// e.g. `"every 30m"`, `"every 6h"`, `"daily 09:00"`, or `"0 9 * * *"`.
+    pub schedule: String,
+    pub prompt: String,
+    pub repo_path: String,
+    pub driver: DriverKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {

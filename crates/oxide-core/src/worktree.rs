@@ -375,6 +375,113 @@ pub async fn merge_worktree_branch(
     Ok((true, diff))
 }
 
+/* ===== Per-hunk accept/reject for DIFF tab (Chunk F) ===== */
+
+/// Splits a unified `git diff` string into standalone per-hunk patches that can each be
+/// accepted (staged via `git apply --cached`) or rejected (reverted via `git apply -R`).
+pub fn parse_diff_hunks(diff: &str) -> Vec<oxide_protocol::DiffHunk> {
+    let mut hunks = Vec::new();
+    let mut file_header = Vec::<String>::new();
+    let mut current_file = String::new();
+    let mut hunk_header = String::new();
+    let mut hunk_lines = Vec::<String>::new();
+    let mut seq = 0usize;
+
+    let flush = |hunks: &mut Vec<oxide_protocol::DiffHunk>,
+                 seq: &mut usize,
+                 file: &str,
+                 fhead: &[String],
+                 hhead: &str,
+                 hlines: &mut Vec<String>| {
+        if hhead.is_empty() || hlines.is_empty() || fhead.is_empty() {
+            hlines.clear();
+            return;
+        }
+        *seq += 1;
+        let mut patch = String::new();
+        for l in fhead {
+            patch.push_str(l);
+            patch.push('\n');
+        }
+        patch.push_str(hhead);
+        patch.push('\n');
+        for l in hlines.iter() {
+            patch.push_str(l);
+            patch.push('\n');
+        }
+        let preview = hlines.join("\n");
+        hunks.push(oxide_protocol::DiffHunk {
+            id: format!("hunk-{seq}"),
+            file: file.to_string(),
+            header: hhead.to_string(),
+            patch,
+            preview,
+        });
+        hlines.clear();
+    };
+
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            flush(&mut hunks, &mut seq, &current_file, &file_header, &hunk_header, &mut hunk_lines);
+            file_header.clear();
+            hunk_header.clear();
+            file_header.push(line.to_string());
+            current_file = line
+                .split(" b/")
+                .nth(1)
+                .unwrap_or(line)
+                .to_string();
+        } else if line.starts_with("@@ ") {
+            flush(&mut hunks, &mut seq, &current_file, &file_header, &hunk_header, &mut hunk_lines);
+            hunk_header = line.to_string();
+        } else if hunk_header.is_empty() {
+            if !file_header.is_empty() {
+                file_header.push(line.to_string());
+            }
+        } else {
+            hunk_lines.push(line.to_string());
+        }
+    }
+    flush(&mut hunks, &mut seq, &current_file, &file_header, &hunk_header, &mut hunk_lines);
+    hunks
+}
+
+/// Applies a single unified-diff hunk:
+/// - `accept == true`: stages the hunk into the git index (`git apply --cached --unidiff-zero -`)
+/// - `accept == false`: reverts the hunk from the working tree (`git apply -R --unidiff-zero -`)
+pub async fn apply_hunk(dir: &Path, patch: &str, accept: bool) -> OxideResult<()> {
+    if !is_git_repo(dir).await {
+        return Err(OxideError::InvalidInput("not a git repository".into()));
+    }
+    if patch.trim().is_empty() {
+        return Err(OxideError::InvalidInput("empty hunk patch".into()));
+    }
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if accept {
+        cmd.args(["apply", "--cached", "--unidiff-zero", "-"]);
+    } else {
+        cmd.args(["apply", "-R", "--unidiff-zero", "-"]);
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(patch.as_bytes()).await?;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        return Err(OxideError::InvalidInput(format!(
+            "git apply failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
@@ -460,5 +567,40 @@ mod snapshot_tests {
         remove_worktree(&repo, &wt_dir, Some(branch)).await.expect("remove");
         assert!(!wt_dir.exists());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn per_hunk_accept_and_reject_apply_cleanly() {
+        let dir = std::env::temp_dir().join(format!("oxide-hunk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]).await;
+        git(&dir, &["config", "user.email", "t@t"]).await;
+        git(&dir, &["config", "user.name", "t"]).await;
+        // 15 lines so top & bottom edits become two distinct hunks.
+        let orig = (1..=15).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(dir.join("f.txt"), &orig).unwrap();
+        git(&dir, &["add", "-A"]).await;
+        git(&dir, &["commit", "-qm", "init"]).await;
+
+        let edited = orig
+            .replace("line 1\n", "line 1 CHANGED\n")
+            .replace("line 15\n", "line 15 CHANGED\n");
+        std::fs::write(dir.join("f.txt"), &edited).unwrap();
+
+        let diff = git_out(&dir, &["diff"], None).await.expect("diff");
+        let hunks = parse_diff_hunks(&diff);
+        assert_eq!(hunks.len(), 2, "expected 2 hunks");
+
+        // Accept (stage) hunk 0, reject (revert) hunk 1.
+        apply_hunk(&dir, &hunks[0].patch, true).await.expect("stage hunk 0");
+        apply_hunk(&dir, &hunks[1].patch, false).await.expect("revert hunk 1");
+
+        let final_txt = std::fs::read_to_string(dir.join("f.txt")).unwrap();
+        assert!(final_txt.contains("line 1 CHANGED"));
+        assert!(!final_txt.contains("line 15 CHANGED"));
+        let staged = git_out(&dir, &["diff", "--cached"], None).await.unwrap();
+        assert!(staged.contains("line 1 CHANGED"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
