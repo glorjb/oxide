@@ -117,6 +117,7 @@
   const appLabel = a => APP_LABEL[a] || a || 'OXIDE';
 
   const DRIVER_LABEL = {
+    auto: 'AUTO',
     claude_cli: 'CLAUDE CODE', codex_cli: 'CODEX', gemini_cli: 'GEMINI CLI', antigravity_cli: 'ANTIGRAVITY', open_code_cli: 'OPENCODE',
     groq_api: 'GROQ', local_server: 'LOCAL GPU', open_ai_compatible: 'OPENAI API', mock: 'OXIDE SIM'
   };
@@ -439,6 +440,7 @@
   }
 
   const MODELS_BY_DRIVER = {
+    auto: ['auto'],
     claude_cli: ['sonnet', 'opus', 'haiku', 'default'],
     codex_cli: ['gpt-5-codex', 'o3', 'o4-mini', 'gpt-5', 'default'],
     gemini_cli: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash', 'default'],
@@ -896,7 +898,9 @@
       codex_model: document.getElementById('p-codex-model').value.trim(),
       claude_model: document.getElementById('p-claude-model').value.trim(),
       local_base_url: document.getElementById('p-local-url').value.trim() || 'http://127.0.0.1:8000/v1',
-      local_model: document.getElementById('p-local-model').value.trim() || 'qwen2.5-coder-32b'
+      local_model: document.getElementById('p-local-model').value.trim() || 'qwen2.5-coder-32b',
+      auto_fallback_order: (document.getElementById('p-auto-order')?.value || 'claude_cli,codex_cli,antigravity_cli,gemini_cli,groq_api')
+        .split(',').map(s => s.trim()).filter(Boolean)
     };
     try {
       state.providers = await api('/api/providers', { method: 'PUT', body: JSON.stringify(payload) });

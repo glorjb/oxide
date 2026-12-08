@@ -43,6 +43,7 @@ enum Commands {
 
 fn parse_driver(s: &str) -> DriverKind {
     match s.to_lowercase().as_str() {
+        "auto" => DriverKind::Auto,
         "claude" => DriverKind::ClaudeCli,
         "codex" => DriverKind::CodexCli,
         "gemini" => DriverKind::GeminiCli,

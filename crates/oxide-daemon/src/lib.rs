@@ -540,6 +540,7 @@ async fn list_models() -> impl IntoResponse {
     let mut codex = oxide_core::drivers::discover_codex_models();
     codex.push("default".into());
     Json(serde_json::json!({
+        "auto": ["auto"],
         "claude_cli": ["sonnet", "opus", "haiku", "default"],
         "codex_cli": codex,
         "gemini_cli": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "default"],

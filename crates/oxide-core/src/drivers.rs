@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use oxide_protocol::{
-    ApprovalDecision, AutonomyMode, DriverKind, GateKind, ProviderSettings,
+    ApprovalDecision, AutonomyMode, DriverKind, GateKind, ProviderSettings, QuotaSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1827,6 +1827,62 @@ pub fn history_window(
     picked
 }
 
+/// Detects whether a driver error message indicates a usage/rate/quota limit
+/// so the `Auto` router can seamlessly fail over to the next driver mid-chat.
+pub fn is_limit_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    [
+        "rate limit",
+        "rate_limit",
+        "429",
+        "usage limit",
+        "quota exceeded",
+        "hit your limit",
+        "too many requests",
+        "credits exhausted",
+        "limit reached",
+        "overloaded",
+        "insufficient_quota",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Filters `order` down to connected drivers that still have remaining quota/budget,
+/// preserving the user's configured fallback priority.
+pub fn pick_auto_candidates(order: &[DriverKind], quotas: &[QuotaSnapshot]) -> Vec<DriverKind> {
+    let mut out = Vec::new();
+    for kind in order {
+        if matches!(kind, DriverKind::Auto | DriverKind::Mock) {
+            continue;
+        }
+        let Some(snap) = quotas.iter().find(|q| &q.driver == kind) else {
+            continue;
+        };
+        if !snap.connected {
+            continue;
+        }
+        let window_exhausted = snap
+            .windows
+            .iter()
+            .filter_map(|w| w.percent_remaining)
+            .any(|p| p <= 2.0);
+        if window_exhausted {
+            continue;
+        }
+        if let Some(budget) = snap.usd_monthly_budget
+            && budget > 0.0
+            && snap.usd_spent_today >= budget
+        {
+            continue;
+        }
+        if !out.contains(kind) {
+            out.push(kind.clone());
+        }
+    }
+    out
+}
+
 /// Codex models for the picker: the last model that actually worked for this account
 /// first, then the models `~/.codex/models_cache.json` lists as visible.
 ///
@@ -2034,5 +2090,59 @@ mod mcp_cli_tests {
             }
         }
         assert_eq!(saw_tool, 2);
+    }
+
+    #[test]
+    fn auto_router_skips_exhausted_and_disconnected_drivers_and_detects_limits() {
+        use oxide_protocol::{QuotaSource, QuotaWindow};
+        let mk = |driver: DriverKind, connected: bool, pct: Option<f32>| QuotaSnapshot {
+            provider: driver.display_name().into(),
+            driver,
+            plan: None,
+            windows: pct
+                .map(|p| {
+                    vec![QuotaWindow {
+                        label: "5h".into(),
+                        window_minutes: 300,
+                        percent_remaining: Some(p),
+                        resets_at: None,
+                        source: QuotaSource::Live,
+                    }]
+                })
+                .unwrap_or_default(),
+            window_tokens: None,
+            note: None,
+            five_hour_percent_remaining: pct,
+            five_hour_resets_in: None,
+            five_hour_resets_at: None,
+            weekly_percent_remaining: None,
+            weekly_resets_in: None,
+            weekly_resets_at: None,
+            source: QuotaSource::Live,
+            observed_at: None,
+            usd_spent_today: 0.0,
+            usd_monthly_budget: None,
+            connected,
+            binary_path: None,
+        };
+
+        let quotas = vec![
+            mk(DriverKind::ClaudeCli, true, Some(1.0)),       // exhausted (<= 2%)
+            mk(DriverKind::CodexCli, false, Some(90.0)),      // disconnected
+            mk(DriverKind::AntigravityCli, true, None),       // connected, unknown % -> eligible
+            mk(DriverKind::GeminiCli, true, Some(65.0)),      // connected, 65% left -> eligible
+        ];
+        let order = vec![
+            DriverKind::ClaudeCli,
+            DriverKind::CodexCli,
+            DriverKind::AntigravityCli,
+            DriverKind::GeminiCli,
+        ];
+        let picked = pick_auto_candidates(&order, &quotas);
+        assert_eq!(picked, vec![DriverKind::AntigravityCli, DriverKind::GeminiCli]);
+
+        assert!(is_limit_error("HTTP 429: Too Many Requests"));
+        assert!(is_limit_error("You have hit your usage limit until 5pm"));
+        assert!(!is_limit_error("syntax error on line 12"));
     }
 }

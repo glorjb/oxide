@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverKind {
+    Auto,
     ClaudeCli,
     CodexCli,
     GeminiCli,
@@ -21,6 +22,7 @@ pub enum DriverKind {
 impl DriverKind {
     pub fn display_name(&self) -> &'static str {
         match self {
+            Self::Auto => "Auto (Quota-Aware)",
             Self::ClaudeCli => "Claude Code (5h / Weekly)",
             Self::CodexCli => "Codex CLI (5h / Weekly)",
             Self::GeminiCli => "Gemini CLI (Rolling)",
@@ -551,6 +553,19 @@ pub struct ProviderSettings {
     pub claude_model: String,
     pub local_base_url: String,
     pub local_model: String,
+    /// Ordered fallback chain used by `DriverKind::Auto` when picking or failing over drivers.
+    #[serde(default = "default_auto_fallback_order")]
+    pub auto_fallback_order: Vec<DriverKind>,
+}
+
+pub fn default_auto_fallback_order() -> Vec<DriverKind> {
+    vec![
+        DriverKind::ClaudeCli,
+        DriverKind::CodexCli,
+        DriverKind::AntigravityCli,
+        DriverKind::GeminiCli,
+        DriverKind::GroqApi,
+    ]
 }
 
 impl Default for ProviderSettings {
@@ -567,6 +582,7 @@ impl Default for ProviderSettings {
             claude_model: String::new(),
             local_base_url: "http://127.0.0.1:8000/v1".into(),
             local_model: "qwen2.5-coder-32b".into(),
+            auto_fallback_order: default_auto_fallback_order(),
         }
     }
 }

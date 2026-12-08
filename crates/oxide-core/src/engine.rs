@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::drivers::{
     AgentDriver, CliAgentDriver, DriverRequest, DriverStreamEvent, GateChecker, HistoryMessage,
     MockAgentDriver, OpenAiCompatDriver, discover_codex_models, generate_session_title,
+    is_limit_error, pick_auto_candidates,
 };
 use crate::usage::{ApiKeyPresence, ManualLimit, probe_all, user_home};
 use crate::error::{OxideError, OxideResult};
@@ -836,18 +837,55 @@ impl OxideEngine {
         }
 
         let provider_cfg = self.get_provider_settings();
-        let explicit_model = (!model.trim().is_empty() && model != "default").then(|| model.clone());
-        let effective_model = match driver_kind {
-            DriverKind::GroqApi => explicit_model
-                .or_else(|| (!provider_cfg.groq_model.trim().is_empty()).then(|| provider_cfg.groq_model.clone()))
-                .unwrap_or_else(|| "llama-3.3-70b-versatile".into()),
-            DriverKind::OpenAiCompatible => explicit_model
-                .or_else(|| (!provider_cfg.openai_model.trim().is_empty()).then(|| provider_cfg.openai_model.clone()))
-                .unwrap_or_else(|| "gpt-4.1".into()),
-            DriverKind::LocalServer => explicit_model
-                .or_else(|| (!provider_cfg.local_model.trim().is_empty()).then(|| provider_cfg.local_model.clone()))
-                .unwrap_or_else(|| "qwen2.5-coder-32b".into()),
-            _ => explicit_model.unwrap_or_else(|| model.clone()),
+        let candidates: Vec<DriverKind> = if driver_kind == DriverKind::Auto {
+            let quotas = self.get_quotas().await;
+            let picked = pick_auto_candidates(&provider_cfg.auto_fallback_order, &quotas);
+            if picked.is_empty() {
+                return Err(OxideError::Driver {
+                    driver: "Auto (Quota-Aware)".into(),
+                    message: "no connected drivers with remaining quota in auto_fallback_order"
+                        .into(),
+                });
+            }
+            picked
+        } else {
+            vec![driver_kind.clone()]
+        };
+
+        let resolve_model_for = |dk: &DriverKind| -> String {
+            let explicit_model =
+                (!model.trim().is_empty() && model != "default" && model != "auto")
+                    .then(|| model.clone());
+            match dk {
+                DriverKind::GroqApi => explicit_model
+                    .filter(|_| driver_kind == DriverKind::GroqApi)
+                    .or_else(|| {
+                        (!provider_cfg.groq_model.trim().is_empty())
+                            .then(|| provider_cfg.groq_model.clone())
+                    })
+                    .unwrap_or_else(|| "llama-3.3-70b-versatile".into()),
+                DriverKind::OpenAiCompatible => explicit_model
+                    .filter(|_| driver_kind == DriverKind::OpenAiCompatible)
+                    .or_else(|| {
+                        (!provider_cfg.openai_model.trim().is_empty())
+                            .then(|| provider_cfg.openai_model.clone())
+                    })
+                    .unwrap_or_else(|| "gpt-4.1".into()),
+                DriverKind::LocalServer => explicit_model
+                    .filter(|_| driver_kind == DriverKind::LocalServer)
+                    .or_else(|| {
+                        (!provider_cfg.local_model.trim().is_empty())
+                            .then(|| provider_cfg.local_model.clone())
+                    })
+                    .unwrap_or_else(|| "qwen2.5-coder-32b".into()),
+                _ => {
+                    if driver_kind == DriverKind::Auto {
+                        default_model_for(dk)
+                    } else {
+                        explicit_model.unwrap_or_else(|| model.clone())
+                    }
+                }
+            }
         };
 
         // Live stream forwarder for Thinking, AssistantDelta, and native ToolCall events
@@ -899,31 +937,87 @@ impl OxideEngine {
             })
         });
 
-        let effective_model_label = effective_model.clone();
-        let driver = build_driver(&driver_kind, &provider_cfg, Some(&effective_model));
         let started = std::time::Instant::now();
         // While the turn runs, OXIDE's MCP endpoint accepts this chat's tool calls.
         self.mcp_begin_turn(session_id, stream_tx.clone()).await;
-        let exec_res = driver
-            .execute(
-                DriverRequest {
-                    prompt: full_prompt,
-                    history,
-                    model: effective_model,
-                    repo_path,
-                    memory_context,
-                    system_rules: None,
-                    cli_session_id,
-                    autonomy,
-                    gate_checker: Some(gate_checker),
-                    browser: Some(self.browser()),
-                    pc: Some(self.pc()),
-                    mcp: self.mcp_access(session_id),
-                },
-                Some(stream_tx),
-                cancel,
-            )
-            .await;
+
+        let mut used_driver = candidates[0].clone();
+        let mut effective_model_label = resolve_model_for(&used_driver);
+        let mut exec_res = Err(OxideError::Driver {
+            driver: "Auto (Quota-Aware)".into(),
+            message: "no candidates attempted".into(),
+        });
+
+        for (idx, cand) in candidates.iter().enumerate() {
+            used_driver = cand.clone();
+            effective_model_label = resolve_model_for(cand);
+            if driver_kind == DriverKind::Auto && idx == 0 {
+                let _ = stream_tx.send(DriverStreamEvent::ToolCall {
+                    tool_name: "auto_router".into(),
+                    detail: format!(
+                        "Selected {} ({}) by remaining quota",
+                        cand.display_name(),
+                        effective_model_label
+                    ),
+                    output: String::new(),
+                    duration_ms: 0,
+                    ok: true,
+                });
+            }
+
+            let driver = build_driver(cand, &provider_cfg, Some(&effective_model_label));
+            let res = driver
+                .execute(
+                    DriverRequest {
+                        prompt: full_prompt.clone(),
+                        history: history.clone(),
+                        model: effective_model_label.clone(),
+                        repo_path: repo_path.clone(),
+                        memory_context: memory_context.clone(),
+                        system_rules: None,
+                        cli_session_id: if idx == 0 && driver_kind != DriverKind::Auto {
+                            cli_session_id.clone()
+                        } else {
+                            None
+                        },
+                        autonomy,
+                        gate_checker: Some(Arc::clone(&gate_checker)),
+                        browser: Some(self.browser()),
+                        pc: Some(self.pc()),
+                        mcp: self.mcp_access(session_id),
+                    },
+                    Some(stream_tx.clone()),
+                    cancel.clone(),
+                )
+                .await;
+
+            match res {
+                Ok(resp) => {
+                    exec_res = Ok(resp);
+                    break;
+                }
+                Err(err) if is_limit_error(&err.to_string()) && idx + 1 < candidates.len() => {
+                    let next = &candidates[idx + 1];
+                    let _ = stream_tx.send(DriverStreamEvent::ToolCall {
+                        tool_name: "auto_router".into(),
+                        detail: format!(
+                            "{} hit a usage/rate limit → switching to {}",
+                            cand.display_name(),
+                            next.display_name()
+                        ),
+                        output: err.to_string(),
+                        duration_ms: 0,
+                        ok: false,
+                    });
+                    continue;
+                }
+                Err(err) => {
+                    exec_res = Err(err);
+                    break;
+                }
+            }
+        }
+        drop(stream_tx);
         // Drop the MCP sender first: the stream task ends once every sender is gone.
         self.mcp_end_turn(session_id).await;
 
@@ -977,7 +1071,7 @@ impl OxideEngine {
                     text: resp.reply_text,
                     checkpoint_id: Some(cp_id),
                     created_at: Utc::now(),
-                    driver: Some(driver_kind.clone()),
+                    driver: Some(used_driver.clone()),
                     model: Some(effective_model_label.clone()),
                 };
                 sess.timeline.push(reply_entry.clone());
@@ -1475,7 +1569,7 @@ fn build_driver(
                 Some("OPENAI_API_KEY".into()),
             ))
         }
-        DriverKind::Mock => Box::new(MockAgentDriver::default()),
+        DriverKind::Auto | DriverKind::Mock => Box::new(MockAgentDriver::default()),
     }
 }
 
@@ -1491,6 +1585,7 @@ fn entry_id(e: &TimelineEntry) -> Option<Uuid> {
 
 fn default_model_for(kind: &DriverKind) -> String {
     match kind {
+        DriverKind::Auto => "auto".into(),
         DriverKind::ClaudeCli => "sonnet".into(),
         DriverKind::CodexCli => discover_codex_models()
             .into_iter()

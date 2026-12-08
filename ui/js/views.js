@@ -716,6 +716,13 @@
             <label style="font-size:11px;">Base URL <input id="p-local-url" value="${esc(p.local_base_url || 'http://127.0.0.1:8000/v1')}" placeholder="http://127.0.0.1:11434/v1" style="width:100%; padding:5px 8px; margin-top:3px;" /></label>
             <label style="font-size:11px;">Model <input id="p-local-model" value="${esc(p.local_model || 'qwen2.5-coder-32b')}" style="width:100%; padding:5px 8px; margin-top:3px;" /></label>
           </div>
+          <div class="box surface" style="padding:12px; display:flex; flex-direction:column; gap:8px;">
+            <strong>AUTO DRIVER FALLBACK ORDER</strong>
+            <label style="font-size:11px;">Priority (comma-separated driver IDs)
+              <input id="p-auto-order" value="${esc((p.auto_fallback_order || ['claude_cli','codex_cli','antigravity_cli','gemini_cli','groq_api']).join(', '))}" style="width:100%; padding:5px 8px; margin-top:3px;" />
+            </label>
+            <div class="muted" style="font-size:10px;">Used by AUTO (QUOTA-AWARE) to pick a driver with quota left and fail over mid-chat on rate/usage limits.</div>
+          </div>
         </div>`;
     } else if (state.settingsTab === 'themes') {
       body.innerHTML = `

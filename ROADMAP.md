@@ -73,6 +73,10 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Captured CLI session/thread/conversation IDs and wired native resume (`--resume`, `codex exec resume`, `--conversation`, `-r`, `--session`) for both ongoing chats and imported chats continuing on their own driver in their own folder (skipping redundant history resends).
 - Wired OXIDE's MCP server into Antigravity CLI (`agy --settings` referencing `${OXIDE_MCP_TOKEN}` in env).
 
+## ✅ Chunk C — Quota-aware `Auto` driver
+- Added `DriverKind::Auto` (`AUTO (QUOTA-AWARE)`) with configurable `auto_fallback_order` (default: Claude → Codex → Antigravity → Gemini → Groq) in Settings → 00.
+- Picks the first connected driver with remaining quota (`> 2%` on all known windows and within monthly USD budget) and automatically fails over mid-chat when a driver reports a usage/rate limit, logging the switch directly in the timeline (`auto_router`).
+
 ---
 
 ## How the APK can work while the PC is off
