@@ -235,10 +235,20 @@ pub async fn spawn_daemon(
     addr: SocketAddr,
     ui_dir: PathBuf,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_daemon_with_role(addr, ui_dir, oxide_protocol::MachineRole::Pc).await
+}
+
+/// [`spawn_daemon`] for a given machine role (`OXIDE_ROLE=server` on the always-on server).
+pub async fn spawn_daemon_with_role(
+    addr: SocketAddr,
+    ui_dir: PathBuf,
+    role: oxide_protocol::MachineRole,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let home = default_oxide_home();
     let db_path = home.join("oxide.db");
     let store = OxideStore::open_file(&db_path)?;
     let engine = OxideEngine::new(store, Some(home.clone()))?;
+    engine.set_role(role);
 
     // Bind before touching the token file, so a second instance that fails to bind
     // can't overwrite the running daemon's token.
@@ -738,7 +748,27 @@ async fn fs_read(Query(q): Query<PathQuery>) -> Result<impl IntoResponse, ApiErr
     })))
 }
 
+#[cfg(not(feature = "desktop"))]
+fn no_dialogs() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": "File dialogs are not available on the server" })),
+    )
+        .into_response()
+}
+
+#[cfg(not(feature = "desktop"))]
+async fn fs_pick_folder() -> Response {
+    no_dialogs()
+}
+
+#[cfg(not(feature = "desktop"))]
+async fn fs_pick_file() -> Response {
+    no_dialogs()
+}
+
 /// Opens the native OS folder picker dialog so the user can attach any local repo/project.
+#[cfg(feature = "desktop")]
 async fn fs_pick_folder() -> impl IntoResponse {
     let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
         .await
@@ -749,6 +779,7 @@ async fn fs_pick_folder() -> impl IntoResponse {
 }
 
 /// Opens the native OS file picker dialog to attach one or more files to the prompt.
+#[cfg(feature = "desktop")]
 async fn fs_pick_file() -> impl IntoResponse {
     let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_files())
         .await

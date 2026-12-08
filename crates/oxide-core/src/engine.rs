@@ -1,7 +1,7 @@
 use chrono::Utc;
 use oxide_protocol::{
     ApprovalDecision, ApprovalRequest, AutonomyMode, CreateSessionRequest, DetectedPort,
-    DriverKind, ExtensionsCatalog, GateKind, McpServerConfig, MemoryEntry, OxideEvent,
+    DriverKind, ExtensionsCatalog, GateKind, MachineRole, McpServerConfig, MemoryEntry, OxideEvent,
     ImportCandidate, ImportKey, ImportReport, ImportRequest, PlanRunRequest, PlanRunResponse,
     ProviderSettings, QuotaSnapshot, RaceCandidateResult, RaceRequest, RaceResolveRequest,
     RaceResponse, ScheduledAgent, SearchHit, SendPromptRequest, Session, SessionStatus,
@@ -48,6 +48,8 @@ pub struct OxideEngine {
     browser: Arc<crate::browser::AgentBrowser>,
     /// Sessions that were Thinking/Running when the previous process crashed/exited.
     recovered_sessions: Vec<Uuid>,
+    /// PC (default) or the always-on server.
+    role: std::sync::RwLock<MachineRole>,
 }
 
 impl OxideEngine {
@@ -89,7 +91,16 @@ impl OxideEngine {
             pending_gates: RwLock::new(HashMap::new()),
             events_tx,
             recovered_sessions,
+            role: std::sync::RwLock::new(MachineRole::Pc),
         }))
+    }
+
+    pub fn role(&self) -> MachineRole {
+        *self.role.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_role(&self, role: MachineRole) {
+        *self.role.write().unwrap_or_else(|e| e.into_inner()) = role;
     }
 
     /// Returns IDs of sessions that were running when OXIDE last exited unexpectedly.
@@ -2664,6 +2675,14 @@ fn sanitize_branch(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn role_defaults_to_pc_and_can_be_set() {
+        let engine = OxideEngine::new(OxideStore::open_in_memory().expect("store"), None).expect("engine");
+        assert_eq!(engine.role(), MachineRole::Pc);
+        engine.set_role(MachineRole::Server);
+        assert_eq!(engine.role(), MachineRole::Server);
+    }
 
     #[tokio::test]
     async fn full_session_lifecycle_prompt_checkpoint_rewind_and_report() {

@@ -3027,6 +3027,7 @@ dependencies = [
  "anyhow",
  "clap",
  "oxide-protocol",
+ "qrcode",
  "reqwest",
  "serde_json",
  "tokio",

@@ -47,6 +47,15 @@ impl DriverKind {
     }
 }
 
+/// Which kind of machine this OXIDE runs on. The always-on server is the home base for chats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineRole {
+    #[default]
+    Pc,
+    Server,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyMode {

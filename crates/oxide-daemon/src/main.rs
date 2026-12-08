@@ -20,7 +20,11 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(4096);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    let (bound, handle) = oxide_daemon::spawn_daemon(addr, ui_dir).await?;
+    let role = match std::env::var("OXIDE_ROLE") {
+        Ok(r) if r.trim().eq_ignore_ascii_case("server") => oxide_protocol::MachineRole::Server,
+        _ => oxide_protocol::MachineRole::Pc,
+    };
+    let (bound, handle) = oxide_daemon::spawn_daemon_with_role(addr, ui_dir, role).await?;
     info!("OXIDE daemon listening on http://{bound}");
     handle.await?;
     Ok(())
