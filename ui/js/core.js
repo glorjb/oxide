@@ -462,11 +462,17 @@
     }
   }
 
+  async function stopSession(id) {
+    try {
+      await api(`/api/sessions/${id}/stop`, { method: 'POST' });
+      return true;
+    } catch (e) { toast(e.message); return false; }
+  }
+
   async function stopActiveSession() {
     const sess = activeSession();
     if (!sess) return;
-    await api(`/api/sessions/${sess.id}/stop`, { method: 'POST' });
-    toast('Stopped active run');
+    if (await stopSession(sess.id)) toast('Stopped active run');
   }
 
   const MODELS_BY_DRIVER = {

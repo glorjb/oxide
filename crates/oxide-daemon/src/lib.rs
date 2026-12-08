@@ -282,12 +282,37 @@ pub async fn spawn_daemon_with_role(
     // The PC keeps its chats in sync with its server, when one is set up.
     peer::spawn_client(state.clone());
     // Remote access stays as the user left it (off unless they turned it on).
+    // At boot Tailscale may not have an address yet, so a failed start is tried again.
     let cfg = remote.config();
     if cfg.mode != remote::RemoteMode::Off {
-        let st = remote.apply(cfg, &auth, state.clone()).await;
-        if let Some(e) = st.error {
-            tracing::warn!("remote access not started: {e}");
-        }
+        let (remote, auth, st) = (Arc::clone(&remote), auth.clone(), state.clone());
+        tokio::spawn(async move {
+            let delays = [2u64, 4, 8, 16, 30, 30, 30, 30, 30, 30].map(std::time::Duration::from_secs);
+            let started = until_ok(
+                || {
+                    let (remote, auth, st) = (Arc::clone(&remote), auth.clone(), st.clone());
+                    async move {
+                        // The user may have changed or turned it off since boot.
+                        let cfg = remote.config();
+                        if cfg.mode == remote::RemoteMode::Off || remote.status().running {
+                            return true;
+                        }
+                        match remote.apply(cfg, &auth, st).await.error {
+                            Some(e) => {
+                                tracing::warn!("remote access not started yet: {e}");
+                                false
+                            }
+                            None => true,
+                        }
+                    }
+                },
+                delays.into_iter(),
+            )
+            .await;
+            if !started {
+                tracing::warn!("remote access not started; turn it on again in Settings");
+            }
+        });
     }
     let app = build_router(state);
 
@@ -389,11 +414,11 @@ async fn create_session(
 ) -> Result<Response, ApiError> {
     let target = body.run_on.unwrap_or_else(|| st.engine.role_home());
     let mut body = body;
-    if body.run_on.is_some() && body.req.repo_path.trim().is_empty() {
-        // "Home folder" in the phone's new-chat sheet.
-        body.req.repo_path = peer::home_folder();
-    }
     if target == st.engine.role_home() {
+        if body.run_on.is_some() && body.req.repo_path.trim().is_empty() {
+            // "Home folder" in the phone's new-chat sheet; a forwarded one is filled where it runs.
+            body.req.repo_path = peer::default_folder(&st.engine);
+        }
         let sess = st.engine.create_session(body.req).await?;
         return Ok((StatusCode::CREATED, Json(sess)).into_response());
     }
@@ -432,6 +457,25 @@ async fn move_home(
     let moved = st.engine.move_home(id, req.to).await?;
     peer::run_queued_here(&st, id).await;
     Ok(Json(st.engine.get_session(id).await.unwrap_or(moved)).into_response())
+}
+
+/// Runs `attempt` until it succeeds, waiting each delay in turn between tries. False when the
+/// delays run out first.
+async fn until_ok<F, Fut>(mut attempt: F, delays: impl Iterator<Item = std::time::Duration>) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if attempt().await {
+        return true;
+    }
+    for delay in delays {
+        tokio::time::sleep(delay).await;
+        if attempt().await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Sends a prompt to the chat's home; `None` means "run it here".
@@ -482,12 +526,26 @@ async fn fork_session(
     Ok((StatusCode::CREATED, Json(fork)))
 }
 
+/// History rewrites (retry, rewind, compact, race, plan run) happen only where the chat runs,
+/// so every rewrite carries that machine's clock and the two copies merge cleanly.
+async fn not_home_here(st: &AppState, id: Uuid) -> Result<Option<Response>, ApiError> {
+    let s = st.engine.get_session(id).await?;
+    if st.engine.is_local_home(&s) {
+        return Ok(None);
+    }
+    let msg = format!("This chat runs on the {}; continue it here first", machine_label(st.engine.home_of(&s)));
+    Ok(Some(status_error(StatusCode::CONFLICT, msg)))
+}
+
 async fn retry_turn(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<RetryTurnRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.retry_turn(id, req.turn, req.text).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.retry_turn(id, req.turn, req.text).await?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -535,12 +593,16 @@ async fn send_prompt(
 async fn stop_session(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let s = st.engine.get_session(id).await?;
-    if !st.engine.is_local_home(&s) && st.peer.send_frame(&peer::PeerFrame::Stop { session_id: id }) {
-        return Ok(Json(s));
+    if !st.engine.is_local_home(&s) {
+        if st.peer.send_frame(&peer::PeerFrame::Stop { session_id: id }) {
+            return Ok(Json(s).into_response());
+        }
+        let msg = format!("{} is offline; the chat keeps running there", machine_label(st.engine.home_of(&s)));
+        return Ok(status_error(StatusCode::SERVICE_UNAVAILABLE, msg));
     }
-    Ok(Json(st.engine.stop_session(id).await?))
+    Ok(Json(st.engine.stop_session(id).await?).into_response())
 }
 
 async fn switch_driver(
@@ -572,20 +634,26 @@ async fn set_repo(
 async fn rewind_checkpoint(
     State(st): State<AppState>,
     Path((id, cp)): Path<(Uuid, String)>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
     let (session, files) = st.engine.rewind_with_files(id, &cp).await?;
     let mut v = serde_json::to_value(session).map_err(|e| ApiError(OxideError::InvalidInput(e.to_string())))?;
     if let Some(obj) = v.as_object_mut() {
         obj.insert("rewind_files".into(), serde_json::to_value(files).unwrap_or_default());
     }
-    Ok(Json(v))
+    Ok(Json(v).into_response())
 }
 
 async fn compact_session(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.compact_session(id).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.compact_session(id).await?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -622,8 +690,11 @@ async fn run_race(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<RaceRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.run_race(id, req).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.run_race(id, req).await?).into_response())
 }
 
 async fn resolve_race(
@@ -638,8 +709,11 @@ async fn plan_run(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<PlanRunRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.run_planner_workers(id, req).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.run_planner_workers(id, req).await?).into_response())
 }
 
 async fn resolve_gate(
@@ -1223,13 +1297,17 @@ async fn shell_run(Json(req): Json<ShellRunRequest>) -> Result<impl IntoResponse
     })))
 }
 
-async fn halt_pc_control(State(st): State<AppState>) -> impl IntoResponse {
+async fn halt_pc_control(State(st): State<AppState>) -> Response {
     let reason = "Emergency kill switch triggered";
     st.engine.halt_pc_control(reason).await;
     if st.engine.role() == MachineRole::Server {
-        st.peer.send_frame(&peer::PeerFrame::HaltPc { reason: reason.into() });
+        if st.peer.send_frame(&peer::PeerFrame::HaltPc { reason: reason.into() }) {
+            return Json(serde_json::json!({ "armed": false, "pc_reached": true })).into_response();
+        }
+        let body = serde_json::json!({ "armed": false, "pc_reached": false, "error": "PC is offline; HALT did not reach it" });
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
     }
-    Json(serde_json::json!({ "armed": false }))
+    Json(serde_json::json!({ "armed": false })).into_response()
 }
 
 async fn arm_pc_control(
@@ -1933,6 +2011,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_and_halt_say_when_the_pc_is_out_of_reach() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "unreachable").await;
+        take_server_offline(&server, &pc).await;
+        let r = post(&server.local, &format!("/api/sessions/{id}/stop"), serde_json::json!({})).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "PC is offline; the chat keeps running there");
+        let r = post(&server.local, "/api/pc-control/halt", serde_json::json!({})).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["pc_reached"], false);
+    }
+
+    #[tokio::test]
     async fn server_chat_prompt_from_pc_runs_on_server() {
         let (server, pc) = spawn_pair().await;
         let s = mock_chat(&server, "server chat").await;
@@ -1952,7 +2045,35 @@ mod tests {
         })).await;
         assert_eq!(r.status(), StatusCode::CREATED);
         let s: serde_json::Value = r.json().await.unwrap();
-        assert_eq!(s["repo_path"], peer::home_folder());
+        assert_eq!(s["repo_path"], server.state.engine.work_root().display().to_string(), "the server's chats live in its work folder");
+    }
+
+    #[tokio::test]
+    async fn chat_the_pc_asks_the_server_for_gets_a_server_folder_and_no_full_auto() {
+        let (server, pc) = spawn_pair().await;
+        let r = post(&pc.local, "/api/sessions", serde_json::json!({
+            "name": "from pc", "repo_path": "", "driver": "mock", "model": null, "autonomy": "full_auto",
+            "isolate_worktree": false, "run_on": "server"
+        })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert!(eventually(5, || async {
+            server.state.engine.list_sessions().await.iter().any(|s| s.name == "from pc")
+        }).await);
+        let s = server.state.engine.list_sessions().await.into_iter().find(|s| s.name == "from pc").unwrap();
+        assert_eq!(s.repo_path, server.state.engine.work_root().display().to_string());
+        assert_eq!(s.autonomy, oxide_protocol::AutonomyMode::AutoEdit, "the other machine can't start a full-auto chat");
+    }
+
+    #[tokio::test]
+    async fn chat_the_pc_asks_for_outside_the_server_work_folder_is_refused() {
+        let (server, pc) = spawn_pair().await;
+        let r = post(&pc.local, "/api/sessions", serde_json::json!({
+            "name": "escape", "repo_path": "/etc", "driver": "mock", "model": null, "autonomy": null,
+            "isolate_worktree": false, "run_on": "server"
+        })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!server.state.engine.list_sessions().await.iter().any(|s| s.name == "escape"));
     }
 
     #[tokio::test]
@@ -1967,6 +2088,100 @@ mod tests {
             pc.state.engine.list_sessions().await.iter().any(|s| s.name == "from phone" && s.home == Some(oxide_protocol::ChatHome::Pc))
         }).await);
         assert!(eventually(3, || async { server.state.engine.list_sessions().await.iter().any(|s| s.name == "from phone") }).await);
+    }
+
+    #[tokio::test]
+    async fn history_rewrites_of_a_pc_chat_are_refused_on_the_server() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "rewrites").await;
+        let calls = [
+            (format!("/api/sessions/{id}/retry"), serde_json::json!({ "turn": 1 })),
+            (format!("/api/sessions/{id}/compact"), serde_json::json!({})),
+            (format!("/api/sessions/{id}/rewind/cp1"), serde_json::json!({})),
+            (format!("/api/sessions/{id}/race"), serde_json::json!({ "text": "x", "drivers": ["mock"] })),
+            (format!("/api/sessions/{id}/plan-run"), serde_json::json!({ "goal": "x", "worker_driver": "mock" })),
+        ];
+        for (path, body) in calls {
+            let r = post(&server.local, &path, body).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{path}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["error"], "This chat runs on the PC; continue it here first", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_access_is_retried_until_it_starts() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let started = until_ok(
+            move || {
+                let c = c.clone();
+                async move { c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 }
+            },
+            std::iter::repeat(std::time::Duration::from_millis(1)).take(5),
+        ).await;
+        assert!(started);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3, "stops once it works");
+        let never = until_ok(|| async { false }, std::iter::repeat(std::time::Duration::from_millis(1)).take(2)).await;
+        assert!(!never, "gives up after the last delay");
+    }
+
+    // ===== Review fixes: link robustness =====
+
+    #[tokio::test]
+    async fn chat_between_16_and_32_mib_syncs_without_dropping_the_link() {
+        let (server, pc) = spawn_pair().await;
+        let mut s = mock_chat(&pc, "huge import").await;
+        let big = "x".repeat(20 * 1024 * 1024);
+        s.timeline.push(oxide_protocol::TimelineEntry::UserPrompt {
+            id: Uuid::new_v4(), turn: 1, text: big, attachments: vec![], created_at: chrono::Utc::now(), origin: None,
+        });
+        s.updated_at = chrono::Utc::now();
+        pc.state.engine.apply_synced(s.clone()).await.expect("store big chat");
+        assert!(eventually(20, || async {
+            server.state.engine.get_session(s.id).await.is_ok_and(|x| !x.timeline.is_empty())
+        }).await, "20 MB chat reached the server");
+        assert_eq!(peer_status(&pc).await["connected"], true);
+    }
+
+    #[tokio::test]
+    async fn pc_drops_a_silent_link_and_reconnects() {
+        // A "server" that completes the WebSocket handshake and then never answers (a
+        // half-open connection: the VPS rebooted without closing it).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+                    held.push(ws); // never read, never answer pings
+                }
+            }
+        });
+        let pc = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        pc.state.peer.set_heartbeat(std::time::Duration::from_millis(100), std::time::Duration::from_millis(500));
+        pc.state.engine.kv_set("peer_link", &serde_json::json!({ "url": format!("http://{addr}") })).unwrap();
+        pc.state.engine.secret_set("peer_token", "test-peer-token").unwrap();
+        peer::spawn_client(pc.state.clone());
+        assert!(eventually(6, || async { accepted.load(std::sync::atomic::Ordering::SeqCst) >= 2 }).await, "reconnected after silence");
+        pc.state.peer.disconnect();
+        pc.state.engine.secret_delete("peer_token");
+    }
+
+    #[tokio::test]
+    async fn prompt_lost_on_a_dead_link_is_sent_again_after_reconnect() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "lost in transit").await;
+        server.state.peer.drop_runs_for_test(true); // the frame goes into a dead socket
+        let r = post(&server.local, &format!("/api/sessions/{id}/prompt"), serde_json::json!({ "text": "again", "attachments": [] })).await;
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["status"], "forwarded");
+        server.state.peer.drop_runs_for_test(false);
+        server.state.peer.disconnect(); // the link is noticed dead
+        assert!(eventually(10, || async { replies_on(&pc.state.engine.get_session(id).await.unwrap(), oxide_protocol::ChatHome::Pc) == 1 }).await, "re-sent after reconnect");
+        assert!(eventually(3, || async { server.state.engine.kv_get("peer_queue").and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0) == 0 }).await, "acknowledged and cleared");
     }
 
     #[tokio::test]

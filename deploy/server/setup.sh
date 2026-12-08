@@ -31,6 +31,15 @@ say "Tailscale"
 if ! command -v tailscale >/dev/null; then
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
+# Lets OXIDE (running as $APP_USER) fetch its HTTPS certificate with `tailscale cert`, and
+# nothing else (an operator could reconfigure Tailscale). tailscaled reads this at start, so it
+# restarts only when the line is new, which is before `tailscale up` on a first run.
+if ! grep -qx "TS_PERMIT_CERT_UID=$APP_USER" /etc/default/tailscaled 2>/dev/null; then
+  sed -i '/^TS_PERMIT_CERT_UID=/d' /etc/default/tailscaled 2>/dev/null || true
+  echo "TS_PERMIT_CERT_UID=$APP_USER" >> /etc/default/tailscaled
+  systemctl restart tailscaled
+  sleep 2
+fi
 if ! tailscale status >/dev/null 2>&1; then
   echo "Log in to Tailscale with the link below (same account as your PC and phone)."
   tailscale up --ssh --hostname oxide-server
@@ -54,8 +63,6 @@ ufw --force enable
 
 say "User $APP_USER"
 id "$APP_USER" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$APP_USER"
-# Lets OXIDE (running as $APP_USER) fetch its HTTPS certificate with `tailscale cert`.
-tailscale set --operator="$APP_USER"
 
 say "Rust"
 as_app 'command -v cargo >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal'

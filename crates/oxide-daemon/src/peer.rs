@@ -23,7 +23,8 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::storage::StoreChange;
-use oxide_protocol::{ApprovalDecision, ChatHome, CreateSessionRequest, MachineRole, OxideEvent, SendPromptRequest, Session};
+use oxide_core::OxideEngine;
+use oxide_protocol::{ApprovalDecision, AutonomyMode, ChatHome, CreateSessionRequest, MachineRole, OxideEvent, SendPromptRequest, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,7 +55,12 @@ pub enum PeerFrame {
         text: String,
         #[serde(default)]
         attachments: Vec<String>,
+        /// Ids of further queued prompts merged into this one (acknowledged together).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also: Vec<String>,
     },
+    /// The PC has the prompts with these ids; the server stops holding them.
+    Ack { ids: Vec<String> },
     Stop { session_id: Uuid },
     ResolveGate { gate_id: Uuid, decision: ApprovalDecision },
     /// The emergency stop for PC control, pressed on the phone (server to PC).
@@ -75,6 +81,10 @@ pub struct QueuedPrompt {
     #[serde(default)]
     pub attachments: Vec<String>,
     pub queued_at: DateTime<Utc>,
+    /// Sent over the current link and not yet acknowledged: kept, and sent again after a
+    /// reconnect if the acknowledgement never comes (the PC runs each id once).
+    #[serde(default)]
+    pub sent: bool,
 }
 
 /// What became of a prompt for a chat: run here, sent to its home, or held until it returns.
@@ -124,11 +134,22 @@ pub struct PeerHub {
     max_bytes: AtomicUsize,
     /// Serialises read-modify-write of the stored queue.
     queue: Mutex<()>,
+    /// Ping interval and how long a silent link may stay before it is dropped.
+    heartbeat: Mutex<(Duration, Duration)>,
+    #[cfg(test)]
+    drop_runs: std::sync::atomic::AtomicBool,
 }
 
 impl Default for PeerHub {
     fn default() -> Self {
-        Self { inner: Mutex::default(), max_bytes: AtomicUsize::new(DEFAULT_MAX_SESSION_BYTES), queue: Mutex::new(()) }
+        Self {
+            inner: Mutex::default(),
+            max_bytes: AtomicUsize::new(DEFAULT_MAX_SESSION_BYTES),
+            queue: Mutex::new(()),
+            heartbeat: Mutex::new((Duration::from_secs(15), Duration::from_secs(60))),
+            #[cfg(test)]
+            drop_runs: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 
@@ -137,6 +158,20 @@ fn lock(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
 }
 
 impl PeerHub {
+    pub fn set_heartbeat(&self, every: Duration, dead_after: Duration) {
+        *self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = (every, dead_after);
+    }
+
+    fn heartbeat(&self) -> (Duration, Duration) {
+        *self.heartbeat.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Test hook: Run frames vanish as if the socket were already dead.
+    #[cfg(test)]
+    pub fn drop_runs_for_test(&self, on: bool) {
+        self.drop_runs.store(on, Ordering::SeqCst);
+    }
+
     pub fn set_max_session_bytes(&self, n: usize) {
         self.max_bytes.store(n, Ordering::SeqCst);
     }
@@ -161,6 +196,10 @@ impl PeerHub {
 
     /// Sends a frame to the other machine; false when the link is down.
     pub fn send_frame(&self, frame: &PeerFrame) -> bool {
+        #[cfg(test)]
+        if matches!(frame, PeerFrame::Run { .. }) && self.drop_runs.load(Ordering::SeqCst) {
+            return self.is_connected();
+        }
         match self.sender() {
             Some(tx) => {
                 send(&tx, frame);
@@ -333,8 +372,17 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
             let _ = st.engine.apply_tombstone(id, deleted_at).await;
             st.peer.synced_now();
         }
-        PeerFrame::Run { client_msg_id, session_id, text, attachments } => {
-            if !st.remote.outbox_first_time(&client_msg_id) {
+        PeerFrame::Run { client_msg_id, session_id, text, attachments, also } => {
+            let mut ids = vec![client_msg_id.clone()];
+            ids.extend(also);
+            send(tx, &PeerFrame::Ack { ids: ids.clone() });
+            // Seen before (a re-send after a lost acknowledgement): it already ran.
+            // Every id gets marked, so no short-circuit.
+            let mut fresh = false;
+            for id in &ids {
+                fresh |= st.remote.outbox_first_time(id);
+            }
+            if !fresh {
                 return;
             }
             match st.engine.get_session(session_id).await {
@@ -348,6 +396,11 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
                 }
                 Ok(_) => tracing::warn!("forwarded prompt for chat {session_id} ignored: it does not run here"),
                 Err(_) => tracing::warn!("forwarded prompt for unknown chat {session_id} ignored"),
+            }
+        }
+        PeerFrame::Ack { ids } => {
+            if !take_queue(st, |p| ids.contains(&p.client_msg_id)).is_empty() {
+                emit_status(st).await;
             }
         }
         PeerFrame::Stop { session_id } => {
@@ -367,8 +420,16 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
         }
         PeerFrame::Create { request } => {
             let mut req = *request;
+            let root = default_folder(&st.engine);
             if req.repo_path.trim().is_empty() {
-                req.repo_path = home_folder();
+                req.repo_path = root.clone();
+            } else if !inside(&req.repo_path, &root) {
+                tracing::warn!("chat requested from the other machine refused: {} is outside {root}", req.repo_path);
+                return;
+            }
+            // The other machine may ask for a chat, never for one that acts without approval.
+            if req.autonomy == Some(AutonomyMode::FullAuto) {
+                req.autonomy = Some(AutonomyMode::AutoEdit);
             }
             match st.engine.create_session(req).await {
                 Ok(_) => st.engine.pin_homes().await,
@@ -397,6 +458,27 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
 
 pub fn home_folder() -> String {
     std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())
+}
+
+/// Where a chat with no project runs on this machine: the user's home folder on the PC, the
+/// work folder on the server.
+pub fn default_folder(engine: &OxideEngine) -> String {
+    match engine.role() {
+        MachineRole::Pc => home_folder(),
+        MachineRole::Server => {
+            let root = engine.work_root();
+            if let Err(e) = std::fs::create_dir_all(&root) {
+                tracing::warn!("work folder {}: {e}", root.display());
+            }
+            root.display().to_string()
+        }
+    }
+}
+
+/// `path` is `root` or below it, with no `..` to climb out.
+fn inside(path: &str, root: &str) -> bool {
+    let p = std::path::Path::new(path);
+    !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) && p.starts_with(root)
 }
 
 /* ===== Forwarding: prompts, queue, live events ===== */
@@ -493,7 +575,7 @@ pub async fn queued_counts(st: &AppState) -> HashMap<Uuid, u32> {
         take_queue(st, |p| gone.contains(&p.session_id));
     }
     let mut counts = HashMap::new();
-    for p in load_queue(st) {
+    for p in load_queue(st).into_iter().filter(|p| !p.sent) {
         *counts.entry(p.session_id).or_insert(0) += 1;
     }
     counts
@@ -508,45 +590,73 @@ async fn emit_status(st: &AppState) {
 }
 
 /// Several prompts held for one chat become one turn (each new turn would cancel the last).
-fn merge_prompts(prompts: Vec<QueuedPrompt>) -> Vec<QueuedPrompt> {
-    let mut out: Vec<QueuedPrompt> = Vec::new();
+/// Returns each merged prompt with the ids of the ones folded into it.
+fn merge_prompts(prompts: Vec<QueuedPrompt>) -> Vec<(QueuedPrompt, Vec<String>)> {
+    let mut out: Vec<(QueuedPrompt, Vec<String>)> = Vec::new();
     for p in prompts {
-        match out.iter_mut().find(|o| o.session_id == p.session_id) {
-            Some(o) => {
+        match out.iter_mut().find(|(o, _)| o.session_id == p.session_id) {
+            Some((o, also)) => {
                 o.text.push_str("\n\n");
                 o.text.push_str(&p.text);
                 o.attachments.extend(p.attachments);
+                also.push(p.client_msg_id);
             }
-            None => out.push(p),
+            None => out.push((p, Vec::new())),
         }
     }
     out
 }
 
-/// After the PC reconnects: hands it the prompts that waited for it.
+/// After the PC reconnects: hands it the prompts that waited for it, including ones sent
+/// over the last link whose acknowledgement never came. They stay held until acknowledged.
 async fn flush_queue(st: &AppState, tx: &mpsc::UnboundedSender<Out>) {
     if st.engine.role() != MachineRole::Server {
         return;
     }
     let _ = queued_counts(st).await; // drops prompts of deleted chats
-    let mut waiting = Vec::new();
-    for p in take_queue(st, |_| true) {
-        match st.engine.get_session(p.session_id).await {
-            Ok(s) if !st.engine.is_local_home(&s) => waiting.push(p),
-            Ok(_) => run_here(st, vec![p]).await,
-            Err(_) => {}
+    let mut ours = HashSet::new();
+    for p in load_queue(st) {
+        if st.engine.get_session(p.session_id).await.is_ok_and(|s| st.engine.is_local_home(&s)) {
+            ours.insert(p.session_id);
         }
     }
-    for p in merge_prompts(waiting) {
-        send(tx, &PeerFrame::Run { client_msg_id: p.client_msg_id, session_id: p.session_id, text: p.text, attachments: p.attachments });
+    // Chats that became the server's meanwhile run here.
+    run_here(st, take_queue(st, |p| ours.contains(&p.session_id)));
+    let waiting = {
+        let _g = st.peer.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = load_queue(st);
+        for p in &mut q {
+            p.sent = true;
+        }
+        save_queue(st, &q);
+        q
+    };
+    for (p, also) in merge_prompts(waiting) {
+        send(tx, &PeerFrame::Run { client_msg_id: p.client_msg_id, session_id: p.session_id, text: p.text, attachments: p.attachments, also });
     }
 }
 
-async fn run_here(st: &AppState, prompts: Vec<QueuedPrompt>) {
-    for p in merge_prompts(prompts) {
-        if let Err(e) = st.engine.send_prompt(p.session_id, SendPromptRequest { text: p.text, attachments: p.attachments }).await {
-            tracing::warn!("queued prompt for chat {} failed: {e}", p.session_id);
+/// When the link ends: prompts sent but not acknowledged wait again for the next link.
+fn unsend_queue(st: &AppState) {
+    let _g = st.peer.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut q = load_queue(st);
+    if q.iter().any(|p| p.sent) {
+        for p in &mut q {
+            p.sent = false;
         }
+        save_queue(st, &q);
+    }
+}
+
+/// Starts the prompts as one turn per chat, in the background (a turn can take minutes).
+fn run_here(st: &AppState, prompts: Vec<QueuedPrompt>) {
+    for (p, _) in merge_prompts(prompts) {
+        let engine = Arc::clone(&st.engine);
+        tokio::spawn(async move {
+            if let Err(e) = engine.send_prompt(p.session_id, SendPromptRequest { text: p.text, attachments: p.attachments }).await {
+                tracing::warn!("queued prompt for chat {} failed: {e}", p.session_id);
+            }
+        });
     }
 }
 
@@ -554,7 +664,7 @@ async fn run_here(st: &AppState, prompts: Vec<QueuedPrompt>) {
 pub async fn run_queued_here(st: &AppState, session_id: Uuid) {
     let prompts = take_queue(st, |p| p.session_id == session_id);
     if !prompts.is_empty() {
-        run_here(st, prompts).await;
+        run_here(st, prompts);
         emit_status(st).await;
     }
 }
@@ -564,18 +674,21 @@ pub async fn dispatch_prompt(st: &AppState, s: &Session, client_msg_id: String, 
     if st.engine.is_local_home(s) {
         return Dispatch::Local;
     }
-    let frame = PeerFrame::Run { client_msg_id: client_msg_id.clone(), session_id: s.id, text: text.clone(), attachments: attachments.clone() };
-    if st.peer.send_frame(&frame) {
-        return Dispatch::Forwarded;
-    }
+    let frame = PeerFrame::Run { client_msg_id: client_msg_id.clone(), session_id: s.id, text: text.clone(), attachments: attachments.clone(), also: Vec::new() };
     if st.engine.role() != MachineRole::Server {
-        return Dispatch::Unreachable;
+        return if st.peer.send_frame(&frame) { Dispatch::Forwarded } else { Dispatch::Unreachable };
     }
-    {
+    // The server holds every prompt for the PC until the PC acknowledges it.
+    let sent = {
         let _g = st.peer.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut q = load_queue(st);
-        q.push(QueuedPrompt { client_msg_id, session_id: s.id, text, attachments, queued_at: Utc::now() });
+        let sent = st.peer.send_frame(&frame);
+        q.push(QueuedPrompt { client_msg_id, session_id: s.id, text, attachments, queued_at: Utc::now(), sent });
         save_queue(st, &q);
+        sent
+    };
+    if sent {
+        return Dispatch::Forwarded;
     }
     emit_status(st).await;
     Dispatch::Queued
@@ -607,6 +720,9 @@ async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, t
     fwd.abort();
     live.abort();
     st.peer.detach(conn);
+    if st.engine.role() == MachineRole::Server {
+        unsend_queue(&st);
+    }
     emit_status(&st).await;
 }
 
@@ -622,7 +738,9 @@ pub async fn ws(
     if !is_peer {
         return (StatusCode::FORBIDDEN, "only a PC paired for chat sync can open this").into_response();
     }
+    // One chat is one message in one frame: both limits must fit the biggest chat we send.
     ws.max_message_size(DEFAULT_MAX_SESSION_BYTES + 1024 * 1024)
+        .max_frame_size(DEFAULT_MAX_SESSION_BYTES + 1024 * 1024)
         .on_upgrade(move |socket| serve_socket(socket, st))
 }
 
@@ -630,23 +748,35 @@ async fn serve_socket(socket: WebSocket, st: AppState) {
     let (mut sink, mut stream) = socket.split();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Out>();
+    let (every, dead_after) = st.peer.heartbeat();
     let writer = tokio::spawn(async move {
-        while let Some(out) = out_rx.recv().await {
-            match out {
-                Out::Frame(text) => {
-                    if sink.send(Message::Text(text.into())).await.is_err() {
+        // Pings keep a quiet link checked: the other side answers, or the link is dropped.
+        let mut tick = tokio::time::interval(every);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                out = out_rx.recv() => match out {
+                    Some(Out::Frame(text)) => {
+                        if sink.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Out::Close) | None => {
+                        let _ = sink.send(Message::Close(None)).await;
                         break;
                     }
-                }
-                Out::Close => {
-                    let _ = sink.send(Message::Close(None)).await;
-                    break;
+                },
+                _ = tick.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
     });
     let reader = tokio::spawn(async move {
-        while let Some(Ok(msg)) = stream.next().await {
+        // Anything at all (a frame, a pong) proves the other side is alive.
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(dead_after, stream.next()).await {
             match msg {
                 Message::Text(t) => {
                     if in_tx.send(t.to_string()).is_err() {
@@ -824,23 +954,35 @@ where
     let (mut sink, mut stream) = ws.split();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Out>();
+    let (every, dead_after) = st.peer.heartbeat();
     let writer = tokio::spawn(async move {
-        while let Some(out) = out_rx.recv().await {
-            match out {
-                Out::Frame(text) => {
-                    if sink.send(TMessage::Text(text.into())).await.is_err() {
+        // Pings keep a quiet link checked: the other side answers, or the link is dropped.
+        let mut tick = tokio::time::interval(every);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                out = out_rx.recv() => match out {
+                    Some(Out::Frame(text)) => {
+                        if sink.send(TMessage::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Out::Close) | None => {
+                        let _ = sink.send(TMessage::Close(None)).await;
                         break;
                     }
-                }
-                Out::Close => {
-                    let _ = sink.send(TMessage::Close(None)).await;
-                    break;
+                },
+                _ = tick.tick() => {
+                    if sink.send(TMessage::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
     });
     let reader = tokio::spawn(async move {
-        while let Some(Ok(msg)) = stream.next().await {
+        // Anything at all (a frame, a pong) proves the other side is alive.
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(dead_after, stream.next()).await {
             match msg {
                 TMessage::Text(t) => {
                     if in_tx.send(t.to_string()).is_err() {

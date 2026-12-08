@@ -753,7 +753,7 @@
     document.getElementById('split-head').innerHTML = `
       <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${busy ? '<span class="live-braille" style="color:var(--primary);">⠋</span>' : '◫'} <b>${esc(s.name)}</b> <span class="muted">${esc(DRIVER_LABEL[s.driver] || s.driver)} · ${esc(String(s.status).replace(/_/g, ' '))}</span></span>
       <span class="row" style="gap:4px; flex-shrink:0;">
-        ${busy ? `<button class="act" onclick="api('/api/sessions/${s.id}/stop', {method:'POST'})" title="Stop this chat">■ STOP</button>` : ''}
+        ${busy ? `<button class="act" onclick="stopSession('${s.id}')" title="Stop this chat">■ STOP</button>` : ''}
         <button class="act" onclick="swapSplit()" title="Make this the main chat">⇄ SWAP</button>
         <button class="act" onclick="closeSplit()" title="Close split view">×</button>
       </span>`;

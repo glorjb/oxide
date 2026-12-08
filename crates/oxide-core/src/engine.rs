@@ -185,6 +185,18 @@ impl OxideEngine {
         }
     }
 
+    /// The server's root for chats that have no project: `<home>/work`.
+    pub fn work_root(&self) -> std::path::PathBuf {
+        self.oxide_home.parent().unwrap_or(&self.oxide_home).join("work")
+    }
+
+    /// An empty folder of its own for a chat on the server.
+    fn work_folder(&self, name: &str, id: Uuid) -> OxideResult<String> {
+        let dir = self.work_root().join(format!("{}-{}", sanitize_branch(name), &id.to_string()[..8]));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir.display().to_string())
+    }
+
     /// Re-broadcasts an event that happened on the other machine (live replies of PC chats).
     pub fn emit_external(&self, event: OxideEvent) {
         self.emit(event);
@@ -217,6 +229,12 @@ impl OxideEngine {
             }
             None => (remote, true),
         };
+        let mut session = session;
+        if self.role() == MachineRole::Server && self.is_local_home(&session) && session.repo_path.trim().is_empty() {
+            // Handed over with no folder: the machine that runs a chat picks its folder.
+            session.repo_path = self.work_folder(&session.name, session.id)?;
+            session.updated_at = Utc::now();
+        }
         sessions.insert(session.id, session.clone());
         drop(sessions);
         self.store.save_session(&session)?;
@@ -267,18 +285,14 @@ impl OxideEngine {
         };
         let next = match sess.parked_location.take() {
             Some(loc) => loc,
-            None if to == ChatHome::Server => {
-                let base = self.oxide_home.parent().unwrap_or(&self.oxide_home).join("work");
-                let dir = base.join(format!("{}-{}", sanitize_branch(&sess.name), &id.to_string()[..8]));
-                std::fs::create_dir_all(&dir)?;
-                ChatLocation {
-                    repo_path: dir.display().to_string(),
-                    worktree_path: None,
-                    branch: String::new(),
-                    cli_session_id: None,
-                }
-            }
-            // Never ran on the PC: the PC falls back to its home folder (see `send_prompt`).
+            None if to == ChatHome::Server && self.role() == MachineRole::Server => ChatLocation {
+                repo_path: self.work_folder(&sess.name, id)?,
+                worktree_path: None,
+                branch: String::new(),
+                cli_session_id: None,
+            },
+            // The machine that runs the chat picks its folder: the server when it takes the chat
+            // in (`apply_synced`), the PC falls back to its home folder (see `send_prompt`).
             None => ChatLocation { repo_path: String::new(), worktree_path: None, branch: String::new(), cli_session_id: None },
         };
         sess.repo_path = next.repo_path;
@@ -682,6 +696,11 @@ impl OxideEngine {
                 Some((id, _)) => {
                     let mut sessions = self.sessions.write().await;
                     let Some(sess) = sessions.get_mut(id) else { continue };
+                    if sess.home.is_some_and(|h| h != self.role_home()) {
+                        // Re-reading rewrites history, which only the machine running the chat does.
+                        report.unchanged += 1;
+                        continue;
+                    }
                     let fresh = crate::import::to_session(&chat);
                     let kept_from = sess.source.as_ref().map_or(0, |s| s.entries);
                     let mut timeline = fresh.timeline;
@@ -3067,6 +3086,27 @@ mod tests {
         assert_eq!(back.repo_path, pc_repo);
         assert_eq!(back.home, Some(ChatHome::Pc));
         assert_eq!(back.parked_location.as_ref().map(|l| l.repo_path.clone()), Some(moved.repo_path.clone()));
+    }
+
+    #[tokio::test]
+    async fn moving_a_chat_away_leaves_the_folder_to_the_receiving_machine() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&pc, &root).await;
+        let moved = pc.move_home(s.id, ChatHome::Server).await.expect("to server");
+        assert_eq!(moved.repo_path, "", "a PC path means nothing on the server");
+        assert!(!root.join("work").exists(), "the PC made no server folder");
+        assert_eq!(moved.parked_location.as_ref().map(|l| l.repo_path.clone()), Some(s.repo_path.clone()));
+    }
+
+    #[tokio::test]
+    async fn server_gives_a_chat_handed_to_it_a_work_folder() {
+        let (server, root) = sync_engine(MachineRole::Server);
+        let (pc, pc_root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&pc, &pc_root).await;
+        let moved = pc.move_home(s.id, ChatHome::Server).await.expect("to server");
+        let got = server.apply_synced(moved).await.expect("apply").expect("new");
+        assert!(got.repo_path.starts_with(&root.join("work").display().to_string()), "{}", got.repo_path);
+        assert!(std::path::Path::new(&got.repo_path).is_dir());
     }
 
     #[tokio::test]

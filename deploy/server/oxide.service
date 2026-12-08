@@ -11,6 +11,9 @@ WorkingDirectory=/home/oxide
 Environment=OXIDE_ROLE=server OXIDE_HOME=/home/oxide/.oxide OXIDE_UI_DIR=/home/oxide/oxide/ui
 # The CLI agents (claude, codex) live in /usr/bin and ~/.local/bin.
 Environment=PATH=/home/oxide/.local/bin:/home/oxide/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# At boot, wait (up to 60 s) for Tailscale to have an address; OXIDE also retries on its own.
+# ($$ is a literal $ to systemd.)
+ExecStartPre=/bin/sh -c 'for i in $$(seq 60); do tailscale ip -4 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 0'
 ExecStart=/home/oxide/oxide/target/release/oxide-daemon
 Restart=on-failure
 RestartSec=5
