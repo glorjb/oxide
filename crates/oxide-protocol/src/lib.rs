@@ -405,6 +405,7 @@ pub enum VoiceBackendKind {
     LocalWhisper,
     LocalKokoro,
     OsNative,
+    GeminiCloud,
     GroqCloud,
     OpenAiCloud,
     ElevenLabsCloud,

@@ -302,7 +302,7 @@
   <script src="/vendor/xterm/addon-fit.js"></script>
 </head>
 <body>
-<div id="app" data-theme="carbon">
+<div id="app" data-theme="swiss_dark">
   <canvas id="bg-canvas"></canvas>
 
   <!-- THEME-INTEGRATED FRAMELESS WINDOW HEADER -->
@@ -326,10 +326,11 @@
       <button class="pill pill-danger pro-only" id="pc-kill-btn" onclick="haltPcControl()" title="Global PC Control Emergency Kill Switch">■ HALT PC</button>
 
       <select id="theme-select" onchange="setTheme(this.value)" class="pill">
+        <option value="swiss_dark">DARK SWISS</option>
+        <option value="swiss">SWISS LIGHT</option>
         <option value="carbon">CARBON</option>
         <option value="dither">1-BIT DITHER</option>
         <option value="ascii">ASCII // TUI</option>
-        <option value="swiss">SWISS</option>
         <option value="crt">PHOSPHOR CRT</option>
         <option value="blueprint">BLUEPRINT</option>
       </select>
@@ -558,8 +559,16 @@
         { name: 'Monolith', dot: '#e5e5e5', v: { '--bg':'#060606','--content':'#060606','--sidebar':'#060606','--card':'#0e0e0e','--border':'#363636','--fg':'#e5e5e5','--muted':'#888888','--primary':'#e5e5e5','--primary-fg':'#060606' } }
       ]
     },
+    swiss_dark: {
+      name: 'DARK SWISS', desc: 'Matte industrial charcoal + Braun/TE precision accents',
+      schemes: [
+        { name: 'Signal Orange', dot: '#ff4f00', v: { '--bg':'#141413','--content':'#181816','--sidebar':'#121211','--card':'#1e1d1b','--border':'#302e2a','--fg':'#f2f0ea','--muted':'#8e8a80','--primary':'#ff4f00','--primary-fg':'#ffffff' } },
+        { name: 'Klein Blue',    dot: '#3b82f6', v: { '--bg':'#121418','--content':'#16191f','--sidebar':'#101216','--card':'#1c2028','--border':'#2d3340','--fg':'#eff2f7','--muted':'#848d9e','--primary':'#3b82f6','--primary-fg':'#ffffff' } },
+        { name: 'Braun Olive',   dot: '#84cc16', v: { '--bg':'#141512','--content':'#181915','--sidebar':'#121310','--card':'#1f201b','--border':'#31332a','--fg':'#f1f2ec','--muted':'#8b8e80','--primary':'#84cc16','--primary-fg':'#111408' } }
+      ]
+    },
     swiss: {
-      name: 'SWISS', desc: 'Industrial matte paper + registration ticks',
+      name: 'SWISS LIGHT', desc: 'Industrial matte paper + registration ticks',
       schemes: [
         { name: 'Signal Orange', dot: '#ff4f00', v: { '--bg':'#f1f0eb','--content':'#f7f6f2','--sidebar':'#e9e7e0','--card':'#ffffff','--border':'#cbc8be','--fg':'#141413','--muted':'#68655e','--primary':'#ff4f00','--primary-fg':'#ffffff' } },
         { name: 'Klein Blue',    dot: '#0047ff', v: { '--bg':'#f0f2f5','--content':'#f7f8fa','--sidebar':'#e6e9ef','--card':'#ffffff','--border':'#c5ccd8','--fg':'#10131a','--muted':'#5c6578','--primary':'#0047ff','--primary-fg':'#ffffff' } },
@@ -587,9 +596,10 @@
   const BACKDROP_MODES = ['auto', 'dots', 'dither', 'ascii', 'topo', 'oscilloscope', 'radar', 'starfield', 'off'];
   const savedPrefs = (() => { try { return JSON.parse(localStorage.getItem('oxide_prefs') || '{}'); } catch { return {}; } })();
   let state = {
-    theme: savedPrefs.theme || 'carbon',
-    schemes: Object.assign({ carbon: 0, dither: 0, ascii: 0, swiss: 0, crt: 0, blueprint: 0 }, savedPrefs.schemes || {}),
+    theme: savedPrefs.theme || 'swiss_dark',
+    schemes: Object.assign({ swiss_dark: 0, swiss: 0, carbon: 0, dither: 0, ascii: 0, crt: 0, blueprint: 0 }, savedPrefs.schemes || {}),
     backdropMode: savedPrefs.backdropMode || 'auto',
+    usageStyle: savedPrefs.usageStyle || 'lines',
     sessions: [],
     workspaces: [],
     activeWorkspacePath: null,
@@ -790,6 +800,22 @@
 
   async function createNewSession() {
     const targetRepo = state.activeWorkspacePath || state.fsDir || '.';
+    const norm = p => String(p || '.').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const existingEmpty = state.sessions.find(s =>
+      !s.archived &&
+      !s.timeline_lazy &&
+      (!s.timeline || s.timeline.length === 0) &&
+      norm(s.repo_path) === norm(targetRepo)
+    );
+    if (existingEmpty) {
+      state.activeId = existingEmpty.id;
+      state.showArchived = false;
+      if (state.settingsOpen) toggleSettings();
+      renderAll();
+      document.getElementById('prompt-input').focus();
+      toast('Already in an empty chat');
+      return;
+    }
     const sess = await api('/api/sessions', {
       method: 'POST',
       body: JSON.stringify({
@@ -1387,7 +1413,8 @@
         groupBy: state.groupBy,
         collapsedGroups: state.collapsedGroups,
         leftCollapsed: state.leftCollapsed,
-        rightCollapsed: state.rightCollapsed
+        rightCollapsed: state.rightCollapsed,
+        usageStyle: state.usageStyle
       }));
     } catch {}
   }
@@ -1932,17 +1959,58 @@
     }
   }
 
+  function toggleUsageStyle(ev) {
+    ev?.stopPropagation();
+    state.usageStyle = state.usageStyle === 'circles' ? 'lines' : 'circles';
+    persistPrefs();
+    renderUsageDock();
+  }
+
+  function circleHtml(q, w) {
+    const p = w?.percent_remaining;
+    const pct = p == null ? 100 : Math.max(0, Math.min(100, p));
+    const r = 14, c = 2 * Math.PI * r;
+    const off = c * (1 - pct / 100);
+    const col = pctColor(p);
+    const shortName = q.driver === 'claude_cli' ? 'CLD' : q.driver === 'codex_cli' ? 'CDX' : q.driver === 'gemini_cli' ? 'GEM' : driverLabel(q.driver).slice(0, 3);
+    return `<span style="display:flex; flex-direction:column; align-items:center; gap:3px; min-width:0;" title="${esc(q.provider)}: ${p == null ? '% unknown' : Math.round(p) + '% left'}">
+      <svg width="36" height="36" viewBox="0 0 36 36" style="display:block;">
+        <circle cx="18" cy="18" r="${r}" fill="none" stroke="var(--border)" stroke-width="3"></circle>
+        <circle cx="18" cy="18" r="${r}" fill="none" stroke="${col}" stroke-width="3" stroke-linecap="round"
+          stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"
+          transform="rotate(-90 18 18)" style="transition:stroke-dashoffset 320ms var(--ease); opacity:${p == null ? 0.45 : 1};"></circle>
+        <text x="18" y="21" text-anchor="middle" fill="var(--fg)" font-size="8.5" font-weight="700" font-family="var(--font-mono)">${esc(shortName)}</text>
+      </svg>
+      <span class="muted" style="font-size:9.5px; white-space:nowrap;">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : '—'}</span>
+    </span>`;
+  }
+
   function renderUsageDock() {
     const dock = document.getElementById('usage-dock');
     if (!dock) return;
     const subs = state.quotas.filter(q => SUBSCRIPTION_DRIVERS.includes(q.driver) && q.connected);
-    dock.innerHTML = `<span class="muted" style="letter-spacing:.1em;">USAGE ▸</span>` + (subs.map(q => {
-      const w = tightestWindow(q);
-      return `<span style="display:grid; grid-template-columns: 70px 1fr auto; gap:6px; align-items:center;">
-        <span>${esc(driverLabel(q.driver))}</span>${barHtml(w)}
-        <span class="muted">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : '—'}</span>
-      </span>`;
-    }).join('') || '<span class="muted">No subscription CLIs found</span>');
+    const isCircles = state.usageStyle === 'circles';
+    const header = `<span style="display:flex; justify-content:space-between; align-items:center; width:100%;">
+      <span class="muted" style="letter-spacing:.1em;">USAGE ▸</span>
+      <span class="act" style="padding:1px 5px; font-size:10px;" onclick="toggleUsageStyle(event)" title="Switch between 3 circles and 3 lines">${isCircles ? '═══' : '○○○'}</span>
+    </span>`;
+    if (!subs.length) {
+      dock.innerHTML = header + '<span class="muted">No subscription CLIs found</span>';
+      return;
+    }
+    if (isCircles) {
+      dock.innerHTML = header + `<span style="display:grid; grid-template-columns:repeat(${Math.min(3, subs.length)}, 1fr); gap:6px; padding-top:4px;">`
+        + subs.slice(0, 3).map(q => circleHtml(q, tightestWindow(q))).join('')
+        + `</span>`;
+    } else {
+      dock.innerHTML = header + subs.slice(0, 3).map(q => {
+        const w = tightestWindow(q);
+        return `<span style="display:grid; grid-template-columns: 70px 1fr auto; gap:6px; align-items:center;">
+          <span>${esc(driverLabel(q.driver))}</span>${barHtml(w)}
+          <span class="muted">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : '—'}</span>
+        </span>`;
+      }).join('');
+    }
   }
 
   function renderUsagePopover() {
@@ -1993,12 +2061,25 @@
   }
   addEventListener('click', e => { if (state.usageOpen && !e.target.closest('#usage-popover')) closeUsagePopover(); });
 
-  // Live countdowns without re-rendering anything else.
+  // Live countdowns synced with backend quotas: ticks every second, re-fetches immediately on expiry or window focus.
+  let lastQuotaSync = 0;
   setInterval(() => {
-    document.querySelectorAll('.cd[data-at]').forEach(el => { el.textContent = fmtCountdown(el.dataset.at); });
+    const now = Date.now();
+    let needsRefresh = false;
+    document.querySelectorAll('.cd[data-at]').forEach(el => {
+      const targetMs = new Date(el.dataset.at).getTime();
+      if (!Number.isNaN(targetMs) && targetMs <= now) needsRefresh = true;
+      el.textContent = fmtCountdown(el.dataset.at);
+    });
+    if (needsRefresh && now - lastQuotaSync > 5000) {
+      lastQuotaSync = now;
+      refreshQuotas();
+    }
   }, 1000);
-  // Re-read usage once a minute (cheap: the daemon only parses newly appended log bytes).
-  setInterval(() => { if (!document.hidden) refreshQuotas(); }, 60000);
+  // Re-read usage once a minute and whenever the app regains focus so timers never drift.
+  setInterval(() => { if (!document.hidden) { lastQuotaSync = Date.now(); refreshQuotas(); } }, 60000);
+  addEventListener('focus', () => { if (Date.now() - lastQuotaSync > 10000) { lastQuotaSync = Date.now(); refreshQuotas(); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - lastQuotaSync > 10000) { lastQuotaSync = Date.now(); refreshQuotas(); } });
 
   async function pickProjectFolder() {
     try {
@@ -2937,7 +3018,7 @@
         <div class="box surface" style="padding:14px; display:flex; flex-direction:column; gap:10px;">
           <label>STT Backend
             <select id="stt-backend" style="width:100%; padding:6px; margin-top:4px;">
-              ${['local_whisper','groq_cloud','open_ai_cloud','custom_open_ai_compatible'].map(k => `<option value="${k}" ${v.stt_backend === k ? 'selected' : ''}>${k.toUpperCase()}</option>`).join('')}
+              ${['local_whisper','gemini_cloud','groq_cloud','open_ai_cloud','custom_open_ai_compatible'].map(k => `<option value="${k}" ${v.stt_backend === k ? 'selected' : ''}>${k.toUpperCase()}</option>`).join('')}
             </select>
           </label>
           <label>STT Model <input id="stt-model" value="${esc(v.stt_model)}" style="width:100%; padding:6px; margin-top:4px;" /></label>
@@ -2945,7 +3026,7 @@
           <hr style="border:none; border-top:1px var(--border-style) var(--border);" />
           <label>TTS Backend
             <select id="tts-backend" style="width:100%; padding:6px; margin-top:4px;">
-              ${['os_native','local_kokoro','open_ai_cloud','eleven_labs_cloud','custom_open_ai_compatible'].map(k => `<option value="${k}" ${v.tts_backend === k ? 'selected' : ''}>${k.toUpperCase()}</option>`).join('')}
+              ${['os_native','local_kokoro','gemini_cloud','open_ai_cloud','eleven_labs_cloud','custom_open_ai_compatible'].map(k => `<option value="${k}" ${v.tts_backend === k ? 'selected' : ''}>${k.toUpperCase()}</option>`).join('')}
             </select>
           </label>
           <label>TTS Voice <input id="tts-voice" value="${esc(v.tts_voice)}" style="width:100%; padding:6px; margin-top:4px;" /></label>
