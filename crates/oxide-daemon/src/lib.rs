@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 pub mod auth;
 pub mod mcp;
+pub mod peer;
 pub mod remote;
 pub mod term;
 pub use auth::AuthConfig;
@@ -35,6 +36,7 @@ pub struct AppState {
     pub ui_dir: PathBuf,
     pub terms: Arc<term::TermManager>,
     pub remote: Arc<remote::RemoteHub>,
+    pub peer: Arc<peer::PeerHub>,
 }
 
 struct ApiError(OxideError);
@@ -182,6 +184,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/devices/{id}", axum::routing::delete(revoke_device))
         .route("/remote", get(remote_status).put(update_remote))
         .route("/sync/events", get(sync_events))
+        .route("/peer/ws", get(peer::ws))
+        .route("/peer/status", get(peer::get_status))
+        .route("/peer/link", axum::routing::put(peer::put_link).delete(peer::delete_link))
         .route("/outbox", post(outbox_send));
 
     Router::new()
@@ -271,7 +276,10 @@ pub async fn spawn_daemon_with_role(
         ui_dir,
         terms: Arc::default(),
         remote: Arc::clone(&remote),
+        peer: Arc::new(peer::PeerHub::default()),
     };
+    // The PC keeps its chats in sync with its server, when one is set up.
+    peer::spawn_client(state.clone());
     // Remote access stays as the user left it (off unless they turned it on).
     let cfg = remote.config();
     if cfg.mode != remote::RemoteMode::Off {
@@ -1484,6 +1492,209 @@ mod tests {
         dir
     }
 
+    // ===== Chat sync between a PC and the always-on server (peer link) =====
+
+    struct Node {
+        home: PathBuf,
+        state: AppState,
+        local: String,
+        remote: String,
+        remote_task: tokio::task::JoinHandle<()>,
+        remote_addr: SocketAddr,
+    }
+
+    async fn serve_on(addr: &str, app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let l = tokio::net::TcpListener::bind(addr).await.expect("bind");
+        let a = l.local_addr().expect("addr");
+        (a, tokio::spawn(async move { let _ = axum::serve(l, app).await; }))
+    }
+
+    async fn spawn_node(role: oxide_protocol::MachineRole) -> Node {
+        let home = test_home().join(".oxide");
+        std::fs::create_dir_all(&home).expect("home");
+        let hub = Arc::new(remote::RemoteHub::in_memory(&home));
+        let auth = AuthConfig::new(TEST_TOKEN).with_devices(Arc::clone(&hub.devices));
+        let engine = OxideEngine::new(OxideStore::open_in_memory().expect("store"), Some(home.clone())).expect("engine");
+        engine.set_role(role);
+        let state = AppState {
+            engine,
+            started_at: Instant::now(),
+            auth: auth.clone(),
+            ui_dir: PathBuf::from("ui"),
+            terms: Arc::default(),
+            remote: hub,
+            peer: Arc::new(peer::PeerHub::default()),
+        };
+        let (l, _) = serve_on("127.0.0.1:0", build_router(state.clone())).await;
+        let (r, remote_task) =
+            serve_on("127.0.0.1:0", build_router(AppState { auth: auth.for_remote(), ..state.clone() })).await;
+        Node { home, state, local: format!("http://{l}"), remote: format!("http://{r}"), remote_task, remote_addr: r }
+    }
+
+    async fn eventually<F, Fut>(secs: u64, mut f: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let end = Instant::now() + std::time::Duration::from_secs(secs);
+        while Instant::now() < end {
+            if f().await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    async fn peer_status(node: &Node) -> serde_json::Value {
+        reqwest::Client::new().get(format!("{}/api/peer/status", node.local)).bearer_auth(TEST_TOKEN)
+            .send().await.unwrap().json().await.unwrap()
+    }
+
+    /// A server and a PC, the PC linked to the server with a `peer` pairing.
+    async fn spawn_pair() -> (Node, Node) {
+        let server = spawn_node(oxide_protocol::MachineRole::Server).await;
+        let pc = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        let c = reqwest::Client::new();
+        let offer: serde_json::Value = c.post(format!("{}/api/devices/pair", server.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "scope": "peer" })).send().await.unwrap().json().await.unwrap();
+        let code = offer["code"].as_str().expect("code").to_string();
+        let r = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": server.remote, "code": code })).send().await.unwrap();
+        assert!(r.status().is_success(), "link: {}", r.text().await.unwrap_or_default());
+        assert!(eventually(5, || async { peer_status(&pc).await["connected"] == true }).await, "PC never connected");
+        (server, pc)
+    }
+
+    async fn mock_chat(node: &Node, name: &str) -> oxide_protocol::Session {
+        node.state.engine.create_session(oxide_protocol::CreateSessionRequest {
+            name: Some(name.into()),
+            repo_path: std::env::temp_dir().display().to_string(),
+            driver: DriverKind::Mock,
+            model: None,
+            autonomy: None,
+            isolate_worktree: Some(false),
+        }).await.expect("create")
+    }
+
+    #[tokio::test]
+    async fn peer_scope_reaches_only_peer_ws() {
+        let (server, _pc) = spawn_pair().await;
+        let devices = server.state.remote.devices.list();
+        assert!(devices.iter().any(|d| d.scope == auth::Scope::Peer));
+        let c = reqwest::Client::new();
+        // A peer token works for the link but nothing else.
+        let (_, peer_token) = server.state.remote.devices.add("Test PC", "oxide-pc", auth::Scope::Peer);
+        let r = c.get(format!("{}/api/sessions", server.remote)).bearer_auth(&peer_token).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // A phone (chat) token cannot open the link.
+        let (_, chat_token) = server.state.remote.devices.add("Phone", "android", auth::Scope::Chat);
+        let r = c.get(format!("{}/api/peer/ws?token={chat_token}", server.remote)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // ...but may read whether the PC is online.
+        let r = c.get(format!("{}/api/peer/status", server.remote)).bearer_auth(&chat_token).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn pc_chat_appears_on_server_and_back() {
+        let (server, pc) = spawn_pair().await;
+        let s = mock_chat(&pc, "made on pc").await;
+        assert!(eventually(3, || async { server.state.engine.get_session(s.id).await.is_ok() }).await);
+        let on_server = server.state.engine.get_session(s.id).await.unwrap();
+        assert_eq!(on_server.home, Some(oxide_protocol::ChatHome::Pc));
+        server.state.engine.toggle_pin(s.id).await.expect("pin on server");
+        assert!(eventually(3, || async { pc.state.engine.get_session(s.id).await.map(|x| x.pinned).unwrap_or(false) }).await);
+        let t = mock_chat(&server, "made on server").await;
+        assert!(eventually(3, || async { pc.state.engine.get_session(t.id).await.is_ok() }).await);
+        assert_eq!(pc.state.engine.get_session(t.id).await.unwrap().home, Some(oxide_protocol::ChatHome::Server));
+    }
+
+    #[tokio::test]
+    async fn delete_propagates_both_ways() {
+        let (server, pc) = spawn_pair().await;
+        let a = mock_chat(&pc, "a").await;
+        let b = mock_chat(&server, "b").await;
+        assert!(eventually(3, || async {
+            server.state.engine.get_session(a.id).await.is_ok() && pc.state.engine.get_session(b.id).await.is_ok()
+        }).await);
+        pc.state.engine.delete_session(a.id).await.unwrap();
+        server.state.engine.delete_session(b.id).await.unwrap();
+        assert!(eventually(3, || async {
+            server.state.engine.get_session(a.id).await.is_err() && pc.state.engine.get_session(b.id).await.is_err()
+        }).await);
+    }
+
+    #[tokio::test]
+    async fn peer_reconnect_after_server_restart_converges() {
+        let (server, pc) = spawn_pair().await;
+        server.remote_task.abort();
+        server.state.peer.disconnect();
+        assert!(eventually(3, || async { peer_status(&pc).await["connected"] == false }).await);
+        let a = mock_chat(&pc, "offline 1").await;
+        let b = mock_chat(&pc, "offline 2").await;
+        let _again = serve_on(&server.remote_addr.to_string(),
+            build_router(AppState { auth: server.state.auth.for_remote(), ..server.state.clone() })).await;
+        assert!(eventually(15, || async {
+            server.state.engine.get_session(a.id).await.is_ok() && server.state.engine.get_session(b.id).await.is_ok()
+        }).await, "server never caught up");
+        let ids: Vec<Uuid> = server.state.engine.list_sessions().await.iter().map(|s| s.id).collect();
+        assert_eq!(ids.iter().filter(|id| **id == a.id).count(), 1);
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn peer_link_over_tls_with_pinned_fingerprint() {
+        let server = spawn_node(oxide_protocol::MachineRole::Server).await;
+        let pc = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        let remote_auth = server.state.auth.for_remote();
+        let tls_addr = server.state.remote
+            .serve_tls_for_test(&remote_auth, AppState { auth: remote_auth.clone(), ..server.state.clone() })
+            .await.expect("tls");
+        let fp = auth::sha256_hex(&std::fs::read(server.home.join("remote").join("cert.der")).expect("cert"));
+        let c = reqwest::Client::new();
+        let pair = |scope: &'static str| {
+            let c = c.clone();
+            let local = server.local.clone();
+            async move {
+                let offer: serde_json::Value = c.post(format!("{local}/api/devices/pair")).bearer_auth(TEST_TOKEN)
+                    .json(&serde_json::json!({ "scope": scope })).send().await.unwrap().json().await.unwrap();
+                offer["code"].as_str().expect("code").to_string()
+            }
+        };
+        let url = format!("https://{tls_addr}");
+        // A wrong pin is refused.
+        let bad = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": url, "code": pair("peer").await, "fingerprint": "00".repeat(32) }))
+            .send().await.unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        // A phone code is refused with a clear message.
+        let phone = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": url, "code": pair("chat").await, "fingerprint": fp }))
+            .send().await.unwrap();
+        assert_eq!(phone.status(), StatusCode::BAD_REQUEST);
+        assert!(phone.text().await.unwrap().contains("--scope peer"));
+        // The right pin links and syncs.
+        let ok = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": url, "code": pair("peer").await, "fingerprint": fp }))
+            .send().await.unwrap();
+        assert!(ok.status().is_success(), "{}", ok.text().await.unwrap_or_default());
+        assert!(eventually(5, || async { peer_status(&pc).await["connected"] == true }).await);
+        let s = mock_chat(&pc, "over tls").await;
+        assert!(eventually(3, || async { server.state.engine.get_session(s.id).await.is_ok() }).await);
+    }
+
+    #[tokio::test]
+    async fn oversized_session_is_skipped_not_fatal() {
+        let (server, pc) = spawn_pair().await;
+        pc.state.peer.set_max_session_bytes(4_000);
+        let big = mock_chat(&pc, &"x".repeat(5_000)).await;
+        let small = mock_chat(&pc, "small").await;
+        assert!(eventually(3, || async { server.state.engine.get_session(small.id).await.is_ok() }).await);
+        assert!(server.state.engine.get_session(big.id).await.is_err());
+        assert_eq!(peer_status(&pc).await["connected"], true);
+    }
+
     async fn spawn_test_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let store = OxideStore::open_in_memory().expect("in-memory store");
         let engine = OxideEngine::new(store, None).expect("engine");
@@ -1494,6 +1705,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
+            peer: Arc::new(peer::PeerHub::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1581,6 +1793,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1715,6 +1928,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::clone(&hub),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let serve = |app: Router| async move {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1817,6 +2031,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::clone(&hub),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let serve = |app: Router| async move {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1910,6 +2125,7 @@ mod tests {
             ui_dir,
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");

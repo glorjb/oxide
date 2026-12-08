@@ -1,0 +1,633 @@
+//! Chat sync between the user's PC and their always-on server (the "peer link").
+//!
+//! The PC opens one WebSocket to the server's [`crate::auth::PEER_WS`] with a `peer` device
+//! token and keeps it open, reconnecting with backoff. The server never connects to the PC.
+//! Over it both sides exchange whole chats (`Session` frames) and deletions (`Tombstone`);
+//! [`oxide_core::sync::merge_sessions`] reconciles two copies.
+//!
+//! On every (re)connect each side sends a `Hello` with a digest per chat; each answers with
+//! `Want` for the chats whose digest differs or that it lacks. After that, every chat write
+//! is pushed within ~300 ms, skipped when the other side already has that exact version.
+//!
+//! Design: `docs/superpowers/specs/2026-12-08-server-chat-sync-design.md`.
+
+use crate::AppState;
+use axum::{
+    extract::{
+        Extension, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
+use oxide_core::storage::StoreChange;
+use oxide_protocol::{MachineRole, Session};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// Chats bigger than this (as JSON) are not synced; a warning is logged instead.
+pub const DEFAULT_MAX_SESSION_BYTES: usize = 32 * 1024 * 1024;
+const CONFIG_KEY: &str = "peer_link";
+const TOKEN_KEY: &str = "peer_token";
+const DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// One message on the peer link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum PeerFrame {
+    Hello { manifest: Vec<ManifestItem>, tombstones: Vec<(Uuid, DateTime<Utc>)> },
+    Want { ids: Vec<Uuid> },
+    Session { session: Box<Session> },
+    Tombstone { id: Uuid, deleted_at: DateTime<Utc> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestItem {
+    pub id: Uuid,
+    pub digest: String,
+}
+
+/// Where the PC finds its server (stored on the PC; the token is kept separately as a secret).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeerLinkConfig {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+enum Out {
+    Frame(String),
+    Close,
+}
+
+#[derive(Default)]
+struct Inner {
+    connected: bool,
+    last_sync_at: Option<DateTime<Utc>>,
+    error: Option<String>,
+    link: Option<(u64, mpsc::UnboundedSender<Out>)>,
+    next_conn: u64,
+    /// The version of each chat the other side is known to have (hex digest).
+    known: HashMap<Uuid, String>,
+    client: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Peer-link state shared by the HTTP handlers and the link tasks.
+pub struct PeerHub {
+    inner: Mutex<Inner>,
+    max_bytes: AtomicUsize,
+}
+
+impl Default for PeerHub {
+    fn default() -> Self {
+        Self { inner: Mutex::default(), max_bytes: AtomicUsize::new(DEFAULT_MAX_SESSION_BYTES) }
+    }
+}
+
+fn lock(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl PeerHub {
+    pub fn set_max_session_bytes(&self, n: usize) {
+        self.max_bytes.store(n, Ordering::SeqCst);
+    }
+
+    /// Closes the current link, if any (the PC reconnects by itself).
+    pub fn disconnect(&self) {
+        if let Some((_, tx)) = lock(&self.inner).link.take() {
+            let _ = tx.send(Out::Close);
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        lock(&self.inner).connected
+    }
+
+    fn attach(&self, tx: mpsc::UnboundedSender<Out>) -> u64 {
+        let mut g = lock(&self.inner);
+        if let Some((_, old)) = g.link.take() {
+            let _ = old.send(Out::Close);
+        }
+        g.next_conn += 1;
+        let id = g.next_conn;
+        g.link = Some((id, tx));
+        g.connected = true;
+        g.error = None;
+        g.known.clear();
+        id
+    }
+
+    fn detach(&self, id: u64) {
+        let mut g = lock(&self.inner);
+        if g.link.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            g.link = None;
+            g.connected = false;
+        }
+    }
+
+    fn set_error(&self, e: impl Into<String>) {
+        let mut g = lock(&self.inner);
+        g.error = Some(e.into());
+        g.connected = false;
+    }
+
+    fn synced_now(&self) {
+        lock(&self.inner).last_sync_at = Some(Utc::now());
+    }
+
+    fn knows(&self, id: Uuid, digest: &str) -> bool {
+        lock(&self.inner).known.get(&id).is_some_and(|d| d == digest)
+    }
+
+    fn remember(&self, id: Uuid, digest: String) {
+        lock(&self.inner).known.insert(id, digest);
+    }
+
+    fn forget(&self, id: Uuid) {
+        lock(&self.inner).known.remove(&id);
+    }
+
+    fn stop_client(&self) {
+        if let Some(h) = lock(&self.inner).client.take() {
+            h.abort();
+        }
+        self.disconnect();
+        let mut g = lock(&self.inner);
+        g.connected = false;
+        g.error = None;
+    }
+}
+
+/* ===== The sync protocol (both sides) ===== */
+
+/// The chat as sent to the other machine: always with an explicit home.
+fn outbound(st: &AppState, mut s: Session) -> Session {
+    if s.home.is_none() {
+        s.home = Some(st.engine.role_home());
+    }
+    s
+}
+
+fn digest_hex(s: &Session) -> String {
+    oxide_core::sync::session_digest(s).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn send(tx: &mpsc::UnboundedSender<Out>, frame: &PeerFrame) {
+    if let Ok(json) = serde_json::to_string(frame) {
+        let _ = tx.send(Out::Frame(json));
+    }
+}
+
+/// Sends one chat unless the other side already has this exact version or it is too big.
+async fn send_session(st: &AppState, tx: &mpsc::UnboundedSender<Out>, id: Uuid) {
+    let Ok(s) = st.engine.get_session(id).await else { return };
+    let s = outbound(st, s);
+    let digest = digest_hex(&s);
+    if st.peer.knows(id, &digest) {
+        return;
+    }
+    let frame = PeerFrame::Session { session: Box::new(s) };
+    let Ok(json) = serde_json::to_string(&frame) else { return };
+    let max = st.peer.max_bytes.load(Ordering::SeqCst);
+    if json.len() > max {
+        tracing::warn!("chat {id} not synced: {} bytes is over the {max}-byte limit", json.len());
+        return;
+    }
+    st.peer.remember(id, digest);
+    let _ = tx.send(Out::Frame(json));
+}
+
+/// Pushes local chat writes and deletions to the other side, batched per chat.
+async fn forward_changes(st: AppState, tx: mpsc::UnboundedSender<Out>, mut changes: tokio::sync::broadcast::Receiver<StoreChange>) {
+    let mut pending: HashSet<Uuid> = HashSet::new();
+    let mut tick = tokio::time::interval(DEBOUNCE);
+    loop {
+        tokio::select! {
+            change = changes.recv() => match change {
+                Ok(StoreChange::Saved(id)) => { pending.insert(id); }
+                Ok(StoreChange::Deleted(id)) => {
+                    pending.remove(&id);
+                    st.peer.forget(id);
+                    let deleted_at = st.engine.tombstones().ok()
+                        .and_then(|t| t.into_iter().find(|(t_id, _)| *t_id == id).map(|(_, at)| at))
+                        .unwrap_or_else(Utc::now);
+                    send(&tx, &PeerFrame::Tombstone { id, deleted_at });
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    pending.extend(st.engine.list_sessions().await.iter().map(|s| s.id));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            _ = tick.tick() => {
+                for id in pending.drain().collect::<Vec<_>>() {
+                    send_session(&st, &tx, id).await;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: PeerFrame) {
+    match frame {
+        PeerFrame::Hello { manifest, tombstones } => {
+            for (id, at) in tombstones {
+                let _ = st.engine.apply_tombstone(id, at).await;
+            }
+            let mut local: HashMap<Uuid, String> = HashMap::new();
+            for s in st.engine.list_sessions().await {
+                local.insert(s.id, digest_hex(&outbound(st, s)));
+            }
+            let mut want = Vec::new();
+            for item in manifest {
+                if local.get(&item.id) == Some(&item.digest) {
+                    st.peer.remember(item.id, item.digest);
+                } else {
+                    want.push(item.id);
+                }
+            }
+            send(tx, &PeerFrame::Want { ids: want });
+            st.peer.synced_now();
+        }
+        PeerFrame::Want { ids } => {
+            for id in ids {
+                send_session(st, tx, id).await;
+            }
+        }
+        PeerFrame::Session { session } => {
+            let session = *session;
+            st.peer.remember(session.id, digest_hex(&session));
+            if let Err(e) = st.engine.apply_synced(session).await {
+                tracing::warn!("could not apply a synced chat: {e}");
+            }
+            st.peer.synced_now();
+        }
+        PeerFrame::Tombstone { id, deleted_at } => {
+            st.peer.forget(id);
+            let _ = st.engine.apply_tombstone(id, deleted_at).await;
+            st.peer.synced_now();
+        }
+    }
+}
+
+/// Runs the protocol over one connection until it closes. `incoming` yields text frames;
+/// everything to send goes to `tx`.
+async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, tx: mpsc::UnboundedSender<Out>) {
+    let conn = st.peer.attach(tx.clone());
+    st.engine.pin_homes().await;
+    let changes = st.engine.store_changes();
+    let mut manifest = Vec::new();
+    for s in st.engine.list_sessions().await {
+        let s = outbound(&st, s);
+        manifest.push(ManifestItem { id: s.id, digest: digest_hex(&s) });
+    }
+    let tombstones = st.engine.tombstones().unwrap_or_default();
+    send(&tx, &PeerFrame::Hello { manifest, tombstones });
+    let fwd = tokio::spawn(forward_changes(st.clone(), tx.clone(), changes));
+    while let Some(text) = incoming.recv().await {
+        match serde_json::from_str::<PeerFrame>(&text) {
+            Ok(frame) => handle_frame(&st, &tx, frame).await,
+            Err(e) => tracing::warn!("bad peer frame: {e}"),
+        }
+    }
+    fwd.abort();
+    st.peer.detach(conn);
+}
+
+/* ===== Server side ===== */
+
+/// `GET /api/peer/ws`: the PC's sync link (devices paired with the `peer` scope only).
+pub async fn ws(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+    caller: Option<Extension<crate::auth::Caller>>,
+) -> Response {
+    let is_peer = matches!(caller, Some(Extension(crate::auth::Caller::Device { scope: crate::auth::Scope::Peer, .. })));
+    if !is_peer {
+        return (StatusCode::FORBIDDEN, "only a PC paired for chat sync can open this").into_response();
+    }
+    ws.max_message_size(DEFAULT_MAX_SESSION_BYTES + 1024 * 1024)
+        .on_upgrade(move |socket| serve_socket(socket, st))
+}
+
+async fn serve_socket(socket: WebSocket, st: AppState) {
+    let (mut sink, mut stream) = socket.split();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Out>();
+    let writer = tokio::spawn(async move {
+        while let Some(out) = out_rx.recv().await {
+            match out {
+                Out::Frame(text) => {
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Out::Close => {
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            match msg {
+                Message::Text(t) => {
+                    if in_tx.send(t.to_string()).is_err() {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+    let link = tokio::spawn(run_link(st, in_rx, out_tx));
+    finish(writer, reader, link).await;
+}
+
+/// Whichever half ends first, stop the other; the link then sees its input close and
+/// detaches cleanly (so the status flips to "not connected").
+async fn finish(
+    mut writer: tokio::task::JoinHandle<()>,
+    mut reader: tokio::task::JoinHandle<()>,
+    link: tokio::task::JoinHandle<()>,
+) {
+    tokio::select! {
+        _ = &mut writer => {}
+        _ = &mut reader => {}
+    }
+    writer.abort();
+    reader.abort();
+    let _ = link.await;
+}
+
+/* ===== PC side ===== */
+
+fn load_config(st: &AppState) -> Option<PeerLinkConfig> {
+    st.engine.kv_get(CONFIG_KEY).and_then(|v| serde_json::from_value(v).ok()).filter(|c: &PeerLinkConfig| !c.url.is_empty())
+}
+
+/// TLS for the PC's connections to its server: normal web PKI (the Tailscale certificate), or
+/// the server's own certificate when its SHA-256 matches the pinned fingerprint.
+fn tls_config(fingerprint: Option<String>) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let roots = Arc::new(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() });
+    let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider)).build()?;
+    let pin = fingerprint.map(|f| f.replace(':', "").to_ascii_lowercase()).filter(|f| !f.is_empty());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedOrWebPki { inner, pin }))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+#[derive(Debug)]
+struct PinnedOrWebPki {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    pin: Option<String>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedOrWebPki {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp, now) {
+            Ok(v) => Ok(v),
+            Err(e) => match &self.pin {
+                Some(pin) if *pin == crate::auth::sha256_hex(end_entity) => {
+                    Ok(rustls::client::danger::ServerCertVerified::assertion())
+                }
+                _ => Err(e),
+            },
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn http_client(fingerprint: Option<String>) -> anyhow::Result<reqwest::Client> {
+    let tls = tls_config(fingerprint)?;
+    Ok(reqwest::Client::builder()
+        .use_preconfigured_tls((*tls).clone())
+        .timeout(Duration::from_secs(20))
+        .build()?)
+}
+
+/// Starts (or restarts) the PC's link to its server, if one is configured.
+pub fn spawn_client(st: AppState) {
+    st.peer.stop_client();
+    if st.engine.role() != MachineRole::Pc || load_config(&st).is_none() {
+        return;
+    }
+    let task = tokio::spawn(client_loop(st.clone()));
+    lock(&st.peer.inner).client = Some(task);
+}
+
+async fn client_loop(st: AppState) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let (Some(cfg), Some(token)) = (load_config(&st), st.engine.secret_get(TOKEN_KEY)) else { return };
+        match connect_once(&st, &cfg, &token).await {
+            Ok(()) => backoff = Duration::from_secs(1),
+            Err(e) => {
+                tracing::debug!("peer link: {e}");
+                st.peer.set_error(e.to_string());
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// One connection: returns when it closes (Ok) or could not be opened (Err).
+async fn connect_once(st: &AppState, cfg: &PeerLinkConfig, token: &str) -> anyhow::Result<()> {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig};
+    let base = cfg.url.trim_end_matches('/');
+    let ws_url = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}{}", crate::auth::PEER_WS)
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}{}", crate::auth::PEER_WS)
+    } else {
+        anyhow::bail!("server address must start with https:// or http://");
+    };
+    let mut request = ws_url.as_str().into_client_request()?;
+    request.headers_mut().insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+    let uri = request.uri().clone();
+    let host = uri.host().ok_or_else(|| anyhow::anyhow!("no host in {ws_url}"))?.to_string();
+    let tls = uri.scheme_str() == Some("wss");
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port))).await??;
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(DEFAULT_MAX_SESSION_BYTES + 1024 * 1024);
+    ws_cfg.max_frame_size = Some(DEFAULT_MAX_SESSION_BYTES + 1024 * 1024);
+    if tls {
+        let connector = tokio_rustls::TlsConnector::from(tls_config(cfg.fingerprint.clone())?);
+        let name = rustls::pki_types::ServerName::try_from(host.clone())?;
+        let stream = connector.connect(name, tcp).await?;
+        let (ws, _) = tokio_tungstenite::client_async_with_config(request, stream, Some(ws_cfg)).await?;
+        pump_client(st, ws).await;
+    } else {
+        let (ws, _) = tokio_tungstenite::client_async_with_config(request, tcp, Some(ws_cfg)).await?;
+        pump_client(st, ws).await;
+    }
+    Ok(())
+}
+
+async fn pump_client<S>(st: &AppState, ws: tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio_tungstenite::tungstenite::Message as TMessage;
+    let (mut sink, mut stream) = ws.split();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Out>();
+    let writer = tokio::spawn(async move {
+        while let Some(out) = out_rx.recv().await {
+            match out {
+                Out::Frame(text) => {
+                    if sink.send(TMessage::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Out::Close => {
+                    let _ = sink.send(TMessage::Close(None)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            match msg {
+                TMessage::Text(t) => {
+                    if in_tx.send(t.to_string()).is_err() {
+                        break;
+                    }
+                }
+                TMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+    let link = tokio::spawn(run_link(st.clone(), in_rx, out_tx));
+    finish(writer, reader, link).await;
+}
+
+/* ===== HTTP API ===== */
+
+#[derive(Deserialize)]
+pub struct LinkRequest {
+    url: String,
+    code: String,
+    #[serde(default)]
+    fingerprint: Option<String>,
+}
+
+fn bad(msg: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": msg.into() }))).into_response()
+}
+
+/// `PUT /api/peer/link` (PC, owner only): pairs this PC with the server and starts syncing.
+pub async fn put_link(State(st): State<AppState>, axum::Json(req): axum::Json<LinkRequest>) -> Response {
+    if st.engine.role() != MachineRole::Pc {
+        return bad("This is the server; connect from the PC instead.");
+    }
+    let url = req.url.trim().trim_end_matches('/').to_string();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return bad("Server address must start with https://");
+    }
+    let fingerprint = req.fingerprint.filter(|f| !f.trim().is_empty());
+    let client = match http_client(fingerprint.clone()) {
+        Ok(c) => c,
+        Err(e) => return bad(e.to_string()),
+    };
+    let body = serde_json::json!({
+        "code": req.code.trim(),
+        "device_name": crate::remote::machine_name(),
+        "platform": "oxide-pc",
+    });
+    let resp = match client.post(format!("{url}/api/pair")).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => return bad(format!("Could not reach the server: {e}")),
+    };
+    let status = resp.status();
+    let paired: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        return bad(paired["error"].as_str().unwrap_or("The server refused the code").to_string());
+    }
+    if paired["device"]["scope"] != "peer" {
+        return bad("That code is for a phone. On the server run `ox pair --scope peer` and use that code.");
+    }
+    let Some(token) = paired["token"].as_str() else { return bad("The server sent no token") };
+    if let Err(e) = st.engine.secret_set(TOKEN_KEY, token) {
+        return bad(e.to_string());
+    }
+    let cfg = PeerLinkConfig { url, fingerprint };
+    if let Err(e) = st.engine.kv_set(CONFIG_KEY, &serde_json::to_value(&cfg).unwrap_or_default()) {
+        return bad(e.to_string());
+    }
+    spawn_client(st.clone());
+    axum::Json(status_json(&st)).into_response()
+}
+
+/// `DELETE /api/peer/link` (PC, owner only): stops syncing and forgets the server.
+pub async fn delete_link(State(st): State<AppState>) -> Response {
+    st.peer.stop_client();
+    st.engine.kv_delete(CONFIG_KEY);
+    st.engine.secret_delete(TOKEN_KEY);
+    axum::Json(status_json(&st)).into_response()
+}
+
+/// `GET /api/peer/status`.
+pub async fn get_status(State(st): State<AppState>) -> impl IntoResponse {
+    axum::Json(status_json(&st))
+}
+
+pub fn status_json(st: &AppState) -> serde_json::Value {
+    let role = st.engine.role();
+    let g = lock(&st.peer.inner);
+    serde_json::json!({
+        "role": role,
+        "configured": role == MachineRole::Server || st.engine.kv_get(CONFIG_KEY).is_some_and(|v| !v.is_null()),
+        "server_url": st.engine.kv_get(CONFIG_KEY).and_then(|v| v["url"].as_str().map(String::from)),
+        "connected": g.connected,
+        "last_sync_at": g.last_sync_at,
+        "pc_online": role == MachineRole::Server && g.connected,
+        "queued": serde_json::json!({}),
+        "error": g.error,
+    })
+}

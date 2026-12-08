@@ -130,6 +130,61 @@ impl OxideEngine {
         self.store.tombstones()
     }
 
+    /// Settings stored in the database (not secrets).
+    pub fn kv_get(&self, key: &str) -> Option<serde_json::Value> {
+        self.store.load_kv_json(key).ok().flatten()
+    }
+
+    pub fn kv_set(&self, key: &str, value: &serde_json::Value) -> OxideResult<()> {
+        self.store.save_kv_json(key, value)
+    }
+
+    pub fn kv_delete(&self, key: &str) {
+        let _ = self.store.save_kv_json(key, &serde_json::Value::Null);
+    }
+
+    /// A secret: the OS keychain when there is one, otherwise the database (as API keys do).
+    pub fn secret_get(&self, name: &str) -> Option<String> {
+        if let Some(v) = self.keychain().and_then(|kc| kc.get(name)) {
+            return Some(v);
+        }
+        self.kv_get(&format!("secret:{name}"))
+            .and_then(|v| v.as_str().map(String::from))
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn secret_set(&self, name: &str, value: &str) -> OxideResult<()> {
+        if self.keychain().is_some_and(|kc| kc.set(name, value)) {
+            self.kv_delete(&format!("secret:{name}"));
+            return Ok(());
+        }
+        self.kv_set(&format!("secret:{name}"), &serde_json::Value::String(value.into()))
+    }
+
+    pub fn secret_delete(&self, name: &str) {
+        if let Some(kc) = self.keychain() {
+            kc.delete(name);
+        }
+        self.kv_delete(&format!("secret:{name}"));
+    }
+
+    /// Gives every chat from before sync an explicit home (this machine), without counting it
+    /// as an edit, so the other machine never mistakes it for one of its own.
+    pub async fn pin_homes(&self) {
+        let role_home = self.role_home();
+        let mut pinned = Vec::new();
+        {
+            let mut sessions = self.sessions.write().await;
+            for s in sessions.values_mut().filter(|s| s.home.is_none()) {
+                s.home = Some(role_home);
+                pinned.push(s.clone());
+            }
+        }
+        for s in pinned {
+            let _ = self.store.save_session(&s);
+        }
+    }
+
     /// Re-broadcasts an event that happened on the other machine (live replies of PC chats).
     pub fn emit_external(&self, event: OxideEvent) {
         self.emit(event);
@@ -520,6 +575,8 @@ impl OxideEngine {
             .get_mut(&id)
             .ok_or(OxideError::SessionNotFound(id))?;
         sess.pinned = !sess.pinned;
+        // Edits count as edits for chat sync (the newer one wins on the other machine).
+        sess.updated_at = Utc::now();
         let updated = sess.clone();
         drop(sessions);
 
@@ -538,6 +595,7 @@ impl OxideEngine {
             .get_mut(&id)
             .ok_or(OxideError::SessionNotFound(id))?;
         sess.group = group;
+        sess.updated_at = Utc::now();
         let updated = sess.clone();
         drop(sessions);
         self.store.save_session(&updated)?;
@@ -2859,6 +2917,30 @@ mod tests {
         let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).expect("home");
         assert_eq!(effective_workdir(""), home);
         assert_eq!(effective_workdir("Z:/no/such/folder-oxide"), home);
+    }
+
+    #[tokio::test]
+    async fn secrets_and_settings_round_trip_without_keychain() {
+        let (engine, _) = sync_engine(MachineRole::Pc);
+        assert_eq!(engine.secret_get("peer_token"), None);
+        engine.secret_set("peer_token", "oxd_abc").expect("set");
+        assert_eq!(engine.secret_get("peer_token").as_deref(), Some("oxd_abc"));
+        engine.secret_delete("peer_token");
+        assert_eq!(engine.secret_get("peer_token"), None);
+        engine.kv_set("peer_link", &serde_json::json!({ "url": "x" })).expect("kv");
+        assert_eq!(engine.kv_get("peer_link").map(|v| v["url"].clone()), Some(serde_json::json!("x")));
+    }
+
+    #[tokio::test]
+    async fn pin_homes_marks_legacy_chats_without_touching_updated_at() {
+        let (engine, root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&engine, &root).await;
+        engine.sessions.write().await.get_mut(&s.id).expect("chat").home = None;
+        let before = engine.get_session(s.id).await.expect("chat").updated_at;
+        engine.pin_homes().await;
+        let after = engine.get_session(s.id).await.expect("chat");
+        assert_eq!(after.home, Some(ChatHome::Pc));
+        assert_eq!(after.updated_at, before);
     }
 
     /// An engine whose OXIDE home is a fresh temp folder (never the real `~/.oxide`).
