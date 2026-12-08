@@ -288,6 +288,9 @@ pub enum OxideEvent {
     PortsDetected { ports: Vec<DetectedPort> },
     PcControlHalted { reason: String },
     SessionDeleted { session_id: Uuid },
+    /// Peer-link state as the phone needs it: is the PC connected to the server, and how
+    /// many prompts wait (per chat) for it to come back. Sent on the server only.
+    PeerStatus { pc_online: bool, queued: std::collections::HashMap<Uuid, u32> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

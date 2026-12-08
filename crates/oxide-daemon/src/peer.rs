@@ -23,7 +23,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::storage::StoreChange;
-use oxide_protocol::{MachineRole, Session};
+use oxide_protocol::{ApprovalDecision, ChatHome, CreateSessionRequest, MachineRole, OxideEvent, SendPromptRequest, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +36,7 @@ use uuid::Uuid;
 pub const DEFAULT_MAX_SESSION_BYTES: usize = 32 * 1024 * 1024;
 const CONFIG_KEY: &str = "peer_link";
 const TOKEN_KEY: &str = "peer_token";
+const QUEUE_KEY: &str = "peer_queue";
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// One message on the peer link.
@@ -46,6 +47,44 @@ pub enum PeerFrame {
     Want { ids: Vec<Uuid> },
     Session { session: Box<Session> },
     Tombstone { id: Uuid, deleted_at: DateTime<Utc> },
+    /// Run a prompt in a chat the receiver is home of. `client_msg_id` makes it run once.
+    Run {
+        client_msg_id: String,
+        session_id: Uuid,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<String>,
+    },
+    Stop { session_id: Uuid },
+    ResolveGate { gate_id: Uuid, decision: ApprovalDecision },
+    /// The emergency stop for PC control, pressed on the phone (server to PC).
+    HaltPc { reason: String },
+    /// Start a chat on the receiving machine.
+    Create { request: Box<CreateSessionRequest> },
+    MoveHome { session_id: Uuid, to: ChatHome },
+    /// A live event of a chat the sender is home of (streaming text, tasks, gates).
+    Live { event: Box<OxideEvent> },
+}
+
+/// A prompt the server holds for a PC chat while the PC is offline (kept in the database).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub client_msg_id: String,
+    pub session_id: Uuid,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    pub queued_at: DateTime<Utc>,
+}
+
+/// What became of a prompt for a chat: run here, sent to its home, or held until it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    Local,
+    Forwarded,
+    Queued,
+    /// The PC cannot reach the server, which is home of the chat.
+    Unreachable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,11 +122,13 @@ struct Inner {
 pub struct PeerHub {
     inner: Mutex<Inner>,
     max_bytes: AtomicUsize,
+    /// Serialises read-modify-write of the stored queue.
+    queue: Mutex<()>,
 }
 
 impl Default for PeerHub {
     fn default() -> Self {
-        Self { inner: Mutex::default(), max_bytes: AtomicUsize::new(DEFAULT_MAX_SESSION_BYTES) }
+        Self { inner: Mutex::default(), max_bytes: AtomicUsize::new(DEFAULT_MAX_SESSION_BYTES), queue: Mutex::new(()) }
     }
 }
 
@@ -102,13 +143,31 @@ impl PeerHub {
 
     /// Closes the current link, if any (the PC reconnects by itself).
     pub fn disconnect(&self) {
-        if let Some((_, tx)) = lock(&self.inner).link.take() {
+        let mut g = lock(&self.inner);
+        g.connected = false;
+        if let Some((_, tx)) = g.link.take() {
             let _ = tx.send(Out::Close);
         }
     }
 
     pub fn is_connected(&self) -> bool {
         lock(&self.inner).connected
+    }
+
+    fn sender(&self) -> Option<mpsc::UnboundedSender<Out>> {
+        let g = lock(&self.inner);
+        if g.connected { g.link.as_ref().map(|(_, tx)| tx.clone()) } else { None }
+    }
+
+    /// Sends a frame to the other machine; false when the link is down.
+    pub fn send_frame(&self, frame: &PeerFrame) -> bool {
+        match self.sender() {
+            Some(tx) => {
+                send(&tx, frame);
+                true
+            }
+            None => false,
+        }
     }
 
     fn attach(&self, tx: mpsc::UnboundedSender<Out>) -> u64 {
@@ -274,7 +333,252 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
             let _ = st.engine.apply_tombstone(id, deleted_at).await;
             st.peer.synced_now();
         }
+        PeerFrame::Run { client_msg_id, session_id, text, attachments } => {
+            if !st.remote.outbox_first_time(&client_msg_id) {
+                return;
+            }
+            match st.engine.get_session(session_id).await {
+                Ok(s) if st.engine.is_local_home(&s) => {
+                    let engine = Arc::clone(&st.engine);
+                    tokio::spawn(async move {
+                        if let Err(e) = engine.send_prompt(session_id, SendPromptRequest { text, attachments }).await {
+                            tracing::warn!("forwarded prompt for chat {session_id} failed: {e}");
+                        }
+                    });
+                }
+                Ok(_) => tracing::warn!("forwarded prompt for chat {session_id} ignored: it does not run here"),
+                Err(_) => tracing::warn!("forwarded prompt for unknown chat {session_id} ignored"),
+            }
+        }
+        PeerFrame::Stop { session_id } => {
+            if st.engine.get_session(session_id).await.is_ok_and(|s| st.engine.is_local_home(&s)) {
+                let _ = st.engine.stop_session(session_id).await;
+            }
+        }
+        PeerFrame::ResolveGate { gate_id, decision } => {
+            if let Err(e) = st.engine.resolve_approval(gate_id, decision).await {
+                tracing::warn!("forwarded approval {gate_id}: {e}");
+            }
+        }
+        PeerFrame::HaltPc { reason } => {
+            if st.engine.role() == MachineRole::Pc {
+                st.engine.halt_pc_control(reason).await;
+            }
+        }
+        PeerFrame::Create { request } => {
+            let mut req = *request;
+            if req.repo_path.trim().is_empty() {
+                req.repo_path = home_folder();
+            }
+            match st.engine.create_session(req).await {
+                Ok(_) => st.engine.pin_homes().await,
+                Err(e) => tracing::warn!("chat requested from the other machine not created: {e}"),
+            }
+        }
+        PeerFrame::MoveHome { session_id, to } => {
+            if st.engine.get_session(session_id).await.is_ok_and(|s| st.engine.is_local_home(&s))
+                && let Err(e) = st.engine.move_home(session_id, to).await
+            {
+                tracing::warn!("move of chat {session_id} refused: {e}");
+            }
+        }
+        PeerFrame::Live { event } => {
+            // Only the chat's home relays its live events; one that claims to be ours is dropped
+            // so a disagreement about the home can never bounce events back and forth.
+            if let Some(id) = live_session(&event)
+                && st.engine.get_session(id).await.is_ok_and(|s| st.engine.is_local_home(&s))
+            {
+                return;
+            }
+            st.engine.emit_external(*event);
+        }
     }
+}
+
+fn home_folder() -> String {
+    std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())
+}
+
+/* ===== Forwarding: prompts, queue, live events ===== */
+
+/// The chat a live event belongs to (`None` for machine-wide events).
+fn live_session(ev: &OxideEvent) -> Option<Uuid> {
+    match ev {
+        OxideEvent::ThinkingDelta { session_id, .. }
+        | OxideEvent::AssistantDelta { session_id, .. }
+        | OxideEvent::TimelineAppended { session_id, .. }
+        | OxideEvent::TasksUpdated { session_id, .. }
+        | OxideEvent::ApprovalResolved { session_id, .. } => Some(*session_id),
+        OxideEvent::ApprovalRequested { request } => Some(request.session_id),
+        _ => None,
+    }
+}
+
+/// Streams the live events of chats this machine is home of to the other side.
+async fn relay_live(st: AppState, tx: mpsc::UnboundedSender<Out>) {
+    let mut events = st.engine.subscribe();
+    let mut home_here: HashMap<Uuid, bool> = HashMap::new();
+    loop {
+        let ev = match events.recv().await {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        };
+        match &ev {
+            OxideEvent::SessionUpdated { session } | OxideEvent::SessionCreated { session } => {
+                home_here.insert(session.id, st.engine.is_local_home(session));
+                continue;
+            }
+            OxideEvent::SessionDeleted { session_id } => {
+                home_here.remove(session_id);
+                continue;
+            }
+            OxideEvent::PcControlHalted { .. } => {
+                if st.engine.role() == MachineRole::Pc {
+                    send(&tx, &PeerFrame::Live { event: Box::new(ev) });
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let Some(id) = live_session(&ev) else { continue };
+        let ours = match home_here.get(&id) {
+            Some(v) => *v,
+            None => {
+                let v = st.engine.get_session(id).await.is_ok_and(|s| st.engine.is_local_home(&s));
+                home_here.insert(id, v);
+                v
+            }
+        };
+        if ours {
+            send(&tx, &PeerFrame::Live { event: Box::new(ev) });
+        }
+    }
+}
+
+fn load_queue(st: &AppState) -> Vec<QueuedPrompt> {
+    st.engine.kv_get(QUEUE_KEY).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+fn save_queue(st: &AppState, q: &[QueuedPrompt]) {
+    if q.is_empty() {
+        st.engine.kv_delete(QUEUE_KEY);
+    } else if let Err(e) = st.engine.kv_set(QUEUE_KEY, &serde_json::to_value(q).unwrap_or_default()) {
+        tracing::warn!("could not save the prompt queue: {e}");
+    }
+}
+
+/// Removes and returns the queue entries `take` selects.
+fn take_queue(st: &AppState, take: impl Fn(&QueuedPrompt) -> bool) -> Vec<QueuedPrompt> {
+    let _g = st.peer.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let (taken, kept): (Vec<_>, Vec<_>) = load_queue(st).into_iter().partition(|p| take(p));
+    if !taken.is_empty() {
+        save_queue(st, &kept);
+    }
+    taken
+}
+
+/// Prompts waiting per chat; entries of chats deleted in the meantime are dropped here.
+pub async fn queued_counts(st: &AppState) -> HashMap<Uuid, u32> {
+    let mut ids: Vec<Uuid> = load_queue(st).iter().map(|p| p.session_id).collect();
+    ids.sort();
+    ids.dedup();
+    let mut gone = HashSet::new();
+    for id in ids {
+        if st.engine.get_session(id).await.is_err() {
+            gone.insert(id);
+        }
+    }
+    if !gone.is_empty() {
+        take_queue(st, |p| gone.contains(&p.session_id));
+    }
+    let mut counts = HashMap::new();
+    for p in load_queue(st) {
+        *counts.entry(p.session_id).or_insert(0) += 1;
+    }
+    counts
+}
+
+async fn emit_status(st: &AppState) {
+    if st.engine.role() != MachineRole::Server {
+        return;
+    }
+    let queued = queued_counts(st).await;
+    st.engine.emit_external(OxideEvent::PeerStatus { pc_online: st.peer.is_connected(), queued });
+}
+
+/// Several prompts held for one chat become one turn (each new turn would cancel the last).
+fn merge_prompts(prompts: Vec<QueuedPrompt>) -> Vec<QueuedPrompt> {
+    let mut out: Vec<QueuedPrompt> = Vec::new();
+    for p in prompts {
+        match out.iter_mut().find(|o| o.session_id == p.session_id) {
+            Some(o) => {
+                o.text.push_str("\n\n");
+                o.text.push_str(&p.text);
+                o.attachments.extend(p.attachments);
+            }
+            None => out.push(p),
+        }
+    }
+    out
+}
+
+/// After the PC reconnects: hands it the prompts that waited for it.
+async fn flush_queue(st: &AppState, tx: &mpsc::UnboundedSender<Out>) {
+    if st.engine.role() != MachineRole::Server {
+        return;
+    }
+    let _ = queued_counts(st).await; // drops prompts of deleted chats
+    let mut waiting = Vec::new();
+    for p in take_queue(st, |_| true) {
+        match st.engine.get_session(p.session_id).await {
+            Ok(s) if !st.engine.is_local_home(&s) => waiting.push(p),
+            Ok(_) => run_here(st, vec![p]).await,
+            Err(_) => {}
+        }
+    }
+    for p in merge_prompts(waiting) {
+        send(tx, &PeerFrame::Run { client_msg_id: p.client_msg_id, session_id: p.session_id, text: p.text, attachments: p.attachments });
+    }
+}
+
+async fn run_here(st: &AppState, prompts: Vec<QueuedPrompt>) {
+    for p in merge_prompts(prompts) {
+        if let Err(e) = st.engine.send_prompt(p.session_id, SendPromptRequest { text: p.text, attachments: p.attachments }).await {
+            tracing::warn!("queued prompt for chat {} failed: {e}", p.session_id);
+        }
+    }
+}
+
+/// Runs the prompts held for a chat that has just become this machine's (Continue on server).
+pub async fn run_queued_here(st: &AppState, session_id: Uuid) {
+    let prompts = take_queue(st, |p| p.session_id == session_id);
+    if !prompts.is_empty() {
+        run_here(st, prompts).await;
+        emit_status(st).await;
+    }
+}
+
+/// Routes a prompt for chat `s`: [`Dispatch::Local`] means the caller runs it here.
+pub async fn dispatch_prompt(st: &AppState, s: &Session, client_msg_id: String, text: String, attachments: Vec<String>) -> Dispatch {
+    if st.engine.is_local_home(s) {
+        return Dispatch::Local;
+    }
+    let frame = PeerFrame::Run { client_msg_id: client_msg_id.clone(), session_id: s.id, text: text.clone(), attachments: attachments.clone() };
+    if st.peer.send_frame(&frame) {
+        return Dispatch::Forwarded;
+    }
+    if st.engine.role() != MachineRole::Server {
+        return Dispatch::Unreachable;
+    }
+    {
+        let _g = st.peer.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = load_queue(st);
+        q.push(QueuedPrompt { client_msg_id, session_id: s.id, text, attachments, queued_at: Utc::now() });
+        save_queue(st, &q);
+    }
+    emit_status(st).await;
+    Dispatch::Queued
 }
 
 /// Runs the protocol over one connection until it closes. `incoming` yields text frames;
@@ -291,6 +595,9 @@ async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, t
     let tombstones = st.engine.tombstones().unwrap_or_default();
     send(&tx, &PeerFrame::Hello { manifest, tombstones });
     let fwd = tokio::spawn(forward_changes(st.clone(), tx.clone(), changes));
+    let live = tokio::spawn(relay_live(st.clone(), tx.clone()));
+    flush_queue(&st, &tx).await;
+    emit_status(&st).await;
     while let Some(text) = incoming.recv().await {
         match serde_json::from_str::<PeerFrame>(&text) {
             Ok(frame) => handle_frame(&st, &tx, frame).await,
@@ -298,7 +605,9 @@ async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, t
         }
     }
     fwd.abort();
+    live.abort();
     st.peer.detach(conn);
+    emit_status(&st).await;
 }
 
 /* ===== Server side ===== */
@@ -601,7 +910,7 @@ pub async fn put_link(State(st): State<AppState>, axum::Json(req): axum::Json<Li
         return bad(e.to_string());
     }
     spawn_client(st.clone());
-    axum::Json(status_json(&st)).into_response()
+    axum::Json(status_json(&st).await).into_response()
 }
 
 /// `DELETE /api/peer/link` (PC, owner only): stops syncing and forgets the server.
@@ -609,16 +918,17 @@ pub async fn delete_link(State(st): State<AppState>) -> Response {
     st.peer.stop_client();
     st.engine.kv_delete(CONFIG_KEY);
     st.engine.secret_delete(TOKEN_KEY);
-    axum::Json(status_json(&st)).into_response()
+    axum::Json(status_json(&st).await).into_response()
 }
 
 /// `GET /api/peer/status`.
 pub async fn get_status(State(st): State<AppState>) -> impl IntoResponse {
-    axum::Json(status_json(&st))
+    axum::Json(status_json(&st).await)
 }
 
-pub fn status_json(st: &AppState) -> serde_json::Value {
+pub async fn status_json(st: &AppState) -> serde_json::Value {
     let role = st.engine.role();
+    let queued = queued_counts(st).await;
     let g = lock(&st.peer.inner);
     serde_json::json!({
         "role": role,
@@ -627,7 +937,7 @@ pub fn status_json(st: &AppState) -> serde_json::Value {
         "connected": g.connected,
         "last_sync_at": g.last_sync_at,
         "pc_online": role == MachineRole::Server && g.connected,
-        "queued": serde_json::json!({}),
+        "queued": queued,
         "error": g.error,
     })
 }
