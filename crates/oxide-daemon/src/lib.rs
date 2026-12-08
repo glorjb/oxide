@@ -11,7 +11,8 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
 use oxide_protocol::{
-    CreateSessionRequest, ProviderSettings, ResolveApprovalRequest, SendPromptRequest,
+    CreateSessionRequest, ForkSessionRequest, ProviderSettings, ResolveApprovalRequest,
+    RetryTurnRequest, SendPromptRequest,
     SwitchDriverRequest, UpdateAutonomyRequest, UpsertMemoryRequest, VoiceConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/archive", post(toggle_archive))
+        .route("/sessions/{id}/pin", post(toggle_pin))
+        .route("/sessions/{id}/fork", post(fork_session))
+        .route("/sessions/{id}/retry", post(retry_turn))
         .route("/sessions/{id}/prompt", post(send_prompt))
         .route("/sessions/{id}/stop", post(stop_session))
         .route("/sessions/{id}/driver", post(switch_driver))
@@ -185,8 +189,14 @@ pub async fn spawn_daemon(
     let store = OxideStore::open_file(&db_path)?;
     let engine = OxideEngine::new(store, Some(home.clone()))?;
 
+    // Bind before touching the token file, so a second instance that fails to bind
+    // can't overwrite the running daemon's token.
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+
     let auth = AuthConfig::generate();
     auth.persist(&home.join("daemon.token"))?;
+    std::fs::write(home.join("daemon.url"), format!("http://{bound}"))?;
 
     let state = AppState {
         engine,
@@ -195,8 +205,6 @@ pub async fn spawn_daemon(
         ui_dir,
     };
     let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let bound = listener.local_addr()?;
 
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -249,6 +257,30 @@ async fn toggle_archive(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(st.engine.toggle_archive(id).await?))
+}
+
+async fn toggle_pin(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.toggle_pin(id).await?))
+}
+
+async fn fork_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ForkSessionRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let fork = st.engine.fork_session(id, req.upto_entry_id).await?;
+    Ok((StatusCode::CREATED, Json(fork)))
+}
+
+async fn retry_turn(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RetryTurnRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.retry_turn(id, req.turn, req.text).await?))
 }
 
 #[derive(Deserialize)]
@@ -493,12 +525,25 @@ async fn fs_list(Query(q): Query<PathQuery>) -> Result<impl IntoResponse, ApiErr
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
     let canonical = std::fs::canonicalize(&base).unwrap_or(base);
-    let parent = canonical.parent().map(|p| p.display().to_string());
+    let parent = canonical.parent().map(|p| display_path(p));
     Ok(Json(serde_json::json!({
-        "dir": canonical.display().to_string(),
+        "dir": display_path(&canonical),
         "parent": parent,
         "entries": entries
     })))
+}
+
+/// Windows `canonicalize` returns verbatim paths (`\\?\C:\...`, `\\?\UNC\server\share`);
+/// show and hand out the ordinary form instead.
+fn display_path(p: &std::path::Path) -> String {
+    let s = p.display().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    }
 }
 
 /// Native local file reader (capped at 128KB for safe instant preview).
@@ -897,6 +942,7 @@ mod tests {
             .await
             .expect("fs json");
         assert!(fs_res["entries"].is_array());
+        assert!(!fs_res["dir"].as_str().unwrap_or("").starts_with(r"\\?\"));
 
         let shell_res: serde_json::Value = client
             .post(format!("{base}/api/shell/run"))

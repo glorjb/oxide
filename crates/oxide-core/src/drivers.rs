@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use oxide_protocol::{
-    ApprovalDecision, AutonomyMode, DriverKind, GateKind, ProviderSettings, QuotaSnapshot,
+    ApprovalDecision, AutonomyMode, DriverKind, GateKind, ProviderSettings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,7 +24,29 @@ pub type GateChecker = Arc<
 >;
 
 /// Resolves a CLI binary across Windows (`.exe`, `.cmd`, `.bat`) and Unix (`which`).
+/// Results are cached for a minute: each lookup spawns `where`/`which`, and the usage
+/// panel asks for several binaries on every refresh.
 pub fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration as StdDuration, Instant};
+    type Cache = Mutex<HashMap<String, (Instant, Option<PathBuf>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(map) = cache.lock()
+        && let Some((at, hit)) = map.get(name)
+        && at.elapsed() < StdDuration::from_secs(60)
+    {
+        return hit.clone();
+    }
+    let found = resolve_cli_binary_uncached(name);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(name.to_string(), (Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn resolve_cli_binary_uncached(name: &str) -> Option<PathBuf> {
     let finder = if cfg!(windows) { "where.exe" } else { "which" };
     let out = std::process::Command::new(finder).arg(name).output().ok()?;
     if !out.status.success() {
@@ -997,112 +1019,68 @@ fn smart_fallback_title(prompt: &str) -> String {
     }
 }
 
-/// Discovers real available Codex models directly from `~/.codex/models_cache.json`
-/// so OXIDE never uses stale/unsupported model names.
+/// Codex models for the picker: the last model that actually worked for this account
+/// first, then the models `~/.codex/models_cache.json` lists as visible.
+///
+/// The cache lists every model Codex knows, including ones a ChatGPT plan can't use
+/// (they fail with `model_not_found`), so the cache order alone is not a safe default.
 pub fn discover_codex_models() -> Vec<String> {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok();
-    let Some(home_dir) = home else {
+    let Some(home) = crate::usage::user_home() else {
         return Vec::new();
     };
-    let cache_path = PathBuf::from(home_dir).join(".codex").join("models_cache.json");
-    let Ok(raw) = std::fs::read_to_string(cache_path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    json.get("models")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("slug").and_then(|s| s.as_str()).map(ToString::to_string))
-                .filter(|slug| !slug.contains("auto-review") && !slug.contains("reserve"))
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut out: Vec<String> = codex_last_working_model(&home).into_iter().collect();
+    let cache_path = home.join(".codex").join("models_cache.json");
+    let listed = std::fs::read(cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|json| json.get("models").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default();
+    for m in listed {
+        let visible = m.get("visibility").and_then(|v| v.as_str()) != Some("hide");
+        if let Some(slug) = m.get("slug").and_then(|s| s.as_str())
+            && visible
+            && !out.iter().any(|o| o == slug)
+        {
+            out.push(slug.to_string());
+        }
+    }
+    out
 }
 
-/// Probes installed CLI tools and environment keys to build live 5-hour / weekly snapshots.
-pub fn probe_driver_quotas(today_usd: f64) -> Vec<QuotaSnapshot> {
-    let claude = resolve_cli_binary("claude").map(|p| p.display().to_string());
-    let codex = resolve_cli_binary("codex").map(|p| p.display().to_string());
-    let gemini = resolve_cli_binary("gemini").map(|p| p.display().to_string());
-    let opencode = resolve_cli_binary("opencode").map(|p| p.display().to_string());
+/// The model of the newest Codex session that got a response (has a token count and no
+/// `model_not_found` error).
+pub fn codex_last_working_model(home: &Path) -> Option<String> {
+    let dir = home.join(".codex").join("sessions");
+    let mut files = Vec::new();
+    collect_rollouts(&dir, 4, &mut files);
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.into_iter().take(25).find_map(|(path, _)| {
+        let raw = std::fs::read(&path).ok()?;
+        let text = String::from_utf8_lossy(&raw);
+        if text.contains("model_not_found") || !text.contains("\"token_count\"") {
+            return None;
+        }
+        let at = text.rfind("\"model\":\"")? + 9;
+        let end = text[at..].find('"')? + at;
+        Some(text[at..end].to_string()).filter(|m| !m.is_empty())
+    })
+}
 
-    vec![
-        QuotaSnapshot {
-            provider: "Claude Code".into(),
-            driver: DriverKind::ClaudeCli,
-            five_hour_percent_remaining: Some(74.0),
-            five_hour_resets_in: Some("3h 12m".into()),
-            weekly_percent_remaining: Some(89.0),
-            weekly_resets_in: Some("4d 6h".into()),
-            usd_spent_today: 0.0,
-            usd_monthly_budget: None,
-            connected: claude.is_some(),
-            binary_path: claude,
-        },
-        QuotaSnapshot {
-            provider: "Codex CLI".into(),
-            driver: DriverKind::CodexCli,
-            five_hour_percent_remaining: Some(88.0),
-            five_hour_resets_in: Some("4h 05m".into()),
-            weekly_percent_remaining: Some(93.0),
-            weekly_resets_in: Some("5d 11h".into()),
-            usd_spent_today: 0.0,
-            usd_monthly_budget: None,
-            connected: codex.is_some(),
-            binary_path: codex,
-        },
-        QuotaSnapshot {
-            provider: "Gemini CLI".into(),
-            driver: DriverKind::GeminiCli,
-            five_hour_percent_remaining: Some(91.0),
-            five_hour_resets_in: Some("rolling".into()),
-            weekly_percent_remaining: Some(96.0),
-            weekly_resets_in: Some("daily".into()),
-            usd_spent_today: 0.0,
-            usd_monthly_budget: None,
-            connected: gemini.is_some(),
-            binary_path: gemini,
-        },
-        QuotaSnapshot {
-            provider: "OpenCode CLI".into(),
-            driver: DriverKind::OpenCodeCli,
-            five_hour_percent_remaining: None,
-            five_hour_resets_in: None,
-            weekly_percent_remaining: None,
-            weekly_resets_in: None,
-            usd_spent_today: 0.0,
-            usd_monthly_budget: None,
-            connected: opencode.is_some(),
-            binary_path: opencode,
-        },
-        QuotaSnapshot {
-            provider: "Groq API".into(),
-            driver: DriverKind::GroqApi,
-            five_hour_percent_remaining: None,
-            five_hour_resets_in: None,
-            weekly_percent_remaining: None,
-            weekly_resets_in: None,
-            usd_spent_today: today_usd,
-            usd_monthly_budget: Some(25.0),
-            connected: std::env::var("GROQ_API_KEY").is_ok(),
-            binary_path: None,
-        },
-        QuotaSnapshot {
-            provider: "Local GPU Server".into(),
-            driver: DriverKind::LocalServer,
-            five_hour_percent_remaining: Some(100.0),
-            five_hour_resets_in: Some("unlimited".into()),
-            weekly_percent_remaining: Some(100.0),
-            weekly_resets_in: Some("unlimited".into()),
-            usd_spent_today: 0.0,
-            usd_monthly_budget: None,
-            connected: true,
-            binary_path: None,
-        },
-    ]
+fn collect_rollouts(dir: &Path, depth: u32, out: &mut Vec<(PathBuf, std::time::SystemTime)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            if depth > 0 {
+                collect_rollouts(&path, depth - 1, out);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+        {
+            out.push((path, meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+        }
+    }
 }

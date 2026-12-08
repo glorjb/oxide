@@ -396,6 +396,8 @@ mod tests {
             autonomy: AutonomyMode::Ask,
             status: SessionStatus::Idle,
             archived: false,
+            pinned: false,
+            forked_from: None,
             title_generated: false,
             cli_session_id: None,
             thinking_text: None,

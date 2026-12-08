@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::drivers::{
     AgentDriver, CliAgentDriver, DriverRequest, DriverStreamEvent, GateChecker, HistoryMessage,
     MockAgentDriver, OpenAiCompatDriver, discover_codex_models, generate_session_title,
-    probe_driver_quotas,
 };
+use crate::usage::{ApiKeyPresence, ManualLimit, probe_all, user_home};
 use crate::error::{OxideError, OxideResult};
 use crate::extensions::{default_oxide_home, load_extensions};
 use crate::ports::scan_local_dev_ports;
@@ -108,6 +108,99 @@ impl OxideEngine {
         Ok(updated)
     }
 
+    pub async fn toggle_pin(&self, id: Uuid) -> OxideResult<Session> {
+        let mut sessions = self.sessions.write().await;
+        let sess = sessions
+            .get_mut(&id)
+            .ok_or(OxideError::SessionNotFound(id))?;
+        sess.pinned = !sess.pinned;
+        let updated = sess.clone();
+        drop(sessions);
+
+        self.store.save_session(&updated)?;
+        self.emit(OxideEvent::SessionUpdated {
+            session: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    /// Copies a session's timeline up to (and including) `upto_entry_id` into a new session.
+    /// The fork starts with no CLI resume id, so CLI drivers replay the copied history.
+    pub async fn fork_session(&self, id: Uuid, upto_entry_id: Uuid) -> OxideResult<Session> {
+        let src = self.get_session(id).await?;
+        let pos = src
+            .timeline
+            .iter()
+            .position(|e| entry_id(e) == Some(upto_entry_id))
+            .ok_or_else(|| OxideError::InvalidInput(format!("entry {upto_entry_id} not in session")))?;
+        let now = Utc::now();
+        let new_id = Uuid::new_v4();
+        let fork = Session {
+            id: new_id,
+            name: format!("{} ⑂", src.name),
+            branch: if src.branch.starts_with("wt/") {
+                format!("{}-fork-{}", src.branch, &new_id.to_string()[..4])
+            } else {
+                src.branch.clone()
+            },
+            status: SessionStatus::Idle,
+            archived: false,
+            pinned: false,
+            forked_from: Some(src.id),
+            title_generated: true,
+            cli_session_id: None,
+            thinking_text: None,
+            tasks: Vec::new(),
+            timeline: src.timeline[..=pos].to_vec(),
+            usage: SessionUsage::default(),
+            created_at: now,
+            updated_at: now,
+            ..src
+        };
+        self.store.save_session(&fork)?;
+        self.sessions.write().await.insert(new_id, fork.clone());
+        self.emit(OxideEvent::SessionCreated {
+            session: fork.clone(),
+        });
+        Ok(fork)
+    }
+
+    /// Drops user turn `turn` and everything after it, then sends that prompt again
+    /// (optionally edited) on the session's current driver.
+    pub async fn retry_turn(
+        self: &Arc<Self>,
+        id: Uuid,
+        turn: u32,
+        text: Option<String>,
+    ) -> OxideResult<Session> {
+        let (orig_text, attachments) = {
+            let mut sessions = self.sessions.write().await;
+            let sess = sessions
+                .get_mut(&id)
+                .ok_or(OxideError::SessionNotFound(id))?;
+            if matches!(sess.status, SessionStatus::Thinking | SessionStatus::Running) {
+                return Err(OxideError::InvalidInput("session is busy; stop it first".into()));
+            }
+            let pos = sess
+                .timeline
+                .iter()
+                .position(|e| matches!(e, TimelineEntry::UserPrompt { turn: t, .. } if *t == turn))
+                .ok_or_else(|| OxideError::InvalidInput(format!("no user turn #{turn}")))?;
+            let (orig_text, attachments) = match &sess.timeline[pos] {
+                TimelineEntry::UserPrompt { text, attachments, .. } => (text.clone(), attachments.clone()),
+                _ => (String::new(), Vec::new()),
+            };
+            sess.timeline.truncate(pos);
+            // The CLI's own conversation still contains the dropped turns.
+            sess.cli_session_id = None;
+            sess.updated_at = Utc::now();
+            self.store.save_session(sess)?;
+            (orig_text, attachments)
+        };
+        let text = text.filter(|t| !t.trim().is_empty()).unwrap_or(orig_text);
+        self.send_prompt(id, SendPromptRequest { text, attachments }).await
+    }
+
     pub fn list_workspaces(&self) -> OxideResult<Vec<Workspace>> {
         self.store.list_workspaces()
     }
@@ -157,6 +250,8 @@ impl OxideEngine {
             autonomy: req.autonomy.unwrap_or(AutonomyMode::Ask),
             status: SessionStatus::Idle,
             archived: false,
+            pinned: false,
+            forked_from: None,
             title_generated: has_custom_name,
             cli_session_id: None,
             thinking_text: None,
@@ -512,6 +607,7 @@ impl OxideEngine {
             })
         });
 
+        let effective_model_label = effective_model.clone();
         let driver = build_driver(&driver_kind, &provider_cfg, Some(&effective_model));
         let started = std::time::Instant::now();
         let exec_res = driver
@@ -582,6 +678,8 @@ impl OxideEngine {
                     text: resp.reply_text,
                     checkpoint_id: Some(cp_id),
                     created_at: Utc::now(),
+                    driver: Some(driver_kind.clone()),
+                    model: Some(effective_model_label.clone()),
                 };
                 sess.timeline.push(reply_entry.clone());
                 sess.thinking_text = None;
@@ -771,6 +869,8 @@ impl OxideEngine {
             text: summary_text,
             checkpoint_id: Some(cp_id),
             created_at: Utc::now(),
+            driver: None,
+            model: Some("oxide-compact".into()),
         }];
         sess.status = SessionStatus::Idle;
         sess.thinking_text = None;
@@ -867,34 +967,51 @@ impl OxideEngine {
             .read()
             .await
             .values()
+            .filter(|s| s.updated_at.date_naive() == Utc::now().date_naive())
             .map(|s| s.usage.estimated_usd)
             .sum();
-        let mut snapshots = probe_driver_quotas(today_usd);
-        if let Ok(Some(saved)) = self.store.load_kv_json("provider_limits")
-            && let Some(arr) = saved.as_array()
-        {
-            for item in arr {
-                let Some(prov) = item.get("provider").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if let Some(target) = snapshots.iter_mut().find(|s| s.provider == prov) {
-                    if let Some(fh) = item.get("five_hour_percent_remaining").and_then(|v| v.as_f64()) {
-                        target.five_hour_percent_remaining = Some(fh as f32);
-                    }
-                    if let Some(wk) = item.get("weekly_percent_remaining").and_then(|v| v.as_f64()) {
-                        target.weekly_percent_remaining = Some(wk as f32);
-                    }
-                    if let Some(b) = item.get("usd_monthly_budget").and_then(|v| v.as_f64()) {
-                        target.usd_monthly_budget = Some(b);
-                    }
-                }
-            }
-        }
-        snapshots
+        let manual: Vec<ManualLimit> = self
+            .store
+            .load_kv_json("provider_limits")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let cfg = self.get_provider_settings();
+        let keys = ApiKeyPresence {
+            groq: !cfg.groq_api_key.trim().is_empty() || std::env::var("GROQ_API_KEY").is_ok(),
+            openai: !cfg.openai_api_key.trim().is_empty() || std::env::var("OPENAI_API_KEY").is_ok(),
+        };
+        let home = user_home();
+        // Log scanning is blocking file IO.
+        tokio::task::spawn_blocking(move || probe_all(home.as_deref(), today_usd, &manual, &keys, Utc::now()))
+            .await
+            .unwrap_or_default()
     }
 
+    /// Saves user calibrations. Entries that carry a % are stamped with `calibrated_at`
+    /// so the probes can tell when a window has rolled over since.
     pub fn save_provider_limits(&self, limits: serde_json::Value) -> OxideResult<()> {
-        self.store.save_kv_json("provider_limits", &limits)
+        let now = Utc::now().to_rfc3339();
+        let previous = self.store.load_kv_json("provider_limits").ok().flatten();
+        let mut arr = limits.as_array().cloned().unwrap_or_default();
+        for item in &mut arr {
+            let Some(obj) = item.as_object_mut() else { continue };
+            let prov = obj.get("provider").and_then(|p| p.as_str()).unwrap_or("").to_string();
+            let prev = previous
+                .as_ref()
+                .and_then(|p| p.as_array())
+                .and_then(|a| a.iter().find(|x| x.get("provider").and_then(|p| p.as_str()) == Some(&prov)));
+            let changed = ["five_hour_percent_remaining", "weekly_percent_remaining"]
+                .iter()
+                .any(|k| obj.get(*k).filter(|v| !v.is_null()) != prev.and_then(|p| p.get(*k)).filter(|v| !v.is_null()));
+            if changed {
+                obj.insert("calibrated_at".into(), serde_json::Value::String(now.clone()));
+            } else if let Some(cal) = prev.and_then(|p| p.get("calibrated_at")) {
+                obj.insert("calibrated_at".into(), cal.clone());
+            }
+        }
+        self.store.save_kv_json("provider_limits", &serde_json::Value::Array(arr))
     }
 
     pub fn get_provider_settings(&self) -> ProviderSettings {
@@ -961,7 +1078,9 @@ fn build_driver(
         )),
         DriverKind::CodexCli => Box::new(CliAgentDriver::new(
             DriverKind::CodexCli,
-            pick_cli_model(&cfg.codex_model),
+            pick_cli_model(&cfg.codex_model).or_else(|| {
+                crate::usage::user_home().and_then(|h| crate::drivers::codex_last_working_model(&h))
+            }),
             vec![],
         )),
         DriverKind::GeminiCli => {
@@ -1004,6 +1123,16 @@ fn build_driver(
             ))
         }
         DriverKind::Mock => Box::new(MockAgentDriver::default()),
+    }
+}
+
+fn entry_id(e: &TimelineEntry) -> Option<Uuid> {
+    match e {
+        TimelineEntry::UserPrompt { id, .. }
+        | TimelineEntry::Thinking { id, .. }
+        | TimelineEntry::ToolCall { id, .. }
+        | TimelineEntry::AssistantMessage { id, .. } => Some(*id),
+        TimelineEntry::Gate { request } => Some(request.gate_id),
     }
 }
 
@@ -1150,5 +1279,67 @@ mod tests {
             .await
             .expect("resolve");
         assert_eq!(rx.await.expect("decision"), ApprovalDecision::ApproveOnce);
+    }
+
+    #[tokio::test]
+    async fn fork_copies_history_and_retry_replaces_a_turn() {
+        let engine = OxideEngine::new(OxideStore::open_in_memory().expect("store"), None).expect("engine");
+        let sess = engine
+            .create_session(CreateSessionRequest {
+                name: Some("fork-test".into()),
+                repo_path: ".".into(),
+                driver: DriverKind::Mock,
+                model: None,
+                autonomy: None,
+                isolate_worktree: Some(false),
+            })
+            .await
+            .expect("create");
+        for text in ["first", "second"] {
+            engine
+                .send_prompt(sess.id, SendPromptRequest { text: text.into(), attachments: vec![] })
+                .await
+                .expect("prompt");
+        }
+        let full = engine.get_session(sess.id).await.expect("get");
+
+        // Every reply records which driver produced it.
+        assert!(full.timeline.iter().all(|e| match e {
+            TimelineEntry::AssistantMessage { driver, .. } => *driver == Some(DriverKind::Mock),
+            _ => true,
+        }));
+
+        // Fork at the first assistant reply.
+        let first_reply = full
+            .timeline
+            .iter()
+            .find_map(|e| match e {
+                TimelineEntry::AssistantMessage { id, turn: 1, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("turn 1 reply");
+        let fork = engine.fork_session(sess.id, first_reply).await.expect("fork");
+        assert_eq!(fork.forked_from, Some(sess.id));
+        assert_ne!(fork.id, sess.id);
+        assert!(fork.timeline.iter().all(|e| !matches!(e, TimelineEntry::UserPrompt { turn: 2, .. })));
+        assert_eq!(engine.get_session(sess.id).await.expect("orig").timeline.len(), full.timeline.len());
+
+        // Retry turn 2 with edited text: still two user turns, last one edited.
+        let retried = engine
+            .retry_turn(sess.id, 2, Some("second, edited".into()))
+            .await
+            .expect("retry");
+        let prompts: Vec<_> = retried
+            .timeline
+            .iter()
+            .filter_map(|e| match e {
+                TimelineEntry::UserPrompt { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prompts, vec!["first".to_string(), "second, edited".to_string()]);
+
+        // Pin toggles.
+        assert!(engine.toggle_pin(sess.id).await.expect("pin").pinned);
     }
 }

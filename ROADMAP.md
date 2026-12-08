@@ -6,13 +6,15 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Git repository + baseline commit.
 - **Daemon security:** per-launch bearer token, loopback `Host` allow-list (DNS-rebinding), `Origin` must match, no CORS. Token injected into the UI; `ox` reads `~/.oxide/daemon.token`.
 
-## 🚧 Chunk 1 — UI polish, Simple/Pro mode, message actions, usage UI
+## ✅ Chunk 1 — UI polish, Simple/Pro mode, message actions, usage UI
 - Global scrollbar fix (thin themed scrollbars, no horizontal bar on inspector tabs); strip Windows `\\?\` prefixes from paths.
 - `[SIMPLE | PRO]` switch. Simple = 2-pane chat (hides inspector, HALT PC, MCP, worktree, /compact). Pro = full 3-pane with collapsible left/right rails.
 - Under every message: `COPY`, `⑂ FORK` (new chat from that turn), `↻ RETRY` (re-run the user turn). Syntax-highlighted code blocks with per-block COPY. Long CLI errors collapse to a one-line summary.
 - Per-turn driver/model badge stored on each turn (old replies keep their real driver after a switch).
 - Usage popover: 5h + weekly bars (green → amber → red), live reset countdowns, per provider; sidebar search (`Ctrl+F`) and pinned (`★`) chats.
 - Motion: animated tab indicator, panel collapse, message entry, typing shimmer; respects `prefers-reduced-motion`.
+- Real usage data: Codex `rate_limits` from rollout logs (LIVE), Claude 5h blocks estimated from local JSONL (EST), Gemini daily reset at Pacific midnight, manual calibration (MAN) with staleness.
+- Codex default model = the last model that actually answered (config.toml may name one the plan can't use).
 
 ## ⏳ Chunk 2 — Universal chat importer + "Continue Anywhere"
 - Rust parsers in `oxide-core::import`: Claude Code (`~/.claude/projects/*/*.jsonl`), Codex (`~/.codex/sessions/**/rollout-*.jsonl`), Gemini CLI / Antigravity (`~/.gemini/…`), OpenCode (its storage dir). Each parser is tolerant (skips unknown records) and tested against fixture files.

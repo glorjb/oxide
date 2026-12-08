@@ -6,8 +6,9 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(name = "ox", about = "OXIDE companion CLI for the local Rust multi-agent daemon")]
 struct Cli {
-    #[arg(long, default_value = "http://127.0.0.1:4096")]
-    daemon: String,
+    /// Daemon URL (defaults to ~/.oxide/daemon.url written by the daemon, then http://127.0.0.1:4096)
+    #[arg(long, env = "OXIDE_DAEMON")]
+    daemon: Option<String>,
 
     /// API token (defaults to $OXIDE_TOKEN, then ~/.oxide/daemon.token written by the daemon)
     #[arg(long, env = "OXIDE_TOKEN", hide_env_values = true)]
@@ -84,7 +85,14 @@ async fn main() -> Result<()> {
         format!("Bearer {token}").parse()?,
     );
     let client = reqwest::Client::builder().default_headers(headers).build()?;
-    let base = cli.daemon.trim_end_matches('/');
+    let daemon = cli
+        .daemon
+        .clone()
+        .or_else(|| std::fs::read_to_string(oxide_home().join("daemon.url")).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:4096".into());
+    let base = daemon.trim_end_matches('/');
 
     match cli.command {
         Commands::Status => {

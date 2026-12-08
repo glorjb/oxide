@@ -5,6 +5,7 @@ pub mod extensions;
 pub mod ports;
 pub mod report;
 pub mod storage;
+pub mod usage;
 pub mod voice;
 pub mod worktree;
 

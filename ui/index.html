@@ -79,9 +79,11 @@
     aside.right { width: 350px; flex-shrink: 0; display: flex; flex-direction: column; background: color-mix(in srgb, var(--sidebar) 92%, transparent); border-left: 1px var(--border-style) var(--border); }
     main.center { flex: 1; display: flex; flex-direction: column; min-width: 0; background: transparent; }
 
-    .scroll { flex: 1; overflow-y: auto; padding: 10px; }
-    .scroll::-webkit-scrollbar { width: 5px; }
-    .scroll::-webkit-scrollbar-thumb { background: var(--border); }
+    .scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 10px; }
+
+    /* Thin themed scrollbars everywhere; nothing scrolls sideways unless it must (code). */
+    #app, #app * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; }
+    #app pre, #app code { user-select: text; }
 
     .session-btn {
       width: 100%; text-align: left; padding: 8px; margin-bottom: 6px;
@@ -104,9 +106,7 @@
     }
     .task-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px var(--border-style) var(--border); }
 
-    .timeline { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; user-select: text; }
-    .timeline::-webkit-scrollbar { width: 5px; }
-    .timeline::-webkit-scrollbar-thumb { background: var(--border); }
+    .timeline { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; user-select: text; scroll-behavior: smooth; }
 
     .anim-in { animation: slideIn 240ms var(--ease) both; }
     @keyframes slideIn { from { opacity: 0; transform: translateY(8px) scale(0.992); } to { opacity: 1; transform: translateY(0) scale(1); } }
@@ -150,6 +150,90 @@
     .cmd-modal { width: 100%; max-width: 520px; border: 1px var(--border-style) var(--primary); border-radius: var(--r); background: var(--card); overflow: hidden; animation: slideIn 160ms var(--ease) both; }
     .diff-add { background: color-mix(in srgb, var(--success) 16%, transparent); display: block; padding: 0 4px; }
     .diff-del { background: color-mix(in srgb, var(--error) 16%, transparent); display: block; padding: 0 4px; }
+    /* ---------- Simple / Pro layout ---------- */
+    aside.left, aside.right { transition: width 300ms var(--ease), opacity 220ms var(--ease), border-color 200ms var(--ease); overflow: hidden; }
+    aside.left > * { min-width: 248px; }
+    aside.right > * { min-width: 350px; }
+    #app.left-collapsed aside.left { width: 0; opacity: 0; border-right-color: transparent; }
+    #app.right-collapsed aside.right,
+    #app.mode-simple aside.right { width: 0; opacity: 0; border-left-color: transparent; }
+    #app.mode-simple .pro-only { display: none !important; }
+    #app.mode-simple .timeline { padding-left: max(20px, calc((100% - 860px) / 2)); padding-right: max(20px, calc((100% - 860px) / 2)); }
+    #app.mode-simple .composer-wrap { padding-left: max(14px, calc((100% - 880px) / 2)); padding-right: max(14px, calc((100% - 880px) / 2)); }
+    .rail-btn { width: 22px; height: 22px; display: inline-grid; place-items: center; border: 1px var(--border-style) var(--border); border-radius: var(--r); color: var(--muted); font-size: 11px; flex-shrink: 0; }
+    .rail-btn:hover { color: var(--fg); border-color: var(--primary); }
+
+    /* Segmented control with a sliding indicator (mode switch, inspector tabs). */
+    .seg { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border: 1px var(--border-style) var(--border); border-radius: var(--r); padding: 2px; background: var(--bg); min-width: 0; }
+    .seg > button { position: relative; z-index: 1; padding: 3px 7px; font-size: 10px; letter-spacing: .05em; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color 220ms var(--ease); }
+    .seg > button:hover { color: var(--fg); }
+    .seg > button.on { color: var(--primary-fg); font-weight: 700; }
+    .seg > .seg-ind { position: absolute; z-index: 0; top: 2px; bottom: 2px; left: 0; width: 0; background: var(--primary); border-radius: max(0px, calc(var(--r) - 1px)); transition: transform 320ms var(--ease), width 320ms var(--ease); }
+    #inspector-tabs { flex: 1; }
+
+    /* ---------- Messages ---------- */
+    .msg { position: relative; }
+    .msg-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; opacity: .45; transition: opacity 180ms var(--ease); }
+    .msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
+    .act { font-family: var(--font-mono); font-size: 10px; padding: 2px 7px; border: 1px var(--border-style) var(--border); border-radius: var(--r); color: var(--muted); background: transparent; }
+    .act:hover { color: var(--fg); border-color: var(--primary); transform: translateY(-1px); }
+    .act.ok { color: var(--success); border-color: var(--success); }
+    .badge { font-family: var(--font-mono); font-size: 10px; padding: 1px 6px; border-radius: var(--r); border: 1px var(--border-style) var(--border); color: var(--muted); white-space: nowrap; }
+    .badge.drv { color: var(--fg); border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); }
+    .md p { margin: 0 0 8px; } .md p:last-child { margin-bottom: 0; }
+    .md h1, .md h2, .md h3 { margin: 12px 0 6px; font-size: 1.08em; } .md h1 { font-size: 1.2em; }
+    .md ul, .md ol { margin: 4px 0 8px 20px; } .md li { margin: 2px 0; }
+    .md a { color: var(--primary); }
+    .md blockquote { margin: 6px 0; padding-left: 10px; border-left: 2px solid var(--border); color: var(--muted); }
+    .code { margin: 10px 0; border: 1px var(--border-style) var(--border); border-radius: calc(var(--r) + 2px); background: var(--bg); overflow: hidden; }
+    .code-head { display: flex; justify-content: space-between; align-items: center; padding: 3px 6px 3px 10px; font-family: var(--font-mono); font-size: 10px; color: var(--muted); border-bottom: 1px var(--border-style) var(--border); background: color-mix(in srgb, var(--card) 65%, var(--bg)); letter-spacing: .05em; }
+    .code pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; white-space: pre; tab-size: 4; }
+    .tk-k { color: var(--primary); font-weight: 600; }
+    .tk-s { color: color-mix(in srgb, var(--warning) 80%, var(--fg)); }
+    .tk-c { color: var(--muted); font-style: italic; }
+    .tk-n { color: color-mix(in srgb, var(--success) 85%, var(--fg)); }
+    .tk-f { color: color-mix(in srgb, var(--primary) 55%, var(--fg)); }
+    .err-card { border-color: color-mix(in srgb, var(--error) 60%, var(--border)) !important; }
+    .err-card summary { list-style: none; display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
+    .err-card summary::-webkit-details-marker { display: none; }
+    .err-card pre { margin-top: 8px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 11px; }
+    .caret { display: inline-block; width: .55em; height: 1em; vertical-align: -2px; background: var(--primary); margin-left: 2px; animation: blinkStep 1s steps(2, start) infinite; }
+    .shimmer { background: linear-gradient(90deg, var(--muted) 0%, var(--fg) 45%, var(--muted) 90%); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }
+    @keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+    .edit-box { width: 100%; min-height: 70px; padding: 8px; font-size: 13px; resize: vertical; }
+
+    /* ---------- Sidebar ---------- */
+    .search { width: 100%; padding: 5px 8px; font-size: 11px; }
+    .fleet-label { font-size: 9px; letter-spacing: .1em; color: var(--muted); margin: 6px 2px 4px; }
+    .star { color: var(--muted); font-size: 12px; } .star.on { color: var(--warning); }
+    .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); margin-right: 5px; vertical-align: 1px; }
+    .dot.thinking, .dot.running { background: var(--primary); animation: pulseDot 1s ease-in-out infinite; }
+    .dot.error { background: var(--error); } .dot.ready_to_review { background: var(--success); }
+    @keyframes pulseDot { 50% { transform: scale(1.6); opacity: .5; } }
+    .usage-btn { width: 100%; text-align: left; padding: 8px 10px; border-top: 1px var(--border-style) var(--border); display: flex; flex-direction: column; gap: 5px; font-size: 10px; }
+    .usage-btn:hover { background: color-mix(in srgb, var(--card) 70%, transparent); }
+
+    /* ---------- Usage popover ---------- */
+    .popover { position: fixed; z-index: 96; width: 360px; max-height: 72vh; overflow-y: auto; border: 1px var(--border-style) var(--border); border-radius: calc(var(--r) + 4px); background: var(--card); box-shadow: 0 22px 60px -14px rgba(0,0,0,.6); padding: 12px; display: none; }
+    .popover.open { display: block; animation: popIn 220ms var(--ease) both; }
+    @keyframes popIn { from { opacity: 0; transform: translateY(-8px) scale(.97); } to { opacity: 1; transform: none; } }
+    .q-card { padding: 10px; border: 1px var(--border-style) var(--border); border-radius: var(--r); margin-bottom: 8px; background: color-mix(in srgb, var(--bg) 50%, var(--card)); }
+    .q-card.active { border-color: var(--primary); }
+    .q-row { display: grid; grid-template-columns: 52px 1fr auto; gap: 8px; align-items: center; margin-top: 7px; font-size: 10px; }
+    .qbar { height: 7px; border-radius: 7px; background: color-mix(in srgb, var(--muted) 18%, transparent); overflow: hidden; }
+    .qbar > i { display: block; height: 100%; border-radius: inherit; transition: width 700ms var(--ease), background-color 300ms; }
+    .qbar.unknown > i { width: 100% !important; background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--muted) 28%, transparent) 0 5px, transparent 5px 10px); background-size: 14px 14px; animation: stripe 1s linear infinite; }
+    @keyframes stripe { to { background-position: 14px 0; } }
+    .src { font-size: 9px; padding: 0 5px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); letter-spacing: .05em; }
+    .src.live { color: var(--success); border-color: color-mix(in srgb, var(--success) 50%, transparent); }
+    .src.estimated { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 50%, transparent); }
+    .mini-bars { display: inline-flex; gap: 3px; align-items: center; }
+    .mini-bars .qbar { width: 34px; height: 5px; }
+
+    @media (prefers-reduced-motion: reduce) {
+      #app *, #app *::before, #app *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
+    }
+
     .md-pre { margin: 8px 0; padding: 10px; border: 1px var(--border-style) var(--border); border-radius: var(--r); background: var(--bg); overflow-x: auto; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; white-space: pre; }
     .md-code { padding: 1px 4px; border: 1px var(--border-style) var(--border); border-radius: var(--r); background: var(--bg); font-family: var(--font-mono); font-size: 11.5px; }
   </style>
@@ -163,15 +247,20 @@
     <div class="row">
       <div class="brand-mark">OX</div>
       <strong>OXIDE</strong>
+      <div class="seg" id="mode-seg" title="Simple: just chat · Pro: full control center (Ctrl+\)">
+        <span class="seg-ind"></span>
+        <button data-mode="simple" onclick="setUiMode('simple')">SIMPLE</button>
+        <button data-mode="pro" onclick="setUiMode('pro')">PRO</button>
+      </div>
       <button class="pill" id="folder-pill" onclick="pickProjectFolder()" title="Pick local project folder">DIR: .</button>
       <span id="daemon-status" class="muted">connecting...</span>
-      <div id="port-pills" class="row" style="gap:4px;"></div>
+      <div id="port-pills" class="row pro-only" style="gap:4px;"></div>
     </div>
 
     <div class="row">
-      <button class="pill" onclick="openSettings('usage')" id="top-quota-pill">QUOTA // $0.00</button>
-      <button class="pill" onclick="openSettings('mcp')" id="top-mcp-pill">MCP:0</button>
-      <button class="pill pill-danger" id="pc-kill-btn" onclick="haltPcControl()" title="Global PC Control Emergency Kill Switch">■ HALT PC</button>
+      <button class="pill" onclick="toggleUsagePopover(event)" id="top-quota-pill" title="Subscription usage & resets">USAGE</button>
+      <button class="pill pro-only" onclick="openSettings('mcp')" id="top-mcp-pill">MCP:0</button>
+      <button class="pill pill-danger pro-only" id="pc-kill-btn" onclick="haltPcControl()" title="Global PC Control Emergency Kill Switch">■ HALT PC</button>
 
       <select id="theme-select" onchange="setTheme(this.value)" class="pill">
         <option value="carbon">CARBON</option>
@@ -211,16 +300,17 @@
           <button class="pill" id="filter-active" style="flex:1; padding:3px;" onclick="state.showArchived=false; renderFleet();">ACTIVE</button>
           <button class="pill" id="filter-archived" style="flex:1; padding:3px;" onclick="state.showArchived=true; renderFleet();">ARCHIVED</button>
         </div>
+        <input id="fleet-search" class="search" placeholder="Search chats…  Ctrl+F" oninput="state.search=this.value; renderFleet();" onkeydown="if(event.key==='Escape'){this.value=''; state.search=''; renderFleet(); this.blur();}" />
       </div>
       <div id="fleet-list" class="scroll"></div>
-      <div id="quota-dock" style="padding:10px; border-top:1px var(--border-style) var(--border); font-size:11px;"></div>
+      <button id="usage-dock" class="usage-btn mono" onclick="toggleUsagePopover(event)" title="Subscription usage & resets"></button>
     </aside>
 
     <!-- MAIN WORKSPACE -->
     <div id="workspace-pane" style="flex:1; display:flex; min-width:0;">
       <main class="center">
         <div id="session-header" class="section-bar mono"></div>
-        <div id="task-strip" class="task-strip mono" style="display:none;"></div>
+        <div id="task-strip" class="task-strip mono pro-only" style="display:none;"></div>
         <div id="timeline" class="timeline"></div>
 
         <!-- COMPOSER -->
@@ -246,8 +336,8 @@
                 <button class="pill" id="stt-btn" onclick="toggleSttMic()" title="Voice STT Push-to-Talk">◉ MIC</button>
               </div>
               <div class="row" style="gap:6px;">
-                <button class="pill" onclick="compactActiveSession()" title="Compact conversation context (/compact)">/COMPACT</button>
-                <button class="pill" onclick="exportReport()">EXPORT MD</button>
+                <button class="pill pro-only" onclick="compactActiveSession()" title="Compact conversation context (/compact)">/COMPACT</button>
+                <button class="pill pro-only" onclick="exportReport()">EXPORT MD</button>
                 <button class="pill pill-danger" id="stop-btn" style="display:none;" onclick="stopActiveSession()">■ STOP</button>
                 <button class="pill pill-primary" onclick="sendPrompt()">RUN ↵</button>
               </div>
@@ -259,16 +349,16 @@
       <!-- RIGHT INSPECTOR -->
       <aside class="right mono">
         <div class="section-bar" style="padding:0 8px;">
-          <div class="row" style="gap:3px; flex-wrap:nowrap; overflow-x:auto;">
-            <button class="pill" id="itab-files" onclick="setInspector('files')">FILES</button>
-            <button class="pill" id="itab-diff" onclick="setInspector('diff')">DIFF</button>
-            <button class="pill" id="itab-term" onclick="setInspector('term')">TERM</button>
-            <button class="pill" id="itab-tasks" onclick="setInspector('tasks')">TASKS</button>
-            <button class="pill" id="itab-web" onclick="setInspector('web')">WEB</button>
-            <button class="pill" id="itab-mcp" onclick="setInspector('mcp')">MCP</button>
-            <button class="pill" id="itab-memory" onclick="setInspector('memory')">MEM</button>
+          <div class="seg" id="inspector-tabs">
+            <span class="seg-ind"></span>
+            <button id="itab-files" onclick="setInspector('files')">FILES</button>
+            <button id="itab-diff" onclick="setInspector('diff')">DIFF</button>
+            <button id="itab-term" onclick="setInspector('term')">TERM</button>
+            <button id="itab-tasks" onclick="setInspector('tasks')">TASKS</button>
+            <button id="itab-web" onclick="setInspector('web')">WEB</button>
+            <button id="itab-mcp" onclick="setInspector('mcp')">MCP</button>
+            <button id="itab-memory" onclick="setInspector('memory')">MEM</button>
           </div>
-          <button class="pill" onclick="refreshPorts()" title="Rescan localhost dev ports">↻</button>
         </div>
         <div id="inspector-body" class="scroll"></div>
       </aside>
@@ -316,6 +406,7 @@
     </div>
   </div>
 
+  <div id="usage-popover" class="popover mono" role="dialog" aria-label="Subscription usage"></div>
   <div id="toast" class="toast mono"></div>
 </div>
 
@@ -407,8 +498,49 @@
     voice: null,
     extensions: null,
     pcArmed: false,
-    browserUrl: 'about:blank'
+    browserUrl: 'about:blank',
+    uiMode: savedPrefs.uiMode || 'simple',
+    leftCollapsed: savedPrefs.leftCollapsed ?? false,
+    rightCollapsed: savedPrefs.rightCollapsed ?? false,
+    search: '',
+    editingEntry: null,
+    usageOpen: false
   };
+
+  const DRIVER_LABEL = {
+    claude_cli: 'CLAUDE CODE', codex_cli: 'CODEX', gemini_cli: 'GEMINI CLI', open_code_cli: 'OPENCODE',
+    groq_api: 'GROQ', local_server: 'LOCAL GPU', open_ai_compatible: 'OPENAI API', mock: 'OXIDE SIM'
+  };
+  const driverLabel = d => DRIVER_LABEL[d] || String(d || '?').toUpperCase();
+
+  /** Safe value for an inline handler inside a double-quoted HTML attribute. */
+  function jsArg(v) { return esc(JSON.stringify(v)); }
+  /** Windows canonical paths come back as \\?\C:\...; show them the normal way. */
+  function cleanPath(p) {
+    const str = String(p ?? '');
+    if (str.startsWith('\\\\?\\UNC\\')) return '\\\\' + str.slice(8);
+    if (str.startsWith('\\\\?\\')) return str.slice(4);
+    return str;
+  }
+  function relTime(iso) {
+    const d = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (!isFinite(d)) return '';
+    if (d < 60) return 'now';
+    if (d < 3600) return Math.floor(d / 60) + 'm';
+    if (d < 86400) return Math.floor(d / 3600) + 'h';
+    return Math.floor(d / 86400) + 'd';
+  }
+  function fmtCountdown(iso) {
+    if (!iso) return '—';
+    let sec = Math.max(0, Math.floor((new Date(iso).getTime() - Date.now()) / 1000));
+    const d = Math.floor(sec / 86400); sec %= 86400;
+    const h = Math.floor(sec / 3600); sec %= 3600;
+    const m = Math.floor(sec / 60); const s2 = sec % 60;
+    if (d > 0) return `${d}d ${h}h ${String(m).padStart(2, '0')}m`;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+    return `${m}m ${String(s2).padStart(2, '0')}s`;
+  }
+  const pctColor = p => p == null ? 'var(--muted)' : p > 50 ? 'var(--success)' : p > 20 ? 'var(--warning)' : 'var(--error)';
 
   // Per-launch API token, injected by the daemon into this page (see oxide-daemon/src/auth.rs).
   const OXIDE_TOKEN = document.querySelector('meta[name="oxide-token"]')?.content || '';
@@ -416,6 +548,11 @@
   async function api(path, opts = {}) {
     const headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + OXIDE_TOKEN, ...(opts.headers || {}) };
     const res = await fetch(API + path, { ...opts, headers });
+    if (res.status === 401) {
+      // Daemon restarted with a new per-launch token: reload once to pick it up.
+      const last = Number(sessionStorage.getItem('oxide_reauth') || 0);
+      if (Date.now() - last > 10000) { sessionStorage.setItem('oxide_reauth', String(Date.now())); location.reload(); }
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: res.statusText }));
       throw new Error(err.error || res.statusText);
@@ -432,6 +569,8 @@
 
   async function bootstrap() {
     applyTheme();
+    applyLayout();
+    setupComposer();
     document.documentElement.style.fontSize = state.fontSize + 'px';
     if (!window.ipc) {
       const wc = document.getElementById('win-controls');
@@ -501,7 +640,11 @@
         if (state.settingsOpen) renderSettings();
       }
     };
-    ws.onclose = () => setTimeout(connectWs, 2000);
+    ws.onclose = () => setTimeout(async () => {
+      // A restarted daemon rejects our old token; the api() 401 handler reloads the page.
+      try { await api('/api/health'); } catch {}
+      connectWs();
+    }, 2000);
   }
 
   async function createNewSession() {
@@ -523,12 +666,29 @@
     document.getElementById('prompt-input').focus();
   }
 
+  /* ---------- Composer QoL ---------- */
+  function setupComposer() {
+    const inp = document.getElementById('prompt-input');
+    const grow = () => { inp.style.height = 'auto'; inp.style.height = Math.min(inp.scrollHeight, Math.round(innerHeight * 0.4)) + 'px'; };
+    inp.addEventListener('input', grow);
+    inp.addEventListener('keydown', e => {
+      // Up in an empty composer recalls your last prompt in this chat.
+      if (e.key === 'ArrowUp' && !inp.value) {
+        const s = activeSession();
+        const last = [...(s?.timeline || [])].reverse().find(x => x.type === 'user_prompt');
+        if (last) { e.preventDefault(); inp.value = last.text; grow(); }
+      }
+    });
+  }
+
   async function sendPrompt() {
     const inp = document.getElementById('prompt-input');
     const text = inp.value.trim();
     const sess = activeSession();
     if (!text || !sess) return;
+    if (sess.status === 'thinking' || sess.status === 'running') { toast('Still working — Esc to stop first'); return; }
     inp.value = '';
+    inp.style.height = '';
     const attachments = [...state.attachments];
     state.attachments = [];
     renderAttachBar();
@@ -539,7 +699,7 @@
       });
       const idx = state.sessions.findIndex(s => s.id === updated.id);
       if (idx >= 0) state.sessions[idx] = updated;
-      state.quotas = await api('/api/quotas');
+      refreshQuotas();
       await loadGitDiff(updated.repo_path || state.fsDir);
       renderAll();
       if (state.voice && state.voice.speak_status_updates && 'speechSynthesis' in window) {
@@ -774,7 +934,10 @@
         backdropMode: state.backdropMode,
         fontSize: state.fontSize,
         defaultAutonomy: state.defaultAutonomy,
-        autoWorktree: state.autoWorktree
+        autoWorktree: state.autoWorktree,
+        uiMode: state.uiMode,
+        leftCollapsed: state.leftCollapsed,
+        rightCollapsed: state.rightCollapsed
       }));
     } catch {}
   }
@@ -824,6 +987,45 @@
     toast('Backdrop -> ' + m.toUpperCase());
   }
 
+  /* ---------- Simple / Pro + collapsible rails ---------- */
+  function applyLayout() {
+    const app = document.getElementById('app');
+    app.classList.toggle('mode-simple', state.uiMode === 'simple');
+    app.classList.toggle('mode-pro', state.uiMode === 'pro');
+    app.classList.toggle('left-collapsed', !!state.leftCollapsed);
+    app.classList.toggle('right-collapsed', state.uiMode === 'pro' && !!state.rightCollapsed);
+    document.querySelectorAll('#mode-seg > button').forEach(b => b.classList.toggle('on', b.dataset.mode === state.uiMode));
+    positionSeg('mode-seg');
+    setTimeout(() => positionSeg('inspector-tabs'), 320);
+  }
+  function setUiMode(mode) {
+    if (state.uiMode === mode) return;
+    state.uiMode = mode;
+    persistPrefs();
+    applyLayout();
+    renderHeader();
+    toast(mode === 'simple' ? 'Simple mode: just the chat' : 'Pro mode: full control center');
+  }
+  function toggleRail(side) {
+    if (side === 'left') state.leftCollapsed = !state.leftCollapsed;
+    else if (state.uiMode === 'simple') { state.rightCollapsed = false; setUiMode('pro'); }
+    else state.rightCollapsed = !state.rightCollapsed;
+    persistPrefs();
+    applyLayout();
+    renderHeader();
+  }
+  /** Slides a segmented control's indicator under its active button. */
+  function positionSeg(id) {
+    const seg = document.getElementById(id);
+    const ind = seg?.querySelector('.seg-ind');
+    const on = seg?.querySelector('button.on');
+    if (!ind) return;
+    if (!on || !on.offsetWidth) { ind.style.width = '0px'; return; }
+    ind.style.width = on.offsetWidth + 'px';
+    ind.style.transform = `translateX(${on.offsetLeft - 2}px)`;
+  }
+  addEventListener('resize', () => { positionSeg('mode-seg'); positionSeg('inspector-tabs'); });
+
   function toggleSettings() {
     state.settingsOpen = !state.settingsOpen;
     document.getElementById('workspace-pane').style.display = state.settingsOpen ? 'none' : 'flex';
@@ -848,6 +1050,8 @@
       state.fsEntries = res.entries;
       state.previewPath = null;
       state.previewContent = null;
+      res.dir = cleanPath(res.dir);
+      if (res.parent) res.parent = cleanPath(res.parent);
       const parts = res.dir.replace(/\\/g, '/').split('/').filter(Boolean);
       const shortName = parts[parts.length - 1] || res.dir;
       document.getElementById('folder-pill').textContent = 'DIR: ' + shortName;
@@ -983,24 +1187,137 @@
   }
 
   async function saveLinkedLimits() {
+    const num = id => { const el = document.getElementById(id); if (!el || el.value === '') return null; const v = parseFloat(el.value); return isFinite(v) ? Math.max(0, Math.min(100, v)) : null; };
     const payload = state.quotas.map((q, idx) => {
-      const fhEl = document.getElementById(`q-5h-${idx}`);
-      const wkEl = document.getElementById(`q-wk-${idx}`);
-      const budEl = document.getElementById(`q-bud-${idx}`);
+      const wr = document.getElementById(`q-wr-${idx}`)?.value;
+      const bud = document.getElementById(`q-bud-${idx}`);
       return {
         provider: q.provider,
-        five_hour_percent_remaining: fhEl ? parseFloat(fhEl.value) : q.five_hour_percent_remaining,
-        weekly_percent_remaining: wkEl ? parseFloat(wkEl.value) : q.weekly_percent_remaining,
-        usd_monthly_budget: budEl && budEl.value !== '' ? parseFloat(budEl.value) : q.usd_monthly_budget
+        five_hour_percent_remaining: num(`q-5h-${idx}`),
+        weekly_percent_remaining: num(`q-wk-${idx}`),
+        weekly_resets_at: wr ? new Date(wr).toISOString() : null,
+        usd_monthly_budget: bud && bud.value !== '' ? parseFloat(bud.value) : (q.usd_monthly_budget ?? null)
       };
     });
     try {
       state.quotas = await api('/api/quotas', { method: 'PUT', body: JSON.stringify(payload) });
       renderAll();
       renderSettings();
-      toast('Saved linked 5h / Weekly & API limits');
+      toast('Saved usage calibration');
     } catch (e) { toast('Save error: ' + e.message); }
   }
+
+  /* ---------- Usage: pill, dock, popover ---------- */
+  async function refreshQuotas() {
+    try { state.quotas = await api('/api/quotas'); renderUsagePill(); renderUsageDock(); if (state.usageOpen) renderUsagePopover(); } catch {}
+  }
+
+  const SUBSCRIPTION_DRIVERS = ['claude_cli', 'codex_cli', 'gemini_cli'];
+  function quotaFor(driver) { return state.quotas.find(q => q.driver === driver); }
+  /** The window that will run out first: the lowest known %, else the soonest reset. */
+  function tightestWindow(q) {
+    const ws = (q?.windows || []);
+    const known = ws.filter(w => w.percent_remaining != null).sort((a, b) => a.percent_remaining - b.percent_remaining);
+    return known[0] || ws.filter(w => w.resets_at).sort((a, b) => new Date(a.resets_at) - new Date(b.resets_at))[0] || ws[0] || null;
+  }
+  function barHtml(w) {
+    const p = w?.percent_remaining;
+    return `<div class="qbar ${p == null ? 'unknown' : ''}" title="${p == null ? '% unknown — calibrate in Settings → Usage' : Math.round(p) + '% left'}"><i style="width:${p == null ? 100 : Math.max(2, p)}%; background:${pctColor(p)};"></i></div>`;
+  }
+  function usageRows(q) {
+    if (!q.windows?.length) return `<div class="muted" style="font-size:10px;">${esc(q.note || 'No limits reported.')}</div>`;
+    return q.windows.map(w => `
+      <div class="q-row">
+        <span>${esc(w.label.toUpperCase())} <span class="src ${esc(w.source)}">${w.source === 'live' ? 'LIVE' : w.source === 'estimated' ? 'EST' : w.source === 'manual' ? 'MAN' : '?'}</span></span>
+        ${barHtml(w)}
+        <span style="text-align:right; min-width:92px;">
+          <strong style="color:${pctColor(w.percent_remaining)};">${w.percent_remaining == null ? '—' : Math.round(w.percent_remaining) + '%'}</strong>
+          <span class="muted"> · ${w.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : (w.label === '5h' ? 'idle' : '—')}</span>
+        </span>
+      </div>`).join('');
+  }
+
+  function renderUsagePill() {
+    const pill = document.getElementById('top-quota-pill');
+    if (!pill) return;
+    const s = activeSession();
+    const q = s && quotaFor(s.driver);
+    if (q && SUBSCRIPTION_DRIVERS.includes(q.driver) && q.windows?.length) {
+      const w = tightestWindow(q);
+      pill.innerHTML = `<span class="mini-bars">${esc(driverLabel(q.driver))} ${esc(w.label)} ${barHtml(w)} ${w.percent_remaining != null ? Math.round(w.percent_remaining) + '%' : ''}${w.resets_at ? ` · <span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : ''}</span>`;
+    } else {
+      const totalUsd = state.quotas.reduce((acc, x) => acc + (x.usd_spent_today || 0), 0);
+      pill.textContent = `USAGE · $${totalUsd.toFixed(2)} today`;
+    }
+  }
+
+  function renderUsageDock() {
+    const dock = document.getElementById('usage-dock');
+    if (!dock) return;
+    const subs = state.quotas.filter(q => SUBSCRIPTION_DRIVERS.includes(q.driver) && q.connected);
+    dock.innerHTML = `<span class="muted" style="letter-spacing:.1em;">USAGE ▸</span>` + (subs.map(q => {
+      const w = tightestWindow(q);
+      return `<span style="display:grid; grid-template-columns: 70px 1fr auto; gap:6px; align-items:center;">
+        <span>${esc(driverLabel(q.driver))}</span>${barHtml(w)}
+        <span class="muted">${w?.resets_at ? `<span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : '—'}</span>
+      </span>`;
+    }).join('') || '<span class="muted">No subscription CLIs found</span>');
+  }
+
+  function renderUsagePopover() {
+    const pop = document.getElementById('usage-popover');
+    const s = activeSession();
+    const ordered = [...state.quotas].sort((a, b) => (b.driver === s?.driver) - (a.driver === s?.driver));
+    pop.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong style="letter-spacing:.08em;">USAGE & RESETS</strong>
+        <span class="row" style="gap:4px;">
+          <button class="act" onclick="refreshQuotas()" title="Re-read the CLI logs">↻</button>
+          <button class="act" onclick="closeUsagePopover(); openSettings('usage');">CALIBRATE</button>
+        </span>
+      </div>
+      ${ordered.map(q => `
+        <div class="q-card ${q.driver === s?.driver ? 'active' : ''}">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <strong style="font-size:11px;">${esc(q.provider)}${q.plan ? ` <span class="badge">${esc(q.plan.toUpperCase())}</span>` : ''}</strong>
+            <span style="font-size:10px; color:${q.connected ? 'var(--success)' : 'var(--muted)'};">${q.connected ? '●' : '○'}${q.usd_spent_today > 0 ? ' $' + q.usd_spent_today.toFixed(3) : ''}</span>
+          </div>
+          ${q.windows?.length ? usageRows(q) : ''}
+          ${q.window_tokens ? `<div class="muted" style="font-size:10px; margin-top:6px;">${q.window_tokens.toLocaleString()} tokens in this 5h window</div>` : ''}
+          ${q.note ? `<div class="muted" style="font-size:10px; margin-top:6px; line-height:1.5;">${esc(q.note)}</div>` : ''}
+        </div>`).join('')}`;
+  }
+
+  function toggleUsagePopover(ev) {
+    ev?.stopPropagation();
+    if (state.usageOpen) return closeUsagePopover();
+    const pop = document.getElementById('usage-popover');
+    renderUsagePopover();
+    const r = ev?.currentTarget?.getBoundingClientRect();
+    const w = 360;
+    if (r) {
+      const left = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8);
+      const openUp = r.top > innerHeight / 2;
+      pop.style.left = left + 'px';
+      pop.style.top = openUp ? '' : (r.bottom + 6) + 'px';
+      pop.style.bottom = openUp ? (innerHeight - r.top + 6) + 'px' : '';
+    }
+    pop.classList.add('open');
+    state.usageOpen = true;
+    refreshQuotas();
+  }
+  function closeUsagePopover() {
+    document.getElementById('usage-popover')?.classList.remove('open');
+    state.usageOpen = false;
+  }
+  addEventListener('click', e => { if (state.usageOpen && !e.target.closest('#usage-popover')) closeUsagePopover(); });
+
+  // Live countdowns without re-rendering anything else.
+  setInterval(() => {
+    document.querySelectorAll('.cd[data-at]').forEach(el => { el.textContent = fmtCountdown(el.dataset.at); });
+  }, 1000);
+  // Re-read usage once a minute (cheap: the daemon only parses newly appended log bytes).
+  setInterval(() => { if (!document.hidden) refreshQuotas(); }, 60000);
 
   async function pickProjectFolder() {
     try {
@@ -1035,7 +1352,7 @@
           ◆ ALL WORKSPACES
         </button>
         ${state.workspaces.map(w => `
-          <button class="pill" style="text-align:left; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border-color:${state.activeWorkspacePath === w.path ? 'var(--primary)' : 'var(--border)'};" title="${esc(w.path)}" onclick="selectWorkspace(${JSON.stringify(w.path)})">
+          <button class="pill" style="text-align:left; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border-color:${state.activeWorkspacePath === w.path ? 'var(--primary)' : 'var(--border)'};" title="${esc(cleanPath(w.path))}" onclick="selectWorkspace(${jsArg(w.path)})">
             ▸ ${esc(w.name)}
           </button>
         `).join('')}
@@ -1049,62 +1366,78 @@
       fArc.style.borderColor = state.showArchived ? 'var(--primary)' : 'var(--border)';
     }
 
-    const norm = p => String(p || '').replace(/\\/g, '/').toLowerCase();
+    const norm = p => cleanPath(p).replace(/\\/g, '/').toLowerCase();
+    const q = (state.search || '').trim().toLowerCase();
     const visible = state.sessions.filter(s => {
       if (Boolean(s.archived) !== state.showArchived) return false;
       if (state.activeWorkspacePath && norm(s.repo_path) !== norm(state.activeWorkspacePath)) return false;
+      if (q) {
+        const said = (s.timeline || []).map(e => e.type === 'user_prompt' || e.type === 'assistant_message' ? e.text : '').join(' ');
+        const hay = [s.name, driverLabel(s.driver), s.model, cleanPath(s.repo_path), said].join(' ').toLowerCase();
+        if (!q.split(/\s+/).every(t => hay.includes(t))) return false;
+      }
       return true;
-    });
+    }).sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
 
-    const box = document.getElementById('fleet-list');
-    box.innerHTML = visible.map(s => `
-      <div class="session-btn ${s.id === state.activeId ? 'active' : ''}" style="cursor:pointer;" onclick="state.activeId='${s.id}'; if(state.settingsOpen) toggleSettings(); renderAll();">
+    const item = s => `
+      <div class="session-btn ${s.id === state.activeId ? 'active' : ''}" style="cursor:pointer;" onclick="selectSession('${s.id}')">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-          <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.name)}">${esc(s.name)}</strong>
-          <div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">
+          <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.name)}"><span class="dot ${esc(s.status)}"></span>${esc(s.name)}</strong>
+          <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+            <button class="star ${s.pinned ? 'on' : ''}" onclick="togglePin('${s.id}', event)" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${s.pinned ? '★' : '☆'}</button>
             <button onclick="toggleArchiveSession('${s.id}', event)" title="${s.archived ? 'Restore from archive' : 'Archive chat'}" style="color:var(--muted); font-size:11px;">${s.archived ? '↩' : '◫'}</button>
             <button onclick="requestDeleteSession('${s.id}', event)" title="Delete chat" style="color:var(--muted); font-size:12px;">×</button>
           </div>
         </div>
-        <div class="muted" style="font-size:10px; margin-top:4px; display:flex; justify-content:space-between;">
-          <span>${esc(s.status.toUpperCase())}</span>
-          <span>$${s.usage.estimated_usd.toFixed(3)}</span>
+        <div class="muted" style="font-size:10px; margin-top:4px; display:flex; justify-content:space-between; gap:6px;">
+          <span>${esc(driverLabel(s.driver))}${s.forked_from ? ' · ⑂' : ''}</span>
+          <span>${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' · $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
         </div>
-      </div>
-    `).join('') || `<div class="muted" style="font-size:11px; padding:8px;">No ${state.showArchived ? 'archived' : 'active'} chats here.</div>`;
+      </div>`;
 
-    const totalUsd = state.quotas.reduce((acc, q) => acc + (q.usd_spent_today || 0), 0);
-    document.getElementById('top-quota-pill').textContent = `5h/WK // $${totalUsd.toFixed(2)}`;
+    const pinned = visible.filter(s => s.pinned);
+    const rest = visible.filter(s => !s.pinned);
+    const box = document.getElementById('fleet-list');
+    box.innerHTML = (pinned.length ? `<div class="fleet-label">★ PINNED</div>${pinned.map(item).join('')}<div class="fleet-label">CHATS</div>` : '')
+      + rest.map(item).join('')
+      || `<div class="muted" style="font-size:11px; padding:8px;">${q ? 'No chats match “' + esc(q) + '”.' : `No ${state.showArchived ? 'archived' : 'active'} chats here.`}</div>`;
+
     document.getElementById('top-mcp-pill').textContent = `MCP:${state.mcps.filter(m => m.enabled).length}`;
-    document.getElementById('quota-dock').innerHTML = state.quotas.slice(0, 3).map(q => `
-      <div style="margin-bottom:6px;">
-        <div style="display:flex; justify-content:space-between;">
-          <span class="muted">${esc(q.provider)}</span>
-          <span>${q.five_hour_percent_remaining != null ? `5h:${Math.round(q.five_hour_percent_remaining)}% · 7d:${Math.round(q.weekly_percent_remaining ?? 0)}%` : '$' + q.usd_spent_today.toFixed(2)}</span>
-        </div>
-      </div>
-    `).join('');
+    renderUsageDock();
+  }
+
+  function selectSession(id) {
+    state.activeId = id;
+    state.editingEntry = null;
+    if (state.settingsOpen) toggleSettings();
+    renderAll();
+    bounceEl('timeline', 'anim-panel');
   }
 
   function renderHeader() {
     const s = activeSession();
     const hdr = document.getElementById('session-header');
-    if (!s) { hdr.innerHTML = '<span class="muted">No session</span>'; return; }
+    const leftBtn = `<button class="rail-btn" onclick="toggleRail('left')" title="Toggle chat list (Ctrl+B)">${state.leftCollapsed ? '»' : '«'}</button>`;
+    const rightBtn = `<button class="rail-btn" onclick="toggleRail('right')" title="${state.uiMode === 'simple' ? 'Open the inspector (switches to Pro)' : 'Toggle inspector (Ctrl+Alt+B)'}">${state.uiMode === 'pro' && !state.rightCollapsed ? '»' : '«'}</button>`;
+    if (!s) { hdr.innerHTML = `<div class="row">${leftBtn}<span class="muted">No session</span></div>`; return; }
     hdr.innerHTML = `
-      <div class="row">
-        <strong>${esc(s.name)}</strong>
-        <span class="pill">${esc(s.driver.toUpperCase())} · ${esc(s.model)}</span>
-        ${s.status === 'thinking' ? '<span class="pill pill-primary blink">● THINKING</span>' : ''}
+      <div class="row" style="min-width:0;">
+        ${leftBtn}
+        <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(s.name)}</strong>
+        <span class="badge drv">${esc(driverLabel(s.driver))} · ${esc(s.model)}</span>
+        ${s.status === 'thinking' || s.status === 'running' ? '<span class="pill pill-primary blink">● THINKING</span>' : ''}
       </div>
       <div class="row muted" style="font-size:11px;">
-        <span>${esc(s.branch)}</span>
-        <span>${s.usage.input_tokens + s.usage.output_tokens} tok</span>
+        <span class="pro-only" title="Git branch label">${esc(s.branch)}</span>
+        <span>${(s.usage.input_tokens + s.usage.output_tokens).toLocaleString()} tok</span>
+        ${rightBtn}
       </div>
     `;
     document.getElementById('driver-select').value = s.driver;
     renderModelPicker();
     document.getElementById('autonomy-btn').textContent = 'GATE: ' + s.autonomy.toUpperCase();
     document.getElementById('stop-btn').style.display = s.status === 'thinking' || s.status === 'running' ? 'inline-block' : 'none';
+    renderUsagePill();
   }
 
   function renderTasks() {
@@ -1130,44 +1463,127 @@
     `;
   }
 
+  // Ids already on screen per session, so only genuinely new entries animate in.
+  const seenEntries = {};
+  let lastRenderedSession = null;
+  // Text behind each COPY button, keyed by entry id / code block index.
+  const COPY_STORE = new Map();
+
+  function entryKey(item) { return item.id || item.request?.gate_id || ''; }
+
+  function errorSummary(text) {
+    const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const hit = [...lines].reverse().find(l => /\b(error|failed|fatal|denied|not found|unauthorized|quota|rate.?limit)\b/i.test(l) && !/^warning/i.test(l));
+    const pick = hit || lines[0] || 'Unknown error';
+    return pick.length > 160 ? pick.slice(0, 157) + '…' : pick;
+  }
+
+  function lastUserTurnBefore(timeline, idx) {
+    for (let i = idx; i >= 0; i--) if (timeline[i].type === 'user_prompt') return timeline[i].turn;
+    return null;
+  }
+
   function renderTimeline() {
     const s = activeSession();
     const el = document.getElementById('timeline');
+    for (const k of [...COPY_STORE.keys()]) if (k.startsWith('code:')) COPY_STORE.delete(k);
+    codeBlockSeq = 0;
     if (!s || !s.timeline.length) {
-      el.innerHTML = `<div class="muted mono" style="margin:auto; text-align:center; max-width:420px; line-height:1.7;">
-        <div style="color:var(--fg); font-weight:700; margin-bottom:6px;">OXIDE // READY</div>
-        Pick any driver below (Claude, Codex, Gemini, OpenCode, Groq, Local Server, or offline OXIDE Sim) and run a prompt. Every turn auto-saves to SQLite with a 1-click rewind checkpoint.
+      el.innerHTML = `<div class="muted mono anim-in" style="margin:auto; text-align:center; max-width:440px; line-height:1.7;">
+        <div style="color:var(--fg); font-weight:700; margin-bottom:6px; font-size:15px;">What are we building?</div>
+        Pick a driver below (Claude Code, Codex, Gemini, Groq, local models…) and send a message.
+        Every reply can be copied, forked into a new chat, or retried — on any driver.
       </div>`;
+      lastRenderedSession = s?.id || null;
       return;
     }
-    el.innerHTML = s.timeline.map(item => {
+
+    const switched = lastRenderedSession !== s.id;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const seen = seenEntries[s.id] || (seenEntries[s.id] = new Set());
+    const busy = s.status === 'thinking' || s.status === 'running';
+    const anim = key => {
+      const fresh = !switched && key && !seen.has(key);
+      if (key) seen.add(key);
+      return fresh ? 'anim-in' : '';
+    };
+
+    el.innerHTML = s.timeline.map((item, idx) => {
+      const key = entryKey(item);
       if (item.type === 'user_prompt') {
-        const atts = (item.attachments || []).map(p => `<button class="pill" style="margin-top:4px;" onclick="previewFile(${JSON.stringify(p)})">◈ ${esc(p.split(/[\\/]/).pop())}</button>`).join(' ');
-        return `<div class="anim-in" style="padding-left:12px; border-left:2px solid var(--primary);">
+        COPY_STORE.set(key, item.text);
+        const atts = (item.attachments || []).map(p => `<button class="pill" style="margin-top:4px;" onclick="previewFile(${jsArg(p)})">◈ ${esc(p.split(/[\\/]/).pop())}</button>`).join(' ');
+        if (state.editingEntry === key) {
+          return `<div class="msg" style="padding-left:12px; border-left:2px solid var(--primary);">
+            <div class="mono muted" style="font-size:11px; margin-bottom:4px;">EDIT TURN #${item.turn} · re-runs on ${esc(driverLabel(s.driver))}</div>
+            <textarea id="edit-${key}" class="edit-box" onkeydown="if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();submitEdit(${item.turn}, '${key}');} if(event.key==='Escape'){state.editingEntry=null; renderTimeline();}">${esc(item.text)}</textarea>
+            <div class="row" style="gap:6px; margin-top:6px;">
+              <button class="pill pill-primary" onclick="submitEdit(${item.turn}, '${key}')">SAVE & RUN ↵</button>
+              <button class="pill" onclick="state.editingEntry=null; renderTimeline();">CANCEL</button>
+              <span class="muted mono" style="font-size:10px;">Ctrl+Enter to run · drops later turns</span>
+            </div>
+          </div>`;
+        }
+        return `<div class="msg ${anim(key)}" style="padding-left:12px; border-left:2px solid var(--primary);">
           <div class="mono muted" style="font-size:11px; margin-bottom:4px;">YOU // TURN #${item.turn}</div>
-          <div>${esc(item.text)}</div>
+          <div style="white-space:pre-wrap; word-break:break-word;">${esc(item.text)}</div>
           ${atts ? `<div class="row" style="gap:4px; flex-wrap:wrap; margin-top:4px;">${atts}</div>` : ''}
+          <div class="msg-actions">
+            <button class="act" onclick="copyEntry('${key}', this)">COPY</button>
+            ${busy ? '' : `<button class="act" onclick="startEdit('${key}')" title="Edit this prompt and run it again">✎ EDIT</button>
+            <button class="act" onclick="retryTurn(${item.turn})" title="Run this prompt again on ${esc(driverLabel(s.driver))}">↻ RETRY</button>`}
+          </div>
         </div>`;
       }
       if (item.type === 'thinking') {
-        return `<details class="box anim-in" style="padding:8px 10px; font-size:12px;">
-          <summary class="mono muted" style="cursor:pointer;">◇ REASONING TRACE (${item.duration_ms}ms)</summary>
-          <div class="muted" style="margin-top:6px; padding-top:6px; border-top:1px var(--border-style) var(--border);">${esc(item.summary)}</div>
+        return `<details class="box ${anim(key)}" style="padding:8px 10px; font-size:12px;">
+          <summary class="mono muted" style="cursor:pointer;">◇ REASONING TRACE (${(item.duration_ms / 1000).toFixed(1)}s)</summary>
+          <div class="muted" style="margin-top:6px; padding-top:6px; border-top:1px var(--border-style) var(--border); white-space:pre-wrap;">${esc(item.summary)}</div>
+        </details>`;
+      }
+      if (item.type === 'tool_call' && item.tool_name === 'driver_error') {
+        const full = [item.detail, item.output].filter(Boolean).join('\n');
+        COPY_STORE.set(key, full);
+        const drv = (String(item.detail).match(/driver error \(([^)]+)\)/) || [])[1];
+        const turn = lastUserTurnBefore(s.timeline, idx);
+        return `<details class="box err-card ${anim(key)}" style="padding:8px 10px; font-size:12px;">
+          <summary class="mono">
+            <strong style="color:var(--error); flex-shrink:0;">✕ ${esc(drv ? drv.replace(/\s*\(.*$/, '').toUpperCase() : 'DRIVER')} FAILED</strong>
+            <span class="muted" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0;">${esc(errorSummary(full))}</span>
+            <span class="muted" style="margin-left:auto; flex-shrink:0;">details ▾</span>
+          </summary>
+          <pre class="mono muted">${esc(full)}</pre>
+          <div class="row" style="gap:4px; margin-top:6px;">
+            <button class="act" onclick="copyEntry('${key}', this)">COPY ERROR</button>
+            ${turn && !busy ? `<button class="act" onclick="retryTurn(${turn})">↻ RETRY TURN #${turn}</button>` : ''}
+          </div>
         </details>`;
       }
       if (item.type === 'tool_call') {
-        return `<details class="box anim-in" style="padding:8px 10px; font-size:12px;">
-          <summary class="mono" style="cursor:pointer;"><span style="color:var(--primary); font-weight:700;">${esc(item.tool_name)}</span> <span class="muted">${esc(item.detail)}</span></summary>
-          <pre class="mono muted" style="margin-top:6px; white-space:pre-wrap;">${esc(item.output)}</pre>
+        const long = (item.output || '').length > 600;
+        return `<details class="box ${anim(key)}" style="padding:8px 10px; font-size:12px;" ${long ? '' : ''}>
+          <summary class="mono" style="cursor:pointer; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><span style="color:${item.ok === false ? 'var(--error)' : 'var(--primary)'}; font-weight:700;">${item.ok === false ? '✕' : '▸'} ${esc(item.tool_name)}</span> <span class="muted">${esc(item.detail)}</span></summary>
+          <pre class="mono muted" style="margin-top:6px; white-space:pre-wrap; word-break:break-word; max-height:320px; overflow:auto;">${esc(item.output)}</pre>
         </details>`;
       }
       if (item.type === 'assistant_message') {
-        return `<div class="box surface anim-in" style="padding:12px;">
-          <div class="mono muted" style="font-size:11px; display:flex; justify-content:space-between; margin-bottom:6px;">
-            <span>${esc(s.driver.toUpperCase())}</span>
-            ${item.checkpoint_id ? `<button onclick="rewindTo('${item.checkpoint_id}')" style="color:var(--primary);">↺ REWIND [${item.checkpoint_id}]</button>` : ''}
+        COPY_STORE.set(key, item.text);
+        const drv = item.driver ? driverLabel(item.driver) : null;
+        return `<div class="msg box surface ${anim(key)}" style="padding:12px;">
+          <div class="mono muted" style="font-size:11px; display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+            <span class="row" style="gap:6px; min-width:0;">
+              ${drv ? `<span class="badge drv">${esc(drv)}</span>${item.model ? `<span class="badge" title="model">${esc(item.model)}</span>` : ''}`
+                    : `<span class="badge" title="Recorded before OXIDE stored the driver per reply">EARLIER REPLY</span>`}
+            </span>
+            <span class="muted" title="${esc(new Date(item.created_at).toLocaleString())}">${esc(new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</span>
           </div>
-          <div style="line-height:1.55;">${renderMd(item.text)}</div>
+          <div class="md" style="line-height:1.6;">${renderMd(item.text)}</div>
+          <div class="msg-actions">
+            <button class="act" onclick="copyEntry('${key}', this)">COPY</button>
+            <button class="act" onclick="forkAt('${key}')" title="New chat with the history up to here">⑂ FORK</button>
+            ${!busy && item.turn ? `<button class="act" onclick="retryTurn(${item.turn})" title="Regenerate on ${esc(driverLabel(s.driver))}">↻ RETRY</button>` : ''}
+            ${item.checkpoint_id ? `<button class="act pro-only" onclick="rewindTo('${item.checkpoint_id}')" title="Drop everything after this reply">↺ REWIND</button>` : ''}
+          </div>
         </div>`;
       }
       if (item.type === 'gate' && item.request) {
@@ -1186,38 +1602,117 @@
             </div>
           </div>`;
         }
-        return `<div class="box mono" style="padding:8px 10px; font-size:11px; display:flex; justify-content:space-between;">
-          <span class="muted">${esc(g.summary)}</span>
+        return `<div class="box mono ${anim(key)}" style="padding:8px 10px; font-size:11px; display:flex; justify-content:space-between; gap:8px;">
+          <span class="muted" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(g.summary)}</span>
           <strong style="color:${g.resolved === 'deny' ? 'var(--error)' : 'var(--success)'};">[${esc(String(g.resolved).toUpperCase())}]</strong>
         </div>`;
       }
       return '';
     }).join('') + (state.streamBuffers[s.id] ? `
-      <div class="box surface anim-in pulse-glow" style="border-color:var(--primary); padding:12px;">
+      <div class="box surface pulse-glow" style="border-color:var(--primary); padding:12px;">
         <div class="mono muted" style="font-size:11px; margin-bottom:6px; display:flex; justify-content:space-between;">
-          <span><span class="live-braille" style="color:var(--primary);">⠋</span> <strong style="color:var(--primary);">STREAMING</strong> · ${esc(s.driver.toUpperCase())}</span>
+          <span><span class="live-braille" style="color:var(--primary);">⠋</span> <strong style="color:var(--primary);">STREAMING</strong> · ${esc(driverLabel(s.driver))}</span>
           <span class="live-timer">${liveElapsed.toFixed(1)}s</span>
         </div>
-        <div style="line-height:1.55;">${renderMd(state.streamBuffers[s.id])}</div>
-      </div>` : '') + (s.thinking_text ? `
-      <div class="box surface anim-in pulse-glow" style="border-color:var(--primary); overflow:hidden;">
+        <div class="md" style="line-height:1.6;">${renderMd(state.streamBuffers[s.id])}<span class="caret"></span></div>
+      </div>` : '') + (busy && !state.streamBuffers[s.id] ? `
+      <div class="box surface pulse-glow" style="border-color:var(--primary); overflow:hidden;">
         <div class="scan-track"><div class="scan-bar"></div></div>
         <div style="padding:10px;" class="mono">
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <strong style="color:var(--primary);"><span class="live-braille">⠋</span> THINKING...</strong>
+            <strong style="color:var(--primary);"><span class="live-braille">⠋</span> <span class="shimmer">${esc(driverLabel(s.driver))} IS WORKING…</span></strong>
             <span class="muted live-timer">${liveElapsed.toFixed(1)}s</span>
           </div>
-          <div class="muted" style="margin-top:4px;">${esc(s.thinking_text)}</div>
+          ${s.thinking_text ? `<div class="muted" style="margin-top:4px;">${esc(s.thinking_text)}</div>` : ''}
+          <div class="muted" style="margin-top:6px; font-size:10px;">Esc to stop</div>
         </div>
       </div>` : '');
-    el.scrollTop = el.scrollHeight;
+
+    if (switched || nearBottom) {
+      el.style.scrollBehavior = switched ? 'auto' : '';
+      el.scrollTop = el.scrollHeight;
+      el.style.scrollBehavior = '';
+    }
+    if (switched) s.timeline.forEach(it => seen.add(entryKey(it)));
+    lastRenderedSession = s.id;
+  }
+
+  /* ---------- Message actions ---------- */
+  async function copyText(text, btn) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+    }
+    if (btn) {
+      const old = btn.textContent;
+      btn.textContent = 'COPIED ✓'; btn.classList.add('ok');
+      setTimeout(() => { btn.textContent = old; btn.classList.remove('ok'); }, 1200);
+    }
+  }
+  function copyEntry(key, btn) { copyText(COPY_STORE.get(key) || '', btn); }
+  function copyCode(idx, btn) { copyText(COPY_STORE.get('code:' + idx) || '', btn); }
+
+  async function forkAt(entryId) {
+    const s = activeSession();
+    if (!s) return;
+    try {
+      const fork = await api(`/api/sessions/${s.id}/fork`, { method: 'POST', body: JSON.stringify({ upto_entry_id: entryId }) });
+      if (!state.sessions.some(x => x.id === fork.id)) state.sessions.unshift(fork);
+      selectSession(fork.id);
+      toast('Forked → ' + fork.name + ' (pick any driver and keep going)');
+      document.getElementById('prompt-input').focus();
+    } catch (e) { toast('Fork error: ' + e.message); }
+  }
+
+  async function retryTurn(turn, text) {
+    const s = activeSession();
+    if (!s) return;
+    state.editingEntry = null;
+    // Optimistically drop the old turn so the UI reacts instantly.
+    const pos = s.timeline.findIndex(e => e.type === 'user_prompt' && e.turn === turn);
+    if (pos >= 0) { s.timeline = s.timeline.slice(0, pos); s.status = 'thinking'; renderAll(); }
+    try {
+      const updated = await api(`/api/sessions/${s.id}/retry`, { method: 'POST', body: JSON.stringify({ turn, text: text ?? null }) });
+      const idx = state.sessions.findIndex(x => x.id === updated.id);
+      if (idx >= 0) state.sessions[idx] = updated;
+      refreshQuotas();
+      renderAll();
+    } catch (e) {
+      toast('Retry error: ' + e.message);
+      try { const fresh = await api(`/api/sessions/${s.id}`); const i = state.sessions.findIndex(x => x.id === fresh.id); if (i >= 0) state.sessions[i] = fresh; renderAll(); } catch {}
+    }
+  }
+  function startEdit(key) {
+    state.editingEntry = key;
+    renderTimeline();
+    const ta = document.getElementById('edit-' + key);
+    if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+  }
+  function submitEdit(turn, key) {
+    const ta = document.getElementById('edit-' + key);
+    const text = ta?.value.trim();
+    if (!text) return;
+    retryTurn(turn, text);
+  }
+
+  async function togglePin(id, ev) {
+    ev?.stopPropagation();
+    try {
+      const updated = await api(`/api/sessions/${id}/pin`, { method: 'POST' });
+      const idx = state.sessions.findIndex(s => s.id === updated.id);
+      if (idx >= 0) state.sessions[idx] = updated;
+      renderFleet();
+    } catch (e) { toast('Pin error: ' + e.message); }
   }
 
   function renderInspector() {
     ['files', 'diff', 'term', 'tasks', 'web', 'mcp', 'memory'].forEach(t => {
-      const b = document.getElementById('itab-' + t);
-      if (b) b.style.borderColor = t === state.inspector ? 'var(--primary)' : 'var(--border)';
+      document.getElementById('itab-' + t)?.classList.toggle('on', t === state.inspector);
     });
+    positionSeg('inspector-tabs');
     const body = document.getElementById('inspector-body');
     const s = activeSession();
 
@@ -1228,11 +1723,11 @@
             <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
               <button class="pill" onclick="state.previewPath=null; state.previewContent=null; renderInspector();">← FILES</button>
               <div class="row" style="gap:4px;">
-                <button class="pill" onclick="attachPath(${JSON.stringify(state.previewPath)})">+ ATTACH</button>
-                <button class="pill" onclick="revealInExplorer(${JSON.stringify(state.previewPath)})" title="Open in Explorer">↗</button>
+                <button class="pill" onclick="attachPath(${jsArg(state.previewPath)})">+ ATTACH</button>
+                <button class="pill" onclick="revealInExplorer(${jsArg(state.previewPath)})" title="Open in Explorer">↗</button>
               </div>
             </div>
-            <div class="muted" style="font-size:10px; word-break:break-all;">${esc(state.previewPath)}</div>
+            <div class="muted" style="font-size:10px; word-break:break-all;">${esc(cleanPath(state.previewPath))}</div>
             <pre class="box mono" style="padding:10px; font-size:11px; overflow-x:auto; white-space:pre-wrap; user-select:text; line-height:1.5;">${esc(state.previewContent)}</pre>
           </div>`;
       } else {
@@ -1240,19 +1735,19 @@
           <div style="display:flex; flex-direction:column; gap:6px;">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
               <div class="row" style="gap:4px; min-width:0;">
-                ${state.fsParent ? `<button class="pill" onclick="loadFiles(${JSON.stringify(state.fsParent)})" title="Parent folder">..</button>` : ''}
-                <span class="muted" style="font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(state.fsDir)}">${esc(state.fsDir)}</span>
+                ${state.fsParent ? `<button class="pill" onclick="loadFiles(${jsArg(state.fsParent)})" title="Parent folder">..</button>` : ''}
+                <span class="muted" style="font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left;" title="${esc(cleanPath(state.fsDir))}">${esc(cleanPath(state.fsDir))}</span>
               </div>
               <button class="pill pill-primary" onclick="pickProjectFolder()">OPEN</button>
             </div>
             ${state.fsEntries.map(e => `
               <div class="box" style="width:100%; padding:6px 8px; display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px;">
-                <button style="flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" onclick="${e.is_dir ? `loadFiles(${JSON.stringify(e.path)})` : `previewFile(${JSON.stringify(e.path)})`}">
+                <button style="flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" onclick="${e.is_dir ? `loadFiles(${jsArg(e.path)})` : `previewFile(${jsArg(e.path)})`}">
                   ${e.is_dir ? '▸ ' : '  '}${esc(e.name)}
                 </button>
                 <div class="row" style="gap:4px; flex-shrink:0;">
-                  ${!e.is_dir ? `<button class="pill" style="padding:1px 5px;" title="Attach to prompt" onclick="attachPath(${JSON.stringify(e.path)})">+</button>` : ''}
-                  <button class="pill" style="padding:1px 5px;" title="Reveal in Explorer" onclick="revealInExplorer(${JSON.stringify(e.path)})">↗</button>
+                  ${!e.is_dir ? `<button class="pill" style="padding:1px 5px;" title="Attach to prompt" onclick="attachPath(${jsArg(e.path)})">+</button>` : ''}
+                  <button class="pill" style="padding:1px 5px;" title="Reveal in Explorer" onclick="revealInExplorer(${jsArg(e.path)})">↗</button>
                 </div>
               </div>
             `).join('') || '<div class="muted">Empty folder</div>'}
@@ -1278,13 +1773,13 @@
           ${!gd.is_git ? '<div class="box muted" style="padding:10px;">Active folder is not a git repository.</div>' : `
             ${(gd.changed_files || []).map(f => `
               <div class="box" style="padding:6px 8px; display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px;">
-                <button style="flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" onclick="previewFile(${JSON.stringify(f.full_path)})">
+                <button style="flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" onclick="previewFile(${jsArg(f.full_path)})">
                   <span style="color:var(--primary); font-weight:700;">${esc(f.status)}</span> ${esc(f.rel_path)}
                 </button>
-                <button class="pill" style="padding:1px 5px;" title="Jump to file in Explorer" onclick="revealInExplorer(${JSON.stringify(f.full_path)})">↗</button>
+                <button class="pill" style="padding:1px 5px;" title="Jump to file in Explorer" onclick="revealInExplorer(${jsArg(f.full_path)})">↗</button>
               </div>
             `).join('') || '<div class="muted" style="font-size:11px;">Working tree clean.</div>'}
-            ${gd.diff ? `<pre class="box mono" style="padding:8px; font-size:11px; overflow-x:auto; line-height:1.45; user-select:text;">${lines}</pre>` : ''}
+            ${gd.diff ? `<pre class="box mono" style="padding:8px; font-size:11px; white-space:pre-wrap; word-break:break-all; line-height:1.45; user-select:text;">${lines}</pre>` : ''}
           `}
         </div>`;
     } else if (state.inspector === 'term') {
@@ -1321,7 +1816,10 @@
             <input id="web-url-in" value="${esc(state.browserUrl)}" style="flex:1; padding:5px 8px; font-size:11px;" />
             <button class="pill pill-primary" onclick="state.browserUrl=document.getElementById('web-url-in').value; renderInspector();">GO</button>
           </div>
-          <div class="muted" style="font-size:11px;">Embedded Agent Browser · Detected ports: ${state.ports.map(p => ':' + p.port).join(', ') || 'none'}</div>
+          <div class="muted" style="font-size:11px; display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <span>Detected dev ports: ${state.ports.map(p => `<button class="act" onclick="state.browserUrl='${esc(p.url)}'; renderInspector();">:${p.port}</button>`).join(' ') || 'none'}</span>
+            <button class="act" onclick="refreshPorts()" title="Rescan localhost dev ports">↻ RESCAN</button>
+          </div>
           <iframe src="${esc(state.browserUrl)}" style="flex:1; min-height:360px; border:1px var(--border-style) var(--border); background:#fff; border-radius:var(--r);"></iframe>
         </div>`;
     } else if (state.inspector === 'mcp') {
@@ -1418,37 +1916,63 @@
           `).join('')}
         </div>`;
     } else if (state.settingsTab === 'usage') {
+      const subs = state.quotas.filter(q => ['claude_cli', 'codex_cli', 'gemini_cli'].includes(q.driver));
+      const apis = state.quotas.filter(q => ['groq_api', 'open_ai_compatible'].includes(q.driver));
+      const win = (q, label) => (q.windows || []).find(w => w.label === label);
+      const manualVal = w => w && w.source === 'manual' && w.percent_remaining != null ? Math.round(w.percent_remaining) : '';
+      const toLocal = iso => { if (!iso) return ''; const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
       body.innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-          <h3>02 / LINKED 5-HOUR, WEEKLY & API LIMITS</h3>
-          <button class="pill pill-primary" onclick="saveLinkedLimits()">SAVE LINKED LIMITS</button>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <h3>02 / SUBSCRIPTION USAGE & LIMITS</h3>
+          <button class="pill pill-primary" onclick="saveLinkedLimits()">SAVE CALIBRATION</button>
+        </div>
+        <div class="muted" style="font-size:11px; line-height:1.6; margin-bottom:10px;">
+          <span class="src live">LIVE</span> read from the CLI's own rate-limit records ·
+          <span class="src estimated">EST</span> measured from local logs ·
+          <span class="src">MANUAL</span> your calibration. OXIDE never calls the providers or reads your credentials.
+          Copy the % from the provider's usage page (e.g. Claude <code>/usage</code>, Codex <code>/status</code>) when you want the bars exact.
         </div>
         <div class="grid-2">
-          ${state.quotas.map((q, idx) => `
-            <div class="box surface" style="padding:12px;">
-              <div style="display:flex; justify-content:space-between;"><strong>${esc(q.provider)}</strong><span style="color:${q.connected ? 'var(--success)' : 'var(--muted)'};">${q.connected ? '● LINKED' : '○ NOT FOUND'}</span></div>
-              ${q.five_hour_percent_remaining != null ? `
-                <div style="margin:8px 0; font-size:11px; display:flex; flex-direction:column; gap:6px;">
-                  <label style="display:flex; justify-content:space-between; align-items:center;">
-                    <span>5-HOUR % LEFT</span>
-                    <input id="q-5h-${idx}" type="number" min="0" max="100" value="${Math.round(q.five_hour_percent_remaining)}" style="width:68px; padding:3px 6px; text-align:right;" />
-                  </label>
-                  <label style="display:flex; justify-content:space-between; align-items:center;">
-                    <span>WEEKLY (7d) % LEFT</span>
-                    <input id="q-wk-${idx}" type="number" min="0" max="100" value="${Math.round(q.weekly_percent_remaining ?? 0)}" style="width:68px; padding:3px 6px; text-align:right;" />
-                  </label>
-                  <div class="muted">Resets: 5h (${esc(q.five_hour_resets_in || '—')}) · 7d (${esc(q.weekly_resets_in || '—')})</div>
-                </div>
-              ` : `
-                <div style="font-size:16px; font-weight:700; margin:8px 0; color:var(--primary);">$${q.usd_spent_today.toFixed(3)} TODAY</div>
-                <label style="display:flex; justify-content:space-between; align-items:center; font-size:11px;">
-                  <span>MONTHLY CAP ($)</span>
-                  <input id="q-bud-${idx}" type="number" step="1" min="0" value="${q.usd_monthly_budget ?? ''}" placeholder="25" style="width:74px; padding:3px 6px; text-align:right;" />
-                </label>
-              `}
-              ${q.binary_path ? `<div class="muted" style="font-size:10px; margin-top:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(q.binary_path)}">BIN: ${esc(q.binary_path)}</div>` : ''}
-            </div>
-          `).join('')}
+          ${subs.map(q => {
+            const idx = state.quotas.indexOf(q);
+            const isGem = q.driver === 'gemini_cli';
+            const fh = win(q, isGem ? 'daily' : '5h'), wk = win(q, 'weekly');
+            return `
+            <div class="box surface" style="padding:12px; display:flex; flex-direction:column; gap:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong>${esc(q.provider)}${q.plan ? ` <span class="badge">${esc(q.plan.toUpperCase())}</span>` : ''}</strong>
+                <span style="color:${q.connected ? 'var(--success)' : 'var(--muted)'}; font-size:11px;">${q.connected ? '● CLI FOUND' : '○ CLI NOT FOUND'}</span>
+              </div>
+              ${usageRows(q)}
+              <label style="display:flex; justify-content:space-between; align-items:center; font-size:11px;">
+                <span>${isGem ? 'DAILY' : '5-HOUR'} % LEFT ${q.driver === 'codex_cli' ? '<span class="muted">(live wins)</span>' : ''}</span>
+                <input id="q-5h-${idx}" type="number" min="0" max="100" value="${manualVal(fh)}" placeholder="—" style="width:68px; padding:3px 6px; text-align:right;" />
+              </label>
+              ${isGem ? '' : `
+              <label style="display:flex; justify-content:space-between; align-items:center; font-size:11px;">
+                <span>WEEKLY % LEFT</span>
+                <input id="q-wk-${idx}" type="number" min="0" max="100" value="${manualVal(wk)}" placeholder="—" style="width:68px; padding:3px 6px; text-align:right;" />
+              </label>
+              <label style="display:flex; justify-content:space-between; align-items:center; font-size:11px; gap:8px;">
+                <span>WEEKLY RESETS AT</span>
+                <input id="q-wr-${idx}" type="datetime-local" value="${toLocal(wk?.resets_at)}" style="padding:3px 6px;" />
+              </label>`}
+              ${q.note ? `<div class="muted" style="font-size:10px; line-height:1.5;">${esc(q.note)}</div>` : ''}
+              ${q.binary_path ? `<div class="muted" style="font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(q.binary_path)}">BIN: ${esc(q.binary_path)}</div>` : ''}
+            </div>`;
+          }).join('')}
+          ${apis.map(q => {
+            const idx = state.quotas.indexOf(q);
+            return `
+            <div class="box surface" style="padding:12px; display:flex; flex-direction:column; gap:8px;">
+              <div style="display:flex; justify-content:space-between;"><strong>${esc(q.provider)}</strong><span style="color:${q.connected ? 'var(--success)' : 'var(--muted)'}; font-size:11px;">${q.connected ? '● KEY SET' : '○ NO KEY'}</span></div>
+              <div style="font-size:16px; font-weight:700; color:var(--primary);">$${q.usd_spent_today.toFixed(3)} <span class="muted" style="font-size:11px; font-weight:400;">today</span></div>
+              <label style="display:flex; justify-content:space-between; align-items:center; font-size:11px;">
+                <span>MONTHLY CAP ($)</span>
+                <input id="q-bud-${idx}" type="number" step="1" min="0" value="${q.usd_monthly_budget ?? ''}" placeholder="25" style="width:74px; padding:3px 6px; text-align:right;" />
+              </label>
+            </div>`;
+          }).join('')}
         </div>`;
     } else if (state.settingsTab === 'voice' && state.voice) {
       const v = state.voice;
@@ -1543,17 +2067,87 @@
     window._t = setTimeout(() => t.classList.remove('show'), 2300);
   }
   function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
-  function renderMd(raw) {
-    const safe = esc(raw);
-    return safe
-      .replace(/```([\s\S]*?)```/g, (_, code) => `<pre class="md-pre">${code.replace(/^\w*\n/, '')}</pre>`)
+  /* ---------- Markdown + syntax highlighting (no dependencies) ---------- */
+  let codeBlockSeq = 0;
+  const KEYWORDS = new Set(('as async await break case catch class const continue crate def default del do dyn elif else enum export extends ' +
+    'false fn for from func function go if impl import in interface let loop match mod move mut new nil none null or package pass ' +
+    'pub raise ref return self Self static struct super switch this throw trait true try type typeof undefined unsafe use var void ' +
+    'where while with yield echo fi then esac done local readonly SELECT FROM WHERE INSERT UPDATE DELETE JOIN True False None').split(' '));
+
+  function highlight(code, lang) {
+    const l = (lang || '').toLowerCase();
+    const hashComments = /^(py|python|sh|bash|zsh|shell|ps1|powershell|toml|yaml|yml|rb|ruby|r|make|dockerfile)$/.test(l);
+    const re = hashComments
+      ? /(#[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][\w]*)(?=\s*\()|\b([A-Za-z_]\w*)\b/g
+      : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][\w]*)(?=\s*[(!])|\b([A-Za-z_]\w*)\b/g;
+    let out = '', last = 0, m;
+    while ((m = re.exec(code))) {
+      out += esc(code.slice(last, m.index));
+      const [tok, comment, str, num, fn, word] = m;
+      if (comment) out += `<span class="tk-c">${esc(comment)}</span>`;
+      else if (str) out += `<span class="tk-s">${esc(str)}</span>`;
+      else if (num) out += `<span class="tk-n">${esc(num)}</span>`;
+      else if (fn) out += KEYWORDS.has(fn) ? `<span class="tk-k">${esc(fn)}</span>` : `<span class="tk-f">${esc(fn)}</span>`;
+      else if (word) out += KEYWORDS.has(word) ? `<span class="tk-k">${esc(word)}</span>` : esc(word);
+      else out += esc(tok);
+      last = m.index + tok.length;
+    }
+    return out + esc(code.slice(last));
+  }
+
+  function inlineMd(text) {
+    // `text` is raw; escape first, then add inline markup.
+    return esc(text)
       .replace(/`([^`]+)`/g, '<code class="md-code">$1</code>')
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\n/g, '<br/>');
+      .replace(/(^|[\s(])\*([^*\s][^*]*)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  }
+
+  function renderBlocks(text) {
+    const lines = text.split('\n');
+    let html = '', para = [], list = null;
+    const flushPara = () => { if (para.length) { html += `<p>${para.map(inlineMd).join('<br/>')}</p>`; para = []; } };
+    const flushList = () => { if (list) { html += `<${list.tag}>${list.items.map(i => `<li>${inlineMd(i)}</li>`).join('')}</${list.tag}>`; list = null; } };
+    for (const line of lines) {
+      let m;
+      if (!line.trim()) { flushPara(); flushList(); continue; }
+      if ((m = line.match(/^(#{1,3})\s+(.*)$/))) { flushPara(); flushList(); html += `<h${m[1].length}>${inlineMd(m[2])}</h${m[1].length}>`; continue; }
+      if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) { flushPara(); if (list?.tag !== 'ul') { flushList(); list = { tag: 'ul', items: [] }; } list.items.push(m[1]); continue; }
+      if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { flushPara(); if (list?.tag !== 'ol') { flushList(); list = { tag: 'ol', items: [] }; } list.items.push(m[1]); continue; }
+      if ((m = line.match(/^>\s?(.*)$/))) { flushPara(); flushList(); html += `<blockquote>${inlineMd(m[1])}</blockquote>`; continue; }
+      flushList(); para.push(line);
+    }
+    flushPara(); flushList();
+    return html;
+  }
+
+  function renderMd(raw) {
+    const src = String(raw ?? '');
+    let html = '', last = 0, m;
+    // Fenced blocks; an unterminated fence (still streaming) runs to the end.
+    const fence = /```([\w+#.-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
+    while ((m = fence.exec(src))) {
+      html += renderBlocks(src.slice(last, m.index));
+      const lang = m[1] || '';
+      const code = m[2].replace(/\n$/, '');
+      const idx = ++codeBlockSeq;
+      COPY_STORE.set('code:' + idx, code);
+      html += `<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><button class="act" onclick="copyCode(${idx}, this)">COPY</button></div><pre>${highlight(code, lang)}</pre></div>`;
+      last = m.index + m[0].length;
+      if (m[0].length === 0) break;
+    }
+    html += renderBlocks(src.slice(last));
+    return html;
   }
 
   const CMD_ITEMS = [
     { label: 'NEW SESSION', hint: '^N', run: () => createNewSession() },
+    { label: 'SWITCH TO SIMPLE MODE', hint: 'Ctrl+\\', run: () => setUiMode('simple') },
+    { label: 'SWITCH TO PRO MODE', hint: 'Ctrl+\\', run: () => setUiMode('pro') },
+    { label: 'SEARCH CHATS', hint: '^F', run: () => { const f = document.getElementById('fleet-search'); f.focus(); } },
+    { label: 'TOGGLE CHAT LIST', hint: '^B', run: () => toggleRail('left') },
+    { label: 'USAGE & RESETS', hint: 'USAGE', run: () => document.getElementById('top-quota-pill').click() },
     { label: 'OPEN PROJECT FOLDER', hint: 'DIR', run: () => pickProjectFolder() },
     { label: 'ATTACH FILES TO PROMPT', hint: 'FILE', run: () => pickAttachmentFiles() },
     { label: 'INSPECTOR -> CHANGED FILES & DIFF', hint: 'DIFF', run: () => setInspector('diff') },
@@ -1612,7 +2206,19 @@
   addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewSession(); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmd(); }
-    if (e.key === 'Escape') { closeCmd(); closeDeleteModal(); }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      if (state.leftCollapsed) toggleRail('left');
+      const f = document.getElementById('fleet-search'); f.focus(); f.select();
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); toggleRail(e.altKey ? 'right' : 'left'); }
+    if ((e.metaKey || e.ctrlKey) && e.key === '\\') { e.preventDefault(); setUiMode(state.uiMode === 'simple' ? 'pro' : 'simple'); }
+    if (e.key === 'Escape') {
+      const overlayOpen = document.querySelector('.cmd-overlay.open') || state.usageOpen;
+      closeCmd(); closeDeleteModal(); closeUsagePopover();
+      const s = activeSession();
+      if (!overlayOpen && !state.editingEntry && s && (s.status === 'thinking' || s.status === 'running')) stopActiveSession();
+    }
   });
 
   function tok(n) { return getComputedStyle(document.getElementById('app')).getPropertyValue(n).trim() || '#888'; }

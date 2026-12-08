@@ -136,6 +136,12 @@ pub enum TimelineEntry {
         text: String,
         checkpoint_id: Option<String>,
         created_at: DateTime<Utc>,
+        /// Driver that actually produced this reply (older sessions: absent).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<DriverKind>,
+        /// Model that actually produced this reply (older sessions: absent).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Gate {
         request: ApprovalRequest,
@@ -182,6 +188,11 @@ pub struct Session {
     #[serde(default)]
     pub archived: bool,
     #[serde(default)]
+    pub pinned: bool,
+    /// Session this one was forked from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<Uuid>,
+    #[serde(default)]
     pub title_generated: bool,
     #[serde(default)]
     pub cli_session_id: Option<String>,
@@ -224,6 +235,68 @@ pub struct QuotaSnapshot {
     pub usd_monthly_budget: Option<f64>,
     pub connected: bool,
     pub binary_path: Option<String>,
+    /// Exact reset instants, when known; UIs count down from these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_resets_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_resets_at: Option<DateTime<Utc>>,
+    /// Where the numbers came from.
+    #[serde(default)]
+    pub source: QuotaSource,
+    /// Tokens used inside the current 5-hour window, when measurable locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
+    /// Subscription plan reported by the CLI (e.g. "plus", "max").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// When the underlying data was last observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
+    /// Human-readable caveat for the UI (e.g. "% is your calibration").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Every known limit window, in display order (5h, daily, weekly...).
+    #[serde(default)]
+    pub windows: Vec<QuotaWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    /// Short label: "5h", "daily", "weekly".
+    pub label: String,
+    pub window_minutes: u32,
+    /// Percent still available, when known.
+    pub percent_remaining: Option<f32>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub source: QuotaSource,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSource {
+    /// Read from the CLI's own rate-limit records.
+    Live,
+    /// Derived from local activity logs (e.g. window start from message timestamps).
+    Estimated,
+    /// Entered by the user.
+    Manual,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkSessionRequest {
+    /// Keep timeline entries up to and including this one.
+    pub upto_entry_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetryTurnRequest {
+    /// Re-run the user prompt with this turn number (drops it and everything after).
+    pub turn: u32,
+    /// Optionally edit the prompt text before re-running.
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
