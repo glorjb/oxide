@@ -399,6 +399,7 @@ mod tests {
             name: "test-session".into(),
             repo_path: "/repo".into(),
             branch: "wt/test".into(),
+            worktree_path: None,
             driver: DriverKind::ClaudeCli,
             model: "sonnet".into(),
             autonomy: AutonomyMode::Ask,

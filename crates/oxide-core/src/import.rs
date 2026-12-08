@@ -214,6 +214,7 @@ pub fn to_session(chat: &ParsedChat) -> Session {
         name: chat.title.clone(),
         repo_path,
         branch: "main".into(),
+        worktree_path: None,
         driver,
         model: chat.model.clone().unwrap_or_default(),
         autonomy: AutonomyMode::Ask,

@@ -11,8 +11,8 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
 use oxide_protocol::{
-    CreateSessionRequest, ForkSessionRequest, ImportRequest, ProviderSettings, RaceRequest,
-    RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest, SendPromptRequest,
+    CreateSessionRequest, ForkSessionRequest, ImportRequest, PlanRunRequest, ProviderSettings,
+    RaceRequest, RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest, SendPromptRequest,
     SetGroupRequest, SwitchDriverRequest, UpdateAutonomyRequest, UpsertMemoryRequest, VoiceConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -127,6 +127,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/prompt", post(send_prompt))
         .route("/sessions/{id}/race", post(run_race))
         .route("/sessions/{id}/race/resolve", post(resolve_race))
+        .route("/sessions/{id}/plan-run", post(plan_run))
         .route("/sessions/{id}/stop", post(stop_session))
         .route("/sessions/{id}/driver", post(switch_driver))
         .route("/sessions/{id}/autonomy", post(set_autonomy))
@@ -497,6 +498,14 @@ async fn resolve_race(
     Json(req): Json<RaceResolveRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(st.engine.resolve_race(id, req).await?))
+}
+
+async fn plan_run(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PlanRunRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.run_planner_workers(id, req).await?))
 }
 
 async fn resolve_gate(

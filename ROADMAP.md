@@ -81,6 +81,10 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - Added `POST /api/sessions/{id}/race` and `POST /api/sessions/{id}/race/resolve` to run one prompt across 2–4 chosen drivers in parallel (`JoinSet`), returning per-driver replies, latency, tokens, and cost.
 - Reused `#split-pane` (available in both Simple and Pro modes via `⚔ RACE` or `/race`) to show the parallel answers side-by-side, pick a winner (`★ PICK WINNER`) to continue the chat, or invoke a chosen judge driver (`⚖ MERGE WITH JUDGE`) to synthesize a unified answer.
 
+## ✅ Chunk E — Real git worktrees + Planner → Workers
+- Real `git worktree add` isolation in `oxide-core::worktree` (`create_worktree`, `remove_worktree`, `diff_worktree`, `merge_worktree_branch`). Sessions with `isolate_worktree` in a git repo now get a real checkout under `<OXIDE_HOME>/worktrees/` on branch `wt/<slug>-<short>`, merge cleanly on `MERGE`, and clean up on delete.
+- Added `POST /api/sessions/{id}/plan-run` (`OxideEngine::run_planner_workers`): planner decomposes a goal into 2–4 subtasks, each worker runs in parallel on a chosen driver in its own git worktree, changes merge back sequentially, and the combined diff opens for review in the `DIFF` tab (accessible from `TASKS` tab or `/plan`).
+
 ---
 
 ## How the APK can work while the PC is off

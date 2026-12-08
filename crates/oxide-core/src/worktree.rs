@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 use crate::error::{OxideError, OxideResult};
@@ -212,6 +212,169 @@ pub async fn restore(dir: &Path, ref_name: &str, undo_ref: &str) -> OxideResult<
     Ok(RestoreReport { restored: changed.len(), deleted: added.len(), undo_ref: undo_ref.to_string() })
 }
 
+/* ===== Real git worktree isolation (Chunk E) ===== */
+
+/// Creates a real git worktree at `<worktrees_root>/<safe_name>` on a new branch `branch`
+/// starting from `HEAD` of `repo_dir`.
+pub async fn create_worktree(
+    repo_dir: &Path,
+    worktrees_root: &Path,
+    branch: &str,
+) -> OxideResult<PathBuf> {
+    if !is_git_repo(repo_dir).await {
+        return Err(OxideError::InvalidInput(format!(
+            "not a git repository: {}",
+            repo_dir.display()
+        )));
+    }
+    let root = toplevel(repo_dir).await?;
+    // Ensure HEAD exists (repo has at least one commit).
+    git_out(&root, &["rev-parse", "--verify", "-q", "HEAD"], None).await?;
+
+    let safe_dir: String = branch
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let wt_dir = worktrees_root.join(safe_dir);
+    if let Some(parent) = wt_dir.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if wt_dir.exists() {
+        let _ = remove_worktree(&root, &wt_dir, None).await;
+    }
+
+    let wt_str = wt_dir.to_string_lossy().to_string();
+    // If branch already exists, attach it; otherwise create `-b <branch> HEAD`.
+    let branch_exists = Command::new("git")
+        .args(["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")])
+        .current_dir(&root)
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if branch_exists {
+        git_out(&root, &["worktree", "add", &wt_str, branch], None).await?;
+    } else {
+        git_out(&root, &["worktree", "add", "-b", branch, &wt_str, "HEAD"], None).await?;
+    }
+    Ok(wt_dir)
+}
+
+/// Removes a previously created worktree and optionally deletes its temporary branch.
+pub async fn remove_worktree(
+    repo_dir: &Path,
+    wt_dir: &Path,
+    delete_branch: Option<&str>,
+) -> OxideResult<()> {
+    if is_git_repo(repo_dir).await {
+        let wt_str = wt_dir.to_string_lossy().to_string();
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force", &wt_str])
+            .current_dir(repo_dir)
+            .output()
+            .await;
+        let _ = Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(repo_dir)
+            .output()
+            .await;
+        if let Some(br) = delete_branch {
+            let _ = Command::new("git")
+                .args(["branch", "-D", br])
+                .current_dir(repo_dir)
+                .output()
+                .await;
+        }
+    }
+    if wt_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(wt_dir).await;
+    }
+    Ok(())
+}
+
+/// Returns the unified diff of tracked + untracked changes inside a worktree relative to `HEAD`.
+pub async fn diff_worktree(wt_dir: &Path) -> OxideResult<String> {
+    if !is_git_repo(wt_dir).await {
+        return Ok(String::new());
+    }
+    let status = git_out(wt_dir, &["status", "--porcelain"], None).await.unwrap_or_default();
+    if status.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let tracked = git_out(wt_dir, &["diff", "HEAD"], None).await.unwrap_or_default();
+    let mut out = tracked;
+    let untracked = git_out(wt_dir, &["ls-files", "--others", "--exclude-standard"], None)
+        .await
+        .unwrap_or_default();
+    for rel in untracked.lines().filter(|l| !l.trim().is_empty()) {
+        if let Ok(content) = tokio::fs::read_to_string(wt_dir.join(rel)).await {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("--- /dev/null\n+++ b/{rel}\n"));
+            for line in content.lines().take(200) {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Commits any dirty changes in `wt_dir` and merges `branch` back into `main_repo`.
+/// Returns `(merged_bool, summary_or_diff)`.
+pub async fn merge_worktree_branch(
+    main_repo: &Path,
+    wt_dir: &Path,
+    branch: &str,
+    commit_msg: &str,
+) -> OxideResult<(bool, String)> {
+    let status = git_out(wt_dir, &["status", "--porcelain"], None)
+        .await
+        .unwrap_or_default();
+    if !status.trim().is_empty() {
+        let _ = commit_all(wt_dir, commit_msg).await?;
+    }
+
+    // Check whether `branch` actually has commits ahead of main_repo's HEAD.
+    let ahead = git_out(
+        main_repo,
+        &["rev-list", "--count", &format!("HEAD..{branch}")],
+        None,
+    )
+    .await
+    .unwrap_or_else(|_| "0".into());
+    if ahead.trim() == "0" {
+        return Ok((false, String::new()));
+    }
+
+    let diff = git_out(main_repo, &["diff", &format!("HEAD...{branch}")], None)
+        .await
+        .unwrap_or_default();
+
+    let merge = Command::new("git")
+        .args(["merge", "--no-ff", "-m", commit_msg, branch])
+        .current_dir(main_repo)
+        .output()
+        .await?;
+    if !merge.status.success() {
+        let _ = Command::new("git")
+            .args(["merge", "--abort"])
+            .current_dir(main_repo)
+            .output()
+            .await;
+        let stderr = String::from_utf8_lossy(&merge.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&merge.stdout).trim().to_string();
+        return Err(OxideError::InvalidInput(format!(
+            "merge conflict on `{branch}`: {}",
+            if stderr.is_empty() { stdout } else { stderr }
+        )));
+    }
+    Ok((true, diff))
+}
+
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
@@ -261,5 +424,41 @@ mod snapshot_tests {
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "three");
         assert!(dir.join("later.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn real_git_worktree_add_diff_merge_and_remove() {
+        let base = std::env::temp_dir().join(format!("oxide-wt-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let wts = base.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).await;
+        git(&repo, &["config", "user.email", "t@t"]).await;
+        git(&repo, &["config", "user.name", "t"]).await;
+        std::fs::write(repo.join("main.txt"), "hello\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-qm", "init"]).await;
+
+        let branch = "wt/worker-one";
+        let wt_dir = create_worktree(&repo, &wts, branch).await.expect("create worktree");
+        assert!(wt_dir.join("main.txt").exists());
+
+        // Worker edits a file inside its isolated worktree; main repo is untouched.
+        std::fs::write(wt_dir.join("worker.txt"), "from worker\n").unwrap();
+        assert!(!repo.join("worker.txt").exists());
+
+        let diff = diff_worktree(&wt_dir).await.expect("diff");
+        assert!(diff.contains("worker.txt") && diff.contains("+from worker"));
+
+        let (merged, merged_diff) = merge_worktree_branch(&repo, &wt_dir, branch, "merge worker 1")
+            .await
+            .expect("merge");
+        assert!(merged);
+        assert!(merged_diff.contains("worker.txt"));
+        assert_eq!(std::fs::read_to_string(repo.join("worker.txt")).unwrap().trim(), "from worker");
+
+        remove_worktree(&repo, &wt_dir, Some(branch)).await.expect("remove");
+        assert!(!wt_dir.exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 }

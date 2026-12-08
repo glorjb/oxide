@@ -2,10 +2,10 @@ use chrono::Utc;
 use oxide_protocol::{
     ApprovalDecision, ApprovalRequest, AutonomyMode, CreateSessionRequest, DetectedPort,
     DriverKind, ExtensionsCatalog, GateKind, McpServerConfig, MemoryEntry, OxideEvent,
-    ImportCandidate, ImportKey, ImportReport, ImportRequest, ProviderSettings, QuotaSnapshot,
-    RaceCandidateResult, RaceRequest, RaceResolveRequest, RaceResponse, SendPromptRequest,
-    Session, SessionStatus, SessionUsage, TaskStatus, TaskStep, TimelineEntry, VoiceConfig,
-    Workspace,
+    ImportCandidate, ImportKey, ImportReport, ImportRequest, PlanRunRequest, PlanRunResponse,
+    ProviderSettings, QuotaSnapshot, RaceCandidateResult, RaceRequest, RaceResolveRequest,
+    RaceResponse, SendPromptRequest, Session, SessionStatus, SessionUsage, TaskStatus, TaskStep,
+    TimelineEntry, VoiceConfig, WorkerTaskReport, Workspace,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,7 +26,10 @@ use crate::ports::scan_local_dev_ports;
 use crate::report::export_session_markdown;
 use crate::storage::OxideStore;
 use crate::voice::validate_voice_config;
-use crate::worktree::{commit_all, merge_branch_ff};
+use crate::worktree::{
+    commit_all, create_worktree, diff_worktree, merge_branch_ff, merge_worktree_branch,
+    remove_worktree,
+};
 
 /// Central Rust orchestrator for OXIDE.
 /// Powers Desktop UI, `ox` CLI, and future Android Remote clients over one unified event bus.
@@ -188,8 +191,16 @@ impl OxideEngine {
             token.cancel();
         }
         let removed = self.sessions.write().await.remove(&id);
-        if removed.is_none() {
+        let Some(sess) = removed else {
             return Err(OxideError::SessionNotFound(id));
+        };
+        if let Some(wt) = sess.worktree_path.as_deref() {
+            let _ = remove_worktree(
+                std::path::Path::new(&sess.repo_path),
+                std::path::Path::new(wt),
+                None,
+            )
+            .await;
         }
         self.store.delete_session(id)?;
         Ok(())
@@ -370,6 +381,7 @@ impl OxideEngine {
             } else {
                 src.branch.clone()
             },
+            worktree_path: None,
             status: SessionStatus::Idle,
             archived: false,
             pinned: false,
@@ -458,10 +470,27 @@ impl OxideEngine {
             .name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("New Chat ({short})"));
-        let branch = if req.isolate_worktree.unwrap_or(true) {
+        let isolate = req.isolate_worktree.unwrap_or(true);
+        let branch = if isolate {
             format!("wt/{}", sanitize_branch(&name))
         } else {
             "main".into()
+        };
+        let worktree_path = if isolate {
+            let wt_branch = format!("{branch}-{short}");
+            let repo_dir = std::path::Path::new(&req.repo_path);
+            let wt_root = self.oxide_home.join("worktrees");
+            create_worktree(repo_dir, &wt_root, &wt_branch)
+                .await
+                .ok()
+                .map(|p| p.display().to_string())
+        } else {
+            None
+        };
+        let effective_branch = if worktree_path.is_some() {
+            format!("{branch}-{short}")
+        } else {
+            branch
         };
         let model = req
             .model
@@ -473,7 +502,8 @@ impl OxideEngine {
             id,
             name,
             repo_path: req.repo_path,
-            branch,
+            branch: effective_branch,
+            worktree_path,
             driver: req.driver,
             model,
             autonomy: req.autonomy.unwrap_or(AutonomyMode::Ask),
@@ -784,7 +814,7 @@ impl OxideEngine {
 
             (
                 next_turn,
-                sess.repo_path.clone(),
+                sess.worktree_path.clone().unwrap_or_else(|| sess.repo_path.clone()),
                 sess.driver.clone(),
                 sess.model.clone(),
                 prior_history,
@@ -1290,23 +1320,41 @@ impl OxideEngine {
         Ok(updated)
     }
 
-    /// Stages and commits all changes in the session's repository.
+    /// Stages and commits all changes in the session's repository (or isolated worktree).
     pub async fn commit_session(&self, session_id: Uuid, message: &str) -> OxideResult<String> {
         let sess = self.get_session(session_id).await?;
-        let dir = std::path::Path::new(&sess.repo_path);
+        let dir = std::path::Path::new(sess.worktree_path.as_deref().unwrap_or(&sess.repo_path));
         commit_all(dir, message).await
     }
 
     /// Merges the session's worktree branch (if present) and marks the session as Merged.
     pub async fn merge_session(&self, session_id: Uuid) -> OxideResult<(Session, String)> {
         let sess = self.get_session(session_id).await?;
-        let dir = std::path::Path::new(&sess.repo_path);
-        let msg = merge_branch_ff(dir, &sess.branch).await?;
+        let repo_dir = std::path::Path::new(&sess.repo_path);
+        let msg = if let Some(wt) = sess.worktree_path.as_deref() {
+            let wt_dir = std::path::Path::new(wt);
+            let (merged, diff) = merge_worktree_branch(
+                repo_dir,
+                wt_dir,
+                &sess.branch,
+                &format!("oxide: merge {}", sess.name),
+            )
+            .await?;
+            let _ = remove_worktree(repo_dir, wt_dir, Some(&sess.branch)).await;
+            if merged {
+                format!("Merged worktree `{}` ({} bytes diff).", sess.branch, diff.len())
+            } else {
+                format!("Worktree `{}` had no changes to merge; cleaned up.", sess.branch)
+            }
+        } else {
+            merge_branch_ff(repo_dir, &sess.branch).await?
+        };
 
         let mut sessions = self.sessions.write().await;
         let target = sessions
             .get_mut(&session_id)
             .ok_or(OxideError::SessionNotFound(session_id))?;
+        target.worktree_path = None;
         target.status = SessionStatus::Merged;
         for step in &mut target.tasks {
             step.status = TaskStatus::Done;
@@ -1851,6 +1899,358 @@ impl OxideEngine {
         });
         Ok(updated)
     }
+
+    /// Planner -> Workers orchestration:
+    /// 1. Planner decomposes `req.goal` into 2-4 independent tasks.
+    /// 2. Each task runs in parallel on `req.worker_driver` inside its own `git worktree add`
+    ///    (when `repo_path` is a git repository with a HEAD commit).
+    /// 3. Worker changes are merged back into the repo and a combined diff is returned for review.
+    pub async fn run_planner_workers(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        req: PlanRunRequest,
+    ) -> OxideResult<PlanRunResponse> {
+        let goal = req.goal.trim().to_string();
+        if goal.is_empty() {
+            return Err(OxideError::InvalidInput("plan goal cannot be empty".into()));
+        }
+        let max_workers = req.max_workers.unwrap_or(3).clamp(1, 4);
+
+        let (repo_path, autonomy, session_driver) = {
+            let sessions = self.sessions.read().await;
+            let sess = sessions
+                .get(&session_id)
+                .ok_or(OxideError::SessionNotFound(session_id))?;
+            (sess.repo_path.clone(), sess.autonomy, sess.driver.clone())
+        };
+
+        let provider_cfg = self.get_provider_settings();
+        let planner_driver = req.planner_driver.clone().unwrap_or_else(|| {
+            if session_driver == DriverKind::Auto {
+                DriverKind::ClaudeCli
+            } else {
+                session_driver
+            }
+        });
+        let planner_model = default_model_for(&planner_driver);
+        let worker_driver = if req.worker_driver == DriverKind::Auto {
+            let quotas = self.get_quotas().await;
+            pick_auto_candidates(&provider_cfg.auto_fallback_order, &quotas)
+                .into_iter()
+                .next()
+                .unwrap_or(DriverKind::GroqApi)
+        } else {
+            req.worker_driver.clone()
+        };
+        let worker_model = req
+            .worker_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty() && *m != "default" && *m != "auto")
+            .map(str::to_string)
+            .unwrap_or_else(|| default_model_for(&worker_driver));
+
+        // 1) Planner produces a numbered task list.
+        let plan_prompt = format!(
+            "Break the following software engineering goal into {max_workers} concise, independent subtasks that can be executed in parallel in separate git worktrees. Reply ONLY with a numbered list (1. ..., 2. ..., etc.), one task per line.\n\nGoal: {goal}"
+        );
+        let planner = build_driver(&planner_driver, &provider_cfg, Some(&planner_model));
+        let plan_resp = planner
+            .execute(
+                DriverRequest {
+                    prompt: plan_prompt,
+                    history: vec![],
+                    model: planner_model.clone(),
+                    repo_path: repo_path.clone(),
+                    memory_context: String::new(),
+                    system_rules: None,
+                    cli_session_id: None,
+                    autonomy,
+                    gate_checker: None,
+                    browser: Some(self.browser()),
+                    pc: Some(self.pc()),
+                    mcp: self.mcp_access(session_id),
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+
+        let planned_titles = parse_plan_steps(&plan_resp.reply_text, &goal, max_workers);
+        let plan_id = Uuid::new_v4();
+        let plan_short = &plan_id.to_string()[..6];
+
+        // Update session task strip so the user sees the live plan.
+        {
+            let mut sessions = self.sessions.write().await;
+            if let Some(sess) = sessions.get_mut(&session_id) {
+                sess.tasks = planned_titles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, title)| TaskStep {
+                        id: format!("plan-{}", i + 1),
+                        title: title.clone(),
+                        status: TaskStatus::InProgress,
+                    })
+                    .collect();
+                sess.status = SessionStatus::Running;
+                sess.thinking_text = Some(format!(
+                    "Running {} workers on {}…",
+                    planned_titles.len(),
+                    worker_driver.display_name()
+                ));
+                let tasks_clone = sess.tasks.clone();
+                let updated = sess.clone();
+                drop(sessions);
+                self.emit(OxideEvent::TasksUpdated {
+                    session_id,
+                    tasks: tasks_clone,
+                });
+                self.emit(OxideEvent::SessionUpdated { session: updated });
+            }
+        }
+
+        // 2) Run workers in parallel, each in its own real git worktree when repo_path is a git repo.
+        let repo_dir = PathBuf::from(&repo_path);
+        let can_worktree = crate::worktree::is_git_repo(&repo_dir).await
+            && crate::worktree::current_head_short(&repo_dir).await.is_some();
+        let wt_root = self.oxide_home.join("worktrees").join(format!("plan-{plan_short}"));
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, title) in planned_titles.iter().enumerate() {
+            let task_id = format!("task-{}", idx + 1);
+            let branch = format!("wt/plan-{plan_short}-{}", idx + 1);
+            let wt_path = if can_worktree {
+                create_worktree(&repo_dir, &wt_root, &branch).await.ok()
+            } else {
+                None
+            };
+            let run_dir = wt_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| repo_path.clone());
+
+            let cfg_clone = provider_cfg.clone();
+            let wd = worker_driver.clone();
+            let wm = worker_model.clone();
+            let goal_clone = goal.clone();
+            let title_clone = title.clone();
+            let browser = self.browser();
+            let pc = self.pc();
+            let mcp = self.mcp_access(session_id);
+
+            join_set.spawn(async move {
+                let worker = build_driver(&wd, &cfg_clone, Some(&wm));
+                let prompt = format!(
+                    "You are a parallel worker executing one subtask of a larger plan.\nOverall goal: {goal_clone}\nYour subtask: {title_clone}\nWork only on your subtask in this isolated worktree and summarize what you changed."
+                );
+                let res = worker
+                    .execute(
+                        DriverRequest {
+                            prompt,
+                            history: vec![],
+                            model: wm.clone(),
+                            repo_path: run_dir.clone(),
+                            memory_context: String::new(),
+                            system_rules: None,
+                            cli_session_id: None,
+                            autonomy,
+                            gate_checker: None,
+                            browser: Some(browser),
+                            pc: Some(pc),
+                            mcp,
+                        },
+                        None,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                let diff = if let Some(wt) = &wt_path {
+                    diff_worktree(wt).await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let (summary, error) = match res {
+                    Ok(r) => (r.reply_text, None),
+                    Err(e) => (String::new(), Some(e.to_string())),
+                };
+                (
+                    idx,
+                    WorkerTaskReport {
+                        task_id,
+                        title: title_clone,
+                        branch,
+                        worktree_path: wt_path.map(|p| p.display().to_string()),
+                        driver: wd,
+                        model: wm,
+                        summary,
+                        diff,
+                        merged: false,
+                        error,
+                    },
+                )
+            });
+        }
+
+        let mut indexed = Vec::with_capacity(planned_titles.len());
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(pair) = joined {
+                indexed.push(pair);
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let mut reports: Vec<WorkerTaskReport> = indexed.into_iter().map(|(_, r)| r).collect();
+
+        // 3) Merge each worker's worktree branch back sequentially and assemble combined diff.
+        let mut combined_diff = String::new();
+        for rep in &mut reports {
+            if let Some(wt_str) = rep.worktree_path.clone() {
+                let wt_dir = PathBuf::from(&wt_str);
+                if rep.error.is_none() {
+                    match merge_worktree_branch(
+                        &repo_dir,
+                        &wt_dir,
+                        &rep.branch,
+                        &format!("oxide worker {}: {}", rep.task_id, rep.title),
+                    )
+                    .await
+                    {
+                        Ok((merged, mdiff)) => {
+                            rep.merged = merged;
+                            if !mdiff.is_empty() {
+                                if !combined_diff.is_empty() {
+                                    combined_diff.push('\n');
+                                }
+                                combined_diff.push_str(&mdiff);
+                                rep.diff = mdiff;
+                            }
+                        }
+                        Err(e) => {
+                            rep.error = Some(e.to_string());
+                        }
+                    }
+                }
+                let _ = remove_worktree(&repo_dir, &wt_dir, Some(&rep.branch)).await;
+            }
+        }
+
+        // 4) Record plan + worker summaries in the session timeline.
+        let mut md = format!(
+            "### Planner → Workers Report\n**Goal:** {goal}\n**Planner:** {} · **Workers:** {} ({})\n\n",
+            planner_driver.display_name(),
+            worker_driver.display_name(),
+            worker_model
+        );
+        for rep in &reports {
+            let status = if let Some(err) = &rep.error {
+                format!("FAILED: {err}")
+            } else if rep.merged {
+                "MERGED".into()
+            } else {
+                "DONE (no file edits)".into()
+            };
+            md.push_str(&format!(
+                "- **{}** (`{}`) — *{}*\n  {}\n",
+                rep.title,
+                rep.branch,
+                status,
+                rep.summary.lines().next().unwrap_or("")
+            ));
+        }
+
+        let mut sessions = self.sessions.write().await;
+        let sess = sessions
+            .get_mut(&session_id)
+            .ok_or(OxideError::SessionNotFound(session_id))?;
+        let turn = sess
+            .timeline
+            .iter()
+            .filter(|e| matches!(e, TimelineEntry::UserPrompt { .. }))
+            .count() as u32
+            + 1;
+        sess.timeline.push(TimelineEntry::UserPrompt {
+            id: Uuid::new_v4(),
+            turn,
+            text: format!("[PLAN] {goal}"),
+            attachments: vec![],
+            created_at: Utc::now(),
+        });
+        sess.timeline.push(TimelineEntry::ToolCall {
+            id: Uuid::new_v4(),
+            tool_name: "planner_workers".into(),
+            detail: format!(
+                "Ran {} worker(s) on {} ({} merged)",
+                reports.len(),
+                worker_driver.display_name(),
+                reports.iter().filter(|r| r.merged).count()
+            ),
+            output: combined_diff.chars().take(4000).collect(),
+            duration_ms: 0,
+            ok: reports.iter().all(|r| r.error.is_none()),
+            created_at: Utc::now(),
+        });
+        sess.timeline.push(TimelineEntry::AssistantMessage {
+            id: Uuid::new_v4(),
+            turn,
+            text: md,
+            checkpoint_id: None,
+            created_at: Utc::now(),
+            driver: Some(planner_driver),
+            model: Some(planner_model),
+        });
+        for step in &mut sess.tasks {
+            step.status = TaskStatus::Done;
+        }
+        sess.thinking_text = None;
+        sess.status = SessionStatus::ReadyToReview;
+        sess.updated_at = Utc::now();
+        let updated = sess.clone();
+        drop(sessions);
+
+        self.store.save_session(&updated)?;
+        self.emit(OxideEvent::SessionUpdated { session: updated });
+
+        Ok(PlanRunResponse {
+            plan_id,
+            goal,
+            tasks: reports,
+            combined_diff,
+        })
+    }
+}
+
+/// Extracts up to `max_tasks` numbered or bulleted subtasks from a planner reply,
+/// falling back to 2 sensible subtasks if the planner returned free-form prose.
+fn parse_plan_steps(reply: &str, goal: &str, max_tasks: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in reply.lines() {
+        let t = line.trim();
+        let stripped = if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            Some(rest.trim())
+        } else {
+            let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 {
+                let after = &t[digits..];
+                after
+                    .strip_prefix(". ")
+                    .or_else(|| after.strip_prefix(") "))
+                    .map(str::trim)
+            } else {
+                None
+            }
+        };
+        if let Some(item) = stripped.filter(|s| s.len() >= 4) {
+            out.push(item.to_string());
+            if out.len() >= max_tasks {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(format!("Implement core changes for: {goal}"));
+        if max_tasks >= 2 {
+            out.push(format!("Add verification & tests for: {goal}"));
+        }
+    }
+    out
 }
 
 fn build_driver(
@@ -2299,5 +2699,81 @@ mod tests {
             e,
             TimelineEntry::ToolCall { tool_name, .. } if tool_name == "council_merge"
         )));
+    }
+
+    #[tokio::test]
+    async fn planner_workers_runs_in_real_worktrees_and_session_creates_worktree() {
+        let base = std::env::temp_dir().join(format!("oxide-plan-{}", Uuid::new_v4()));
+        let repo = base.join("repo");
+        let home = base.join("oxide-home");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t"],
+            vec!["config", "user.name", "t"],
+        ] {
+            assert!(tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap()
+                .status
+                .success());
+        }
+        std::fs::write(repo.join("README.md"), "# test\n").unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-qm", "init"]] {
+            assert!(tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap()
+                .status
+                .success());
+        }
+
+        let store = OxideStore::open_in_memory().expect("store");
+        let engine = OxideEngine::new(store, Some(home.clone())).expect("engine");
+
+        // Creating an isolated session in a real git repo creates a real git worktree.
+        let sess = engine
+            .create_session(CreateSessionRequest {
+                name: Some("wt-check".into()),
+                repo_path: repo.display().to_string(),
+                driver: DriverKind::Mock,
+                model: None,
+                autonomy: Some(AutonomyMode::Ask),
+                isolate_worktree: Some(true),
+            })
+            .await
+            .expect("create session");
+        assert!(sess.branch.starts_with("wt/wt-check-"));
+        let wt = sess.worktree_path.as_deref().expect("real worktree created");
+        assert!(std::path::Path::new(wt).join("README.md").exists());
+
+        // Planner -> Workers spawns 2 isolated workers on Mock and records the timeline report.
+        let plan = engine
+            .run_planner_workers(
+                sess.id,
+                PlanRunRequest {
+                    goal: "Refactor parser and add unit tests".into(),
+                    planner_driver: Some(DriverKind::Mock),
+                    worker_driver: DriverKind::Mock,
+                    worker_model: Some("worker-sim".into()),
+                    max_workers: Some(2),
+                },
+            )
+            .await
+            .expect("plan run");
+        assert_eq!(plan.tasks.len(), 2);
+        assert!(plan.tasks.iter().all(|t| t.error.is_none() && t.worktree_path.is_some()));
+
+        // Deleting the session removes its isolated worktree cleanly.
+        engine.delete_session(sess.id).await.expect("delete session");
+        assert!(!std::path::Path::new(wt).exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 }

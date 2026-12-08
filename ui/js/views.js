@@ -507,6 +507,33 @@
     }
   }
 
+  async function runPlannerWorkers() {
+    const s = activeSession();
+    if (!s) return;
+    const goal = document.getElementById('plan-goal-in')?.value.trim();
+    const workerDriver = document.getElementById('plan-worker-drv')?.value || 'groq_api';
+    if (!goal) { toast('Enter a goal for the planner'); return; }
+    const btn = document.getElementById('plan-run-btn');
+    if (btn) { btn.disabled = true; btn.textContent = 'RUNNING…'; }
+    try {
+      const res = await api(`/api/sessions/${s.id}/plan-run`, {
+        method: 'POST',
+        body: JSON.stringify({ goal, worker_driver: workerDriver, max_workers: 3 })
+      });
+      const fresh = await api(`/api/sessions/${s.id}`);
+      const idx = state.sessions.findIndex(x => x.id === fresh.id);
+      if (idx >= 0) state.sessions[idx] = fresh;
+      await loadGitDiff(s.repo_path);
+      renderAll();
+      toast(`Plan finished: ${(res.tasks || []).length} workers (${(res.tasks || []).filter(t => t.merged).length} merged)`);
+      if (res.combined_diff) setInspector('diff');
+    } catch (e) {
+      toast('Plan error: ' + e.message);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'RUN PLAN'; }
+    }
+  }
+
   function renderSplit() {
     const pane = document.getElementById('split-pane');
     if (!pane) return;
@@ -787,12 +814,28 @@
     } else if (state.inspector === 'term') {
       renderTerminalTab(body);
     } else if (state.inspector === 'tasks') {
-      body.innerHTML = s && s.tasks.length ? s.tasks.map(t => `
+      const worktreeBanner = s?.worktree_path
+        ? `<div class="box" style="padding:8px; margin-bottom:10px; font-size:10.5px;"><strong>ISOLATED WORKTREE</strong><div class="muted" style="word-break:break-all; margin-top:3px;">${esc(cleanPath(s.worktree_path))} (${esc(s.branch)})</div></div>`
+        : '';
+      const plannerCard = `
+        <div class="box surface" style="padding:10px; margin-bottom:10px; display:flex; flex-direction:column; gap:6px;">
+          <strong style="font-size:11px;">⚡ PLANNER → WORKERS (WORKTREES)</strong>
+          <div class="muted" style="font-size:10px;">Planner writes subtasks; each worker runs in its own git worktree and merges back for diff review.</div>
+          <textarea id="plan-goal-in" rows="2" style="width:100%; font-size:11px; padding:6px;" placeholder="Describe the multi-part goal…"></textarea>
+          <div class="row" style="gap:6px; flex-wrap:wrap;">
+            <select id="plan-worker-drv" class="pill" style="font-size:10px; flex:1;">
+              ${RACE_DRIVERS.map(d => `<option value="${d}" ${d === 'groq_api' ? 'selected' : ''}>WORKER: ${esc(driverLabel(d))}</option>`).join('')}
+            </select>
+            <button class="pill pill-primary" id="plan-run-btn" onclick="runPlannerWorkers()">RUN PLAN</button>
+          </div>
+        </div>`;
+      const stepsHtml = s && s.tasks.length ? s.tasks.map(t => `
         <div class="box" style="padding:8px; margin-bottom:8px;">
           <div>${t.status === 'done' ? '[x]' : t.status === 'in_progress' ? '[>]' : '[ ]'} ${esc(t.title)}</div>
           <div class="muted" style="font-size:11px; margin-top:4px;">${t.status.toUpperCase()}</div>
         </div>
-      `).join('') : '<div class="muted">Run a prompt to populate the execution plan.</div>';
+      `).join('') : '<div class="muted" style="font-size:11px;">Run a prompt or launch Planner → Workers above.</div>';
+      body.innerHTML = worktreeBanner + plannerCard + stepsHtml;
     } else if (state.inspector === 'web') {
       renderWebTab(body);
     } else if (state.inspector === 'mcp') {

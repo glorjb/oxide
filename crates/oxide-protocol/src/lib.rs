@@ -189,6 +189,9 @@ pub struct Session {
     pub name: String,
     pub repo_path: String,
     pub branch: String,
+    /// Path to the real `git worktree add` checkout when worktree isolation is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     pub driver: DriverKind,
     pub model: String,
     pub autonomy: AutonomyMode,
@@ -424,6 +427,44 @@ pub struct RaceResolveRequest {
     #[serde(default)]
     pub judge_model: Option<String>,
     pub results: Vec<RaceCandidateResult>,
+}
+
+/// Planner -> workers run: planner decomposes a goal into subtasks, each worker runs in its
+/// own git worktree on a chosen (cheaper) driver, and changes merge back with a diff to review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanRunRequest {
+    pub goal: String,
+    #[serde(default)]
+    pub planner_driver: Option<DriverKind>,
+    pub worker_driver: DriverKind,
+    #[serde(default)]
+    pub worker_model: Option<String>,
+    #[serde(default)]
+    pub max_workers: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTaskReport {
+    pub task_id: String,
+    pub title: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    pub driver: DriverKind,
+    pub model: String,
+    pub summary: String,
+    pub diff: String,
+    pub merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanRunResponse {
+    pub plan_id: Uuid,
+    pub goal: String,
+    pub tasks: Vec<WorkerTaskReport>,
+    pub combined_diff: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

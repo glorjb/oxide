@@ -305,6 +305,7 @@
   const SLASH_BUILTINS = [
     { name: 'new', description: 'Start a new chat', run: () => createNewSession() },
     { name: 'race', description: 'Race 2–4 drivers side by side and pick or merge', run: () => toggleRaceMode(true) },
+    { name: 'plan', description: 'Open Planner → Workers (parallel git worktrees)', run: () => { if (state.uiMode === 'simple') setUiMode('pro'); state.rightCollapsed = false; applyLayout(); setInspector('tasks'); setTimeout(() => document.getElementById('plan-goal-in')?.focus(), 50); } },
     { name: 'compact', description: 'Summarize this chat to free up context', run: () => compactActiveSession() },
     { name: 'export', description: 'Export this chat as Markdown', run: () => exportReport() },
     { name: 'term', description: 'Open the terminal', run: () => { if (state.uiMode === 'simple') setUiMode('pro'); setInspector('term'); } },
