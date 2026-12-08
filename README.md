@@ -2,9 +2,11 @@
 
 **OXIDE** is a lightweight, native Rust multi-agent desktop control center (`tao` + `wry` WebView2, vanilla HTML/CSS/JS — zero Electron, zero JS frameworks, zero bundler, `unsafe_code = "forbid"`).
 
-[![OXIDE Intro Video](docs/film-poster.jpg)](docs/OXIDE-intro.mp4)
+<p align="center">
+  <a href="docs/OXIDE-intro.mp4"><img src="docs/oxide-preview.webp" alt="OXIDE intro film: one window for every coding agent" width="960"></a>
+</p>
 
-> **[▶ Watch the OXIDE Intro Video (`docs/OXIDE-intro.mp4`)](docs/OXIDE-intro.mp4)**
+<p align="center"><b><a href="docs/OXIDE-intro.mp4">▶ Watch the full intro film with sound (1080p, 42 s)</a></b></p>
 
 ---
 
