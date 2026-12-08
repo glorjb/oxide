@@ -233,6 +233,264 @@ fn opencode_mcp_config_json(mcp: &McpAccess) -> String {
     .to_string()
 }
 
+/// Per-session `--settings` JSON for Antigravity CLI (`agy`).
+/// References `${OXIDE_MCP_TOKEN}` from the environment so the token never appears in argv.
+fn agy_mcp_settings_json(mcp: &McpAccess) -> String {
+    json!({
+        "mcpServers": {
+            "oxide": {
+                "type": "http",
+                "url": mcp.url,
+                "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") }
+            }
+        }
+    })
+    .to_string()
+}
+
+/// Accumulates streaming NDJSON events emitted by Claude, Codex, Antigravity, Gemini, and OpenCode.
+#[derive(Default)]
+struct CliStreamState {
+    session_id: Option<String>,
+    streamed_text: String,
+    final_result: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    saw_json: bool,
+}
+
+/// Parses one stdout line from any CLI JSON streaming mode, emitting live `DriverStreamEvent`s
+/// and capturing `session_id` / `thread_id` / `conversation_id` for native resume on the next turn.
+fn parse_cli_stream_line(
+    line: &str,
+    state: &mut CliStreamState,
+    tx: Option<&mpsc::UnboundedSender<DriverStreamEvent>>,
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        // Non-JSON line (e.g. plain text fallback): stream directly.
+        if !state.streamed_text.is_empty() {
+            state.streamed_text.push('\n');
+        }
+        state.streamed_text.push_str(line);
+        if let Some(tx) = tx {
+            let _ = tx.send(DriverStreamEvent::AssistantDelta(format!("{line}\n")));
+        }
+        return;
+    };
+
+    state.saw_json = true;
+
+    // Capture session / thread / conversation ID across all 5 CLIs.
+    for key in ["session_id", "thread_id", "conversation_id", "sessionID"] {
+        if let Some(id) = val.get(key).and_then(|v| v.as_str())
+            && !id.is_empty()
+        {
+            state.session_id = Some(id.to_string());
+        }
+    }
+
+    // Capture token usage if present.
+    if let Some(u) = val.get("usage") {
+        if let Some(i) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+            state.input_tokens = state.input_tokens.max(i);
+        }
+        if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+            state.output_tokens = state.output_tokens.max(o);
+        }
+    }
+
+    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ev_type {
+        // Claude Code / Anthropic stream-json partial deltas
+        "stream_event" => {
+            if let Some(delta) = val.pointer("/event/delta") {
+                if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                    state.streamed_text.push_str(t);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(DriverStreamEvent::AssistantDelta(t.to_string()));
+                    }
+                } else if let Some(th) = delta.get("thinking").and_then(|v| v.as_str())
+                    && let Some(tx) = tx
+                {
+                    let _ = tx.send(DriverStreamEvent::Thinking(th.to_string()));
+                }
+            }
+        }
+        // Claude Code / agy assistant turn blocks (tool_use + text)
+        "assistant" => {
+            if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                for b in blocks {
+                    let bt = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if bt == "tool_use" {
+                        let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                        let detail = b
+                            .get("input")
+                            .map(|v| v.to_string())
+                            .unwrap_or_default()
+                            .chars()
+                            .take(180)
+                            .collect();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(DriverStreamEvent::ToolCall {
+                                tool_name: name.to_string(),
+                                detail,
+                                output: String::new(),
+                                duration_ms: 0,
+                                ok: true,
+                            });
+                        }
+                    } else if bt == "text"
+                        && state.streamed_text.is_empty()
+                        && let Some(t) = b.get("text").and_then(|v| v.as_str())
+                    {
+                        state.streamed_text.push_str(t);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(DriverStreamEvent::AssistantDelta(t.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        // Final result event (Claude, Gemini, agy)
+        "result" => {
+            if let Some(r) = val.get("result").and_then(|v| v.as_str())
+                && !r.is_empty()
+            {
+                state.final_result = Some(r.to_string());
+                if state.streamed_text.is_empty()
+                    && let Some(tx) = tx
+                {
+                    let _ = tx.send(DriverStreamEvent::AssistantDelta(r.to_string()));
+                }
+            }
+        }
+        // Codex CLI `--json` items
+        "item.completed" | "item.started" => {
+            if let Some(item) = val.get("item") {
+                let it = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match it {
+                    "agent_message" if ev_type == "item.completed" => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                            if !state.streamed_text.is_empty() {
+                                state.streamed_text.push('\n');
+                            }
+                            state.streamed_text.push_str(t);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(DriverStreamEvent::AssistantDelta(t.to_string()));
+                            }
+                        }
+                    }
+                    "reasoning" => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str())
+                            && let Some(tx) = tx
+                        {
+                            let _ = tx.send(DriverStreamEvent::Thinking(t.to_string()));
+                        }
+                    }
+                    "command_execution" | "mcp_tool_call" | "file_change"
+                        if ev_type == "item.completed" =>
+                    {
+                        let tool_name = item
+                            .get("tool")
+                            .or_else(|| item.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(it);
+                        let detail = item
+                            .get("command")
+                            .or_else(|| item.get("path"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let output = item
+                            .get("aggregated_output")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(1200)
+                            .collect();
+                        let ok = item.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0) == 0;
+                        if let Some(tx) = tx {
+                            let _ = tx.send(DriverStreamEvent::ToolCall {
+                                tool_name: tool_name.to_string(),
+                                detail,
+                                output,
+                                duration_ms: 0,
+                                ok,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Gemini CLI `stream-json` message & tool_use events
+        "message" => {
+            if val.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                && let Some(t) = val.get("content").and_then(|v| v.as_str())
+            {
+                state.streamed_text.push_str(t);
+                if let Some(tx) = tx {
+                    let _ = tx.send(DriverStreamEvent::AssistantDelta(t.to_string()));
+                }
+            }
+        }
+        "tool_use" => {
+            let name = val
+                .get("tool_name")
+                .or_else(|| val.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            let detail = val
+                .get("parameters")
+                .or_else(|| val.get("input"))
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+                .chars()
+                .take(180)
+                .collect();
+            if let Some(tx) = tx {
+                let _ = tx.send(DriverStreamEvent::ToolCall {
+                    tool_name: name.to_string(),
+                    detail,
+                    output: String::new(),
+                    duration_ms: 0,
+                    ok: true,
+                });
+            }
+        }
+        // OpenCode `--format json` events (`text`, `tool_use`, `step_finish`)
+        "text" => {
+            if let Some(t) = val
+                .pointer("/part/text")
+                .or_else(|| val.get("text"))
+                .and_then(|v| v.as_str())
+            {
+                state.streamed_text.push_str(t);
+                if let Some(tx) = tx {
+                    let _ = tx.send(DriverStreamEvent::AssistantDelta(t.to_string()));
+                }
+            }
+        }
+        _ => {
+            // Generic fallback for agy / future delta shapes (`delta`, `content`)
+            if let Some(t) = val
+                .get("delta")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.get("text").and_then(|v| v.as_str()))
+            {
+                state.streamed_text.push_str(t);
+                if let Some(tx) = tx {
+                    let _ = tx.send(DriverStreamEvent::AssistantDelta(t.to_string()));
+                }
+            }
+        }
+    }
+}
+
 /// Removes a per-turn temp config file automatically when the turn finishes or is cancelled.
 struct TempFileGuard(PathBuf);
 
@@ -271,13 +529,13 @@ impl CliAgentDriver {
         }
     }
 
-    fn build_prompt_with_history(req: &DriverRequest) -> String {
+    fn build_prompt_with_history(req: &DriverRequest, resuming_natively: bool) -> String {
         let mut out = String::new();
-        if !req.memory_context.trim().is_empty() {
+        if !req.memory_context.trim().is_empty() && !resuming_natively {
             out.push_str(&req.memory_context);
             out.push_str("\n\n");
         }
-        if !req.history.is_empty() {
+        if !resuming_natively && !req.history.is_empty() {
             out.push_str("Previous conversation turns for context:\n");
             for (role, text) in history_window(&req.history, 12_000, 2_500) {
                 out.push_str(&format!("[{}]: {}\n", role.to_uppercase(), text));
@@ -288,10 +546,26 @@ impl CliAgentDriver {
         out
     }
 
-    fn binary_and_args(&self, prompt: &str, mcp: Option<&McpAccess>) -> (&'static str, Vec<String>, bool) {
+    fn binary_and_args(
+        &self,
+        prompt: &str,
+        mcp: Option<&McpAccess>,
+        resume_id: Option<&str>,
+    ) -> (&'static str, Vec<String>, bool) {
+        let resume = resume_id.filter(|s| !s.trim().is_empty());
         match self.kind {
             DriverKind::ClaudeCli => {
-                let mut args = vec!["-p".into(), "--output-format".into(), "text".into()];
+                let mut args = vec![
+                    "-p".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                    "--verbose".into(),
+                    "--include-partial-messages".into(),
+                ];
+                if let Some(id) = resume {
+                    args.push("--resume".into());
+                    args.push(id.to_string());
+                }
                 if let Some(m) = &self.model_override {
                     args.push("--model".into());
                     args.push(m.clone());
@@ -302,7 +576,12 @@ impl CliAgentDriver {
                 ("claude", args, true)
             }
             DriverKind::CodexCli => {
-                let mut args = vec!["exec".into(), "--skip-git-repo-check".into()];
+                let mut args = vec!["exec".into()];
+                if resume.is_some() {
+                    args.push("resume".into());
+                }
+                args.push("--json".into());
+                args.push("--skip-git-repo-check".into());
                 if let Some(m) = &self.model_override {
                     args.push("-m".into());
                     args.push(m.clone());
@@ -310,11 +589,18 @@ impl CliAgentDriver {
                 if let Some(mcp) = mcp {
                     args.extend(codex_mcp_args(mcp));
                 }
+                if let Some(id) = resume {
+                    args.push(id.to_string());
+                }
                 args.push("-".into());
                 ("codex", args, true)
             }
             DriverKind::GeminiCli => {
-                let mut args = Vec::new();
+                let mut args = vec!["-o".into(), "stream-json".into()];
+                if let Some(id) = resume {
+                    args.push("-r".into());
+                    args.push(id.to_string());
+                }
                 if let Some(m) = &self.model_override {
                     args.push("-m".into());
                     args.push(m.clone());
@@ -323,26 +609,35 @@ impl CliAgentDriver {
                     args.push("--allowed-mcp-server-names".into());
                     args.push("oxide".into());
                 }
-                // `-p ""` enables headless mode while reading the full prompt from stdin.
                 args.push("-p".into());
                 args.push(String::new());
                 ("gemini", args, true)
             }
             DriverKind::AntigravityCli => {
-                let mut args = vec!["-p".into(), "--output-format".into(), "text".into()];
+                let mut args = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+                if let Some(id) = resume {
+                    args.push("--conversation".into());
+                    args.push(id.to_string());
+                }
                 if let Some(m) = &self.model_override
                     && m != "default"
                 {
                     args.push("--model".into());
                     args.push(m.clone());
                 }
+                if let Some(mcp) = mcp {
+                    args.push("--settings".into());
+                    args.push(agy_mcp_settings_json(mcp));
+                }
                 ("agy", args, true)
             }
             DriverKind::OpenCodeCli => {
-                let mut args = vec!["run".into()];
+                let mut args = vec!["run".into(), "--format".into(), "json".into()];
+                if let Some(id) = resume {
+                    args.push("--session".into());
+                    args.push(id.to_string());
+                }
                 if mcp.is_some() {
-                    // `--standalone` ensures OpenCode's server reads this turn's OPENCODE_CONFIG_CONTENT
-                    // and OXIDE_MCP_TOKEN; `--auto` delegates approval to OXIDE's own Execution Gate.
                     args.push("--standalone".into());
                     args.push("--auto".into());
                 }
@@ -371,20 +666,22 @@ impl AgentDriver for CliAgentDriver {
         stream_tx: Option<mpsc::UnboundedSender<DriverStreamEvent>>,
         cancel: CancellationToken,
     ) -> OxideResult<DriverResponse> {
-        let mut full_prompt = Self::build_prompt_with_history(&req);
+        let resume_id = req.cli_session_id.as_deref().filter(|s| !s.trim().is_empty());
+        let mut full_prompt = Self::build_prompt_with_history(&req, resume_id.is_some());
         let mcp = req.mcp.as_ref().filter(|_| {
             matches!(
                 self.kind,
                 DriverKind::ClaudeCli
                     | DriverKind::CodexCli
                     | DriverKind::GeminiCli
+                    | DriverKind::AntigravityCli
                     | DriverKind::OpenCodeCli
             )
         });
         if mcp.is_some() {
             full_prompt.push_str(MCP_PROMPT_NOTE);
         }
-        let (bin, args, pipe_stdin) = self.binary_and_args(&full_prompt, mcp);
+        let (bin, args, pipe_stdin) = self.binary_and_args(&full_prompt, mcp, resume_id);
         let resolved = resolve_cli_binary(bin).ok_or_else(|| OxideError::Driver {
             driver: self.kind.display_name().into(),
             message: format!("could not find `{bin}` on PATH (checked .exe/.cmd/.bat)"),
@@ -438,20 +735,14 @@ impl AgentDriver for CliAgentDriver {
 
         let tx_clone = stream_tx.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut collected = String::new();
+            let mut st = CliStreamState::default();
             if let Some(out) = stdout_pipe {
                 let mut reader = BufReader::new(out).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    if !collected.is_empty() {
-                        collected.push('\n');
-                    }
-                    collected.push_str(&line);
-                    if let Some(tx) = &tx_clone {
-                        let _ = tx.send(DriverStreamEvent::AssistantDelta(format!("{line}\n")));
-                    }
+                    parse_cli_stream_line(&line, &mut st, tx_clone.as_ref());
                 }
             }
-            collected
+            st
         });
 
         let stderr_task = tokio::spawn(async move {
@@ -493,32 +784,48 @@ impl AgentDriver for CliAgentDriver {
             }
         };
 
-        let stdout = stdout_task.await.unwrap_or_default().trim().to_string();
+        let parsed_stream = stdout_task.await.unwrap_or_default();
         let stderr = stderr_task.await.unwrap_or_default().trim().to_string();
 
+        let reply_raw = if !parsed_stream.streamed_text.trim().is_empty() {
+            parsed_stream.streamed_text.trim().to_string()
+        } else {
+            parsed_stream.final_result.unwrap_or_default().trim().to_string()
+        };
+
         if !status.success() {
-            let detail = if stderr.is_empty() { &stdout } else { &stderr };
+            let detail = if stderr.is_empty() { &reply_raw } else { &stderr };
             return Err(OxideError::Driver {
                 driver: self.kind.display_name().into(),
                 message: format!("exit {:?}: {detail}", status.code()),
             });
         }
 
-        let output_tokens = (stdout.len() / 4) as u64;
+        let output_tokens = if parsed_stream.output_tokens > 0 {
+            parsed_stream.output_tokens
+        } else {
+            (reply_raw.len() / 4) as u64
+        };
+        let input_tokens = if parsed_stream.input_tokens > 0 {
+            parsed_stream.input_tokens
+        } else {
+            (full_prompt.len() / 4) as u64
+        };
         Ok(DriverResponse {
             reasoning_summary: Some(format!(
-                "Streamed via `{}` (5h/weekly subscription window).",
-                resolved.display()
+                "Streamed via `{}`{}.",
+                resolved.display(),
+                if resume_id.is_some() { " (native resume)" } else { "" }
             )),
-            reply_text: if stdout.is_empty() {
+            reply_text: if reply_raw.is_empty() {
                 format!("`{bin}` completed with no stdout output.")
             } else {
-                stdout
+                reply_raw
             },
-            input_tokens: (full_prompt.len() / 4) as u64,
+            input_tokens,
             output_tokens,
             estimated_usd: 0.0,
-            cli_session_id: req.cli_session_id,
+            cli_session_id: parsed_stream.session_id.or(req.cli_session_id),
         })
     }
 }
@@ -1614,11 +1921,13 @@ mod mcp_cli_tests {
         assert_eq!(parsed["mcpServers"]["oxide"]["trust"], true);
 
         let drv = CliAgentDriver::new(DriverKind::GeminiCli, Some("gemini-2.5-pro".into()), vec![]);
-        let (bin, args, pipe_stdin) = drv.binary_and_args("hello \"world\"\nline 2", Some(&mcp));
+        let (bin, args, pipe_stdin) = drv.binary_and_args("hello \"world\"\nline 2", Some(&mcp), Some("gem-sess-1"));
         assert_eq!(bin, "gemini");
         assert!(pipe_stdin, "Gemini prompt should go over stdin");
         assert!(args.iter().all(|a| !a.contains(&mcp.token)));
         assert!(args.iter().all(|a| !a.contains("hello")));
+        assert!(args.windows(2).any(|w| w == ["-o", "stream-json"]));
+        assert!(args.windows(2).any(|w| w == ["-r", "gem-sess-1"]));
         assert!(args.windows(2).any(|w| w == ["--allowed-mcp-server-names", "oxide"]));
         assert!(args.windows(2).any(|w| w == ["-p", ""]));
     }
@@ -1640,24 +1949,90 @@ mod mcp_cli_tests {
         );
 
         let drv = CliAgentDriver::new(DriverKind::OpenCodeCli, None, vec![]);
-        let (bin, args, pipe_stdin) = drv.binary_and_args("multi\nline prompt", Some(&mcp));
+        let (bin, args, pipe_stdin) = drv.binary_and_args("multi\nline prompt", Some(&mcp), Some("oc-99"));
         assert_eq!(bin, "opencode");
         assert!(pipe_stdin, "OpenCode prompt should go over stdin");
         assert!(args.iter().all(|a| !a.contains(&mcp.token)));
         assert!(args.iter().all(|a| !a.contains("multi")));
+        assert!(args.windows(2).any(|w| w == ["--format", "json"]));
+        assert!(args.windows(2).any(|w| w == ["--session", "oc-99"]));
         assert!(args.contains(&"--standalone".to_string()));
         assert!(args.contains(&"--auto".to_string()));
     }
 
     #[test]
-    fn antigravity_cli_uses_print_mode_and_stdin() {
+    fn antigravity_cli_uses_stream_json_resume_and_settings_mcp() {
+        let mcp = sample_mcp();
         let drv = CliAgentDriver::new(DriverKind::AntigravityCli, Some("gemini-4-neon".into()), vec![]);
-        let (bin, args, pipe_stdin) = drv.binary_and_args("hello from oxide", None);
+        let (bin, args, pipe_stdin) = drv.binary_and_args("hello from oxide", Some(&mcp), Some("conv-42"));
         assert_eq!(bin, "agy");
         assert!(pipe_stdin);
         assert!(args.contains(&"-p".to_string()));
-        assert!(args.windows(2).any(|w| w == ["--output-format", "text"]));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(args.windows(2).any(|w| w == ["--conversation", "conv-42"]));
         assert!(args.windows(2).any(|w| w == ["--model", "gemini-4-neon"]));
+        assert!(args.contains(&"--settings".to_string()));
+        assert!(args.iter().all(|a| !a.contains(&mcp.token)));
         assert!(args.iter().all(|a| !a.contains("hello")));
+    }
+
+    #[test]
+    fn claude_and_codex_use_stream_json_and_native_resume() {
+        let claude = CliAgentDriver::new(DriverKind::ClaudeCli, None, vec![]);
+        let (_, c_args, _) = claude.binary_and_args("hi", None, Some("cl-abc"));
+        assert!(c_args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(c_args.windows(2).any(|w| w == ["--resume", "cl-abc"]));
+
+        let codex = CliAgentDriver::new(DriverKind::CodexCli, None, vec![]);
+        let (_, x_args, _) = codex.binary_and_args("hi", None, Some("thr-123"));
+        assert_eq!(x_args[0], "exec");
+        assert_eq!(x_args[1], "resume");
+        assert!(x_args.contains(&"--json".to_string()));
+        assert!(x_args.contains(&"thr-123".to_string()));
+    }
+
+    #[test]
+    fn ndjson_stream_parser_extracts_session_ids_deltas_and_tool_calls() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut st = CliStreamState::default();
+
+        // Claude stream-json
+        parse_cli_stream_line(r#"{"type":"system","session_id":"cl-777"}"#, &mut st, Some(&tx));
+        parse_cli_stream_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}}"#,
+            &mut st,
+            Some(&tx),
+        );
+        parse_cli_stream_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"path":"a.rs"}}]}}"#,
+            &mut st,
+            Some(&tx),
+        );
+        assert_eq!(st.session_id.as_deref(), Some("cl-777"));
+        assert_eq!(st.streamed_text, "Hel");
+
+        // Codex --json
+        let mut cst = CliStreamState::default();
+        parse_cli_stream_line(r#"{"type":"thread.started","thread_id":"th-999"}"#, &mut cst, Some(&tx));
+        parse_cli_stream_line(
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"cargo test","aggregated_output":"ok","exit_code":0}}"#,
+            &mut cst,
+            Some(&tx),
+        );
+        parse_cli_stream_line(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"All green!"}}"#,
+            &mut cst,
+            Some(&tx),
+        );
+        assert_eq!(cst.session_id.as_deref(), Some("th-999"));
+        assert_eq!(cst.streamed_text, "All green!");
+
+        let mut saw_tool = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, DriverStreamEvent::ToolCall { .. }) {
+                saw_tool += 1;
+            }
+        }
+        assert_eq!(saw_tool, 2);
     }
 }

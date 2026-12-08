@@ -509,6 +509,9 @@ impl OxideEngine {
         let sess = sessions
             .get_mut(&session_id)
             .ok_or(OxideError::SessionNotFound(session_id))?;
+        if sess.driver != driver {
+            sess.cli_session_id = None;
+        }
         sess.driver = driver.clone();
         sess.model = model
             .filter(|m| !m.trim().is_empty())
@@ -760,13 +763,30 @@ impl OxideEngine {
                 session: sess.clone(),
             });
 
+            let effective_resume = sess.cli_session_id.clone().or_else(|| {
+                let src = sess.source.as_ref()?;
+                if crate::import::app_driver(&src.app) != sess.driver {
+                    return None;
+                }
+                let norm = |p: &str| {
+                    p.replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_lowercase()
+                };
+                if !src.project_dir.is_empty() && norm(&src.project_dir) == norm(&sess.repo_path) {
+                    Some(src.external_id.clone())
+                } else {
+                    None
+                }
+            });
+
             (
                 next_turn,
                 sess.repo_path.clone(),
                 sess.driver.clone(),
                 sess.model.clone(),
                 prior_history,
-                sess.cli_session_id.clone(),
+                effective_resume,
                 sess.autonomy,
                 !sess.title_generated,
                 sess.source.as_ref().map(|src| {
