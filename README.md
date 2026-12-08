@@ -24,6 +24,7 @@
 - **MCP Server + Real MCP Client (stdio & HTTP):** Exposes OXIDE's browser, terminal, and PC tools to CLI drivers via loopback `/mcp/{chat}`, and connects external stdio/HTTP MCP servers to API drivers through the same Execution Gate.
 - **Daily-Use QoL:** Per-hunk `STAGE` / `REVERT` in the `DIFF` tab, on-disk `↺ REWIND` git snapshots, scheduled cron-like agents with Windows toast notifications, crash recovery for interrupted chats, optional Start with Windows, Dark Swiss + 6 additional themes, Simple/Pro UI switch, and optional zero-idle-RAM local voice (`whisper.cpp` STT + `Piper` TTS).
 - **Phone App over Tailscale:** scan the QR code with your phone camera to open the OXIDE web app (installable to the home screen): chats, live replies, approve or deny gates, HALT PC, and an offline queue. Tailscale mode uses a real HTTPS certificate, so there is no browser warning. Scoped, revocable device tokens (see [`docs/REMOTE.md`](docs/REMOTE.md)).
+- **Always-On Server:** run OXIDE on a cheap Linux server so the phone always has somewhere to send a message; chats stay the same on the PC, the server and the phone, PC chats wait for the PC or continue on the server (see [`docs/SERVER.md`](docs/SERVER.md)).
 - **Big & Chunky Mode:** Settings → GENERAL → UI SIZE (NORMAL / BIG / HUGE), on the desktop and the phone.
 
 ---
@@ -50,3 +51,4 @@ cargo test --workspace
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Crate layout, security model, and event bus
 - [`ROADMAP.md`](ROADMAP.md) — Completed chunks and upcoming plans
 - [`docs/REMOTE.md`](docs/REMOTE.md) — Remote access, pairing, sync, and outbox protocol
+- [`docs/SERVER.md`](docs/SERVER.md) — Always-on server setup and PC ↔ server chat sync

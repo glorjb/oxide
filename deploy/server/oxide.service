@@ -1,0 +1,19 @@
+# OXIDE on the always-on server. Installed by deploy/server/setup.sh.
+[Unit]
+Description=OXIDE daemon (server role)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=oxide
+Group=oxide
+WorkingDirectory=/home/oxide
+Environment=OXIDE_ROLE=server OXIDE_HOME=/home/oxide/.oxide OXIDE_UI_DIR=/home/oxide/oxide/ui
+# The CLI agents (claude, codex) live in /usr/bin and ~/.local/bin.
+Environment=PATH=/home/oxide/.local/bin:/home/oxide/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/oxide/oxide/target/release/oxide-daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
