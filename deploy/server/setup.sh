@@ -91,11 +91,13 @@ install -m 0644 "$HERE/oxide.service" /etc/systemd/system/oxide.service 2>/dev/n
 systemctl daemon-reload
 systemctl enable oxide >/dev/null
 systemctl restart oxide
+# Any HTTP answer means it is up (the API itself wants a token, so a 401 counts).
+up() { [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4096/api/health)" != 000 ]; }
 for _ in $(seq 1 30); do
-  curl -fs http://127.0.0.1:4096/api/health >/dev/null 2>&1 && break
+  up && break
   sleep 1
 done
-curl -fs http://127.0.0.1:4096/api/health >/dev/null || { echo "OXIDE did not start: journalctl -u oxide -n 50" >&2; exit 1; }
+up || { echo "OXIDE did not start: journalctl -u oxide -n 50" >&2; exit 1; }
 
 say "Remote access over Tailscale"
 as_app "ox remote tailscale"
