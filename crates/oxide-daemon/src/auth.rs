@@ -317,6 +317,7 @@ fn chat_allowed(path: &str) -> bool {
             "/api/workspaces",
             "/api/prompts",
             "/api/peer/status",
+            "/api/schedules",
         ]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")))
@@ -504,5 +505,7 @@ mod tests {
         assert!(!chat_allowed("/api/term"));
         assert!(!chat_allowed("/api/shell/run"));
         assert!(!chat_allowed("/api/fs/read"));
+        assert!(chat_allowed("/api/schedules"), "the phone manages scheduled tasks");
+        assert!(chat_allowed("/api/schedules/1/run"));
     }
 }

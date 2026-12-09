@@ -169,6 +169,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/schedules", get(list_schedules).post(upsert_schedule))
         .route("/schedules/{id}", axum::routing::delete(delete_schedule))
         .route("/schedules/{id}/run", post(run_schedule))
+        .route("/schedules/{id}/home", post(move_schedule))
         .route("/recovery", get(list_recovery))
         .route("/settings/autostart", get(get_autostart).put(set_autostart))
         .route("/shell/run", post(shell_run))
@@ -1088,29 +1089,91 @@ async fn list_schedules(State(st): State<AppState>) -> impl IntoResponse {
     Json(st.engine.list_schedules())
 }
 
+/// A task that runs on the other machine is changed only while that machine is reachable,
+/// so its home always has the newest copy before it runs again.
+fn schedule_home_offline(st: &AppState, home: ChatHome) -> Option<Response> {
+    (home != st.engine.role_home() && !st.peer.is_connected())
+        .then(|| status_error(StatusCode::CONFLICT, format!("{} is offline", machine_label(home))))
+}
+
+fn stored_schedule(st: &AppState, id: Uuid) -> Option<ScheduledAgent> {
+    st.engine.list_schedules().into_iter().find(|s| s.id == id)
+}
+
 async fn upsert_schedule(
     State(st): State<AppState>,
     Json(mut req): Json<ScheduledAgent>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     if req.id.is_nil() {
         req.id = Uuid::new_v4();
     }
-    Ok(Json(st.engine.upsert_schedule(req)?))
+    if req.home.is_none() && stored_schedule(&st, req.id).is_none() {
+        // New tasks run on the server once there is one; without one, here.
+        req.home = Some(if peer::sync_set_up(&st) { ChatHome::Server } else { st.engine.role_home() });
+    }
+    let home = stored_schedule(&st, req.id)
+        .and_then(|s| s.home)
+        .or(req.home)
+        .unwrap_or(ChatHome::Server);
+    if let Some(r) = schedule_home_offline(&st, home) {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.upsert_schedule(req)?).into_response())
 }
 
 async fn delete_schedule(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(home) = stored_schedule(&st, id).and_then(|s| s.home)
+        && let Some(r) = schedule_home_offline(&st, home)
+    {
+        return Ok(r);
+    }
     st.engine.delete_schedule(id)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `POST /api/schedules/{id}/run`: runs it now on its home (202; the result arrives as the
+/// `[SCHED]` chat and the task's last run).
 async fn run_schedule(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.run_scheduled_agent(id).await?))
+) -> Result<Response, ApiError> {
+    let s = stored_schedule(&st, id)
+        .ok_or_else(|| ApiError(OxideError::InvalidInput(format!("schedule {id} not found"))))?;
+    let home = s.home.unwrap_or_else(|| st.engine.role_home());
+    if home == st.engine.role_home() {
+        if s.running {
+            return Ok(status_error(StatusCode::CONFLICT, "this task is already running"));
+        }
+        let engine = st.engine.clone();
+        tokio::spawn(async move {
+            if let Err(e) = engine.run_scheduled_agent(id).await {
+                tracing::warn!("scheduled task {id}: {e}");
+            }
+        });
+        return Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started" }))).into_response());
+    }
+    if peer::forward_run_schedule(&st, id) {
+        return Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "forwarded" }))).into_response());
+    }
+    Ok(status_error(StatusCode::CONFLICT, format!("{} is offline", machine_label(home))))
+}
+
+/// `POST /api/schedules/{id}/home`: Run on server / Run on PC.
+async fn move_schedule(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<MoveHomeRequest>,
+) -> Result<Response, ApiError> {
+    let current = stored_schedule(&st, id).and_then(|s| s.home).unwrap_or_else(|| st.engine.role_home());
+    for side in [current, req.to] {
+        if let Some(r) = schedule_home_offline(&st, side) {
+            return Ok(r);
+        }
+    }
+    Ok(Json(st.engine.move_schedule(id, req.to)?).into_response())
 }
 
 async fn list_recovery(State(st): State<AppState>) -> impl IntoResponse {
@@ -2192,6 +2255,84 @@ mod tests {
         let t = pc.state.engine.upsert_schedule(sched("escape", "server", "/etc")).expect("save");
         assert!(eventually(5, || async { task_on(&server, t.id).is_some() }).await);
         assert_eq!(task_on(&server, t.id).unwrap().repo_path, "", "the server picks its own folder");
+    }
+
+    async fn synced_task(server: &Node, pc: &Node, home: &str) -> oxide_protocol::ScheduledAgent {
+        let dir = pc.home.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = pc.state.engine.upsert_schedule(sched("job", home, &dir.display().to_string())).expect("save");
+        assert!(eventually(5, || async { task_on(server, t.id).is_some() }).await);
+        task_on(server, t.id).unwrap()
+    }
+
+    async fn error_of(r: reqwest::Response) -> (StatusCode, String) {
+        let status = r.status();
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        (status, v["error"].as_str().unwrap_or_default().to_string())
+    }
+
+    #[tokio::test]
+    async fn run_now_on_the_server_starts_a_pc_task_on_the_pc() {
+        let (server, pc) = spawn_pair().await;
+        let t = synced_task(&server, &pc, "pc").await;
+        let r = post(&server.local, &format!("/api/schedules/{}/run", t.id), serde_json::json!({})).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["status"], "forwarded");
+        assert!(eventually(5, || async { pc.state.engine.list_sessions().await.iter().any(|s| s.name == "[SCHED] job") }).await);
+    }
+
+    #[tokio::test]
+    async fn editing_a_pc_task_while_the_pc_is_offline_is_refused() {
+        let (server, pc) = spawn_pair().await;
+        let mut t = synced_task(&server, &pc, "pc").await;
+        take_server_offline(&server, &pc).await;
+        t.name = "renamed".into();
+        let r = post(&server.local, "/api/schedules", serde_json::to_value(&t).unwrap()).await;
+        assert_eq!(error_of(r).await, (StatusCode::CONFLICT, "PC is offline".to_string()));
+        let r = reqwest::Client::new().delete(format!("{}/api/schedules/{}", server.local, t.id)).bearer_auth(TEST_TOKEN).send().await.unwrap();
+        assert_eq!(error_of(r).await, (StatusCode::CONFLICT, "PC is offline".to_string()));
+        let mut new_one = sched("new", "pc", "");
+        new_one.tz = None;
+        let r = post(&server.local, "/api/schedules", serde_json::to_value(&new_one).unwrap()).await;
+        assert_eq!(error_of(r).await.0, StatusCode::CONFLICT, "nor a new task for the offline PC");
+    }
+
+    #[tokio::test]
+    async fn moving_a_task_to_the_pc_while_it_is_offline_is_refused() {
+        let (server, pc) = spawn_pair().await;
+        let t = synced_task(&server, &pc, "server").await;
+        take_server_offline(&server, &pc).await;
+        let r = post(&server.local, &format!("/api/schedules/{}/home", t.id), serde_json::json!({ "to": "pc" })).await;
+        assert_eq!(error_of(r).await, (StatusCode::CONFLICT, "PC is offline".to_string()));
+    }
+
+    #[tokio::test]
+    async fn moving_a_task_reaches_the_other_machine() {
+        let (server, pc) = spawn_pair().await;
+        let t = synced_task(&server, &pc, "server").await;
+        let r = post(&server.local, &format!("/api/schedules/{}/home", t.id), serde_json::json!({ "to": "pc" })).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(eventually(5, || async { task_on(&pc, t.id).is_some_and(|x| x.home == Some(oxide_protocol::ChatHome::Pc)) }).await);
+    }
+
+    #[tokio::test]
+    async fn run_now_on_an_offline_pc_task_is_refused() {
+        let (server, pc) = spawn_pair().await;
+        let t = synced_task(&server, &pc, "pc").await;
+        take_server_offline(&server, &pc).await;
+        let r = post(&server.local, &format!("/api/schedules/{}/run", t.id), serde_json::json!({})).await;
+        assert_eq!(error_of(r).await, (StatusCode::CONFLICT, "PC is offline".to_string()));
+    }
+
+    #[tokio::test]
+    async fn new_task_without_a_server_runs_on_this_pc() {
+        let node = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        let mut t = sched("solo", "pc", "");
+        t.home = None;
+        let r = post(&node.local, "/api/schedules", serde_json::to_value(&t).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK, "no server: nothing to be offline");
+        let saved: oxide_protocol::ScheduledAgent = r.json().await.unwrap();
+        assert_eq!(saved.home, Some(oxide_protocol::ChatHome::Pc));
     }
 
     // ===== Review fixes: link robustness =====

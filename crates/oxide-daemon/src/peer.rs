@@ -842,6 +842,11 @@ async fn finish(
 
 /* ===== PC side ===== */
 
+/// This machine is a server, or a PC linked to one.
+pub fn sync_set_up(st: &AppState) -> bool {
+    st.engine.role() == MachineRole::Server || load_config(st).is_some()
+}
+
 fn load_config(st: &AppState) -> Option<PeerLinkConfig> {
     st.engine.kv_get(CONFIG_KEY).and_then(|v| serde_json::from_value(v).ok()).filter(|c: &PeerLinkConfig| !c.url.is_empty())
 }

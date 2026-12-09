@@ -430,7 +430,7 @@ impl OxideEngine {
         let mut list = self.schedules_for_sync();
         let here = self.role_home();
         let mut changed = false;
-        for s in list.iter_mut().filter(|s| s.running && s.home == Some(here)) {
+        for s in list.iter_mut().filter(|s| s.running && s.home.unwrap_or(here) == here) {
             s.running = false;
             changed = true;
         }
@@ -612,7 +612,7 @@ impl OxideEngine {
             .filter(|s| {
                 s.enabled
                     && !s.running
-                    && s.home == Some(here)
+                    && s.home.unwrap_or(here) == here
                     && is_schedule_due(&s.schedule, s.tz.as_deref(), s.last_run_at, now)
             })
             .map(|s| s.id)
@@ -3435,6 +3435,23 @@ mod tests {
         let got = stored(&server, saved.id);
         assert_eq!(got.name, "renamed");
         assert_eq!(got.repo_path, "/ok/proj");
+    }
+
+    #[tokio::test]
+    async fn tasks_from_before_sync_still_run_without_a_server() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let old = task("old job", "every 1m", &root.display().to_string());
+        pc.save_schedules(std::slice::from_ref(&old)).expect("seed");
+        pc.tick_schedules().await;
+        let mut ran = false;
+        for _ in 0..50 {
+            ran = pc.list_sessions().await.iter().any(|s| s.name == "[SCHED] old job");
+            if ran {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ran, "an unpinned task belongs to this machine");
     }
 
     #[tokio::test]
