@@ -421,7 +421,7 @@ impl OxideEngine {
         let due: Vec<Uuid> = self
             .list_schedules()
             .into_iter()
-            .filter(|s| s.enabled && is_schedule_due(&s.schedule, s.last_run_at, now))
+            .filter(|s| s.enabled && is_schedule_due(&s.schedule, s.tz.as_deref(), s.last_run_at, now))
             .map(|s| s.id)
             .collect();
         for id in due {
@@ -2666,10 +2666,15 @@ impl OxideEngine {
 
 /// Evaluates simple human-friendly & 5-field cron schedules:
 /// - `"every <N>m"` / `"every <N>h"`
-/// - `"daily HH:MM"` / `"HH:MM"` (local time)
-/// - `"M H * * *"` (standard 5-field cron, minute/hour in local time)
+/// - `"daily HH:MM"` / `"HH:MM"`
+/// - `"M H * * *"` (standard 5-field cron, minute and hour)
+///
+/// Clock times are read in `tz` (an IANA name such as `America/Vancouver`), so a task fires at
+/// the hour it was written for on whichever machine runs it. No zone, or an unknown one, means
+/// this machine's local time.
 pub fn is_schedule_due(
     schedule: &str,
+    tz: Option<&str>,
     last_run: Option<chrono::DateTime<Utc>>,
     now: chrono::DateTime<Utc>,
 ) -> bool {
@@ -2692,30 +2697,32 @@ pub fn is_schedule_due(
         return false;
     }
 
-    let local_now = now.with_timezone(&chrono::Local);
-    let local_last = last_run.map(|t| t.with_timezone(&chrono::Local));
-    let same_minute = |a: chrono::DateTime<chrono::Local>, b: chrono::DateTime<chrono::Local>| {
-        a.format("%Y-%m-%d %H:%M").to_string() == b.format("%Y-%m-%d %H:%M").to_string()
+    let zone = tz.and_then(|z| z.parse::<chrono_tz::Tz>().ok());
+    let wall = |t: chrono::DateTime<Utc>| -> chrono::NaiveDateTime {
+        match zone {
+            Some(z) => t.with_timezone(&z).naive_local(),
+            None => t.with_timezone(&chrono::Local).naive_local(),
+        }
     };
-    if let Some(prev) = local_last
-        && same_minute(prev, local_now)
+    let local_now = wall(now);
+    if let Some(prev) = last_run.map(wall)
+        && prev.format("%Y-%m-%d %H:%M").to_string() == local_now.format("%Y-%m-%d %H:%M").to_string()
     {
         return false;
     }
 
+    use chrono::Timelike;
     // "daily HH:MM" or "HH:MM"
     let hhmm = s.strip_prefix("daily ").unwrap_or(&s).trim();
     if let Some((h_str, m_str)) = hhmm.split_once(':')
         && let (Ok(h), Ok(m)) = (h_str.trim().parse::<u32>(), m_str.trim().parse::<u32>())
     {
-        use chrono::Timelike;
         return local_now.hour() == h && local_now.minute() == m;
     }
 
     // Standard 5-field cron: "M H * * *" (supports `*`, `*/N`, or exact integer for M and H)
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() == 5 {
-        use chrono::Timelike;
         let matches_field = |expr: &str, val: u32| -> bool {
             if expr == "*" {
                 return true;
@@ -2725,10 +2732,14 @@ pub fn is_schedule_due(
             }
             expr.parse::<u32>().ok() == Some(val)
         };
-        return matches_field(parts[0], local_now.minute())
-            && matches_field(parts[1], local_now.hour());
+        return matches_field(parts[0], local_now.minute()) && matches_field(parts[1], local_now.hour());
     }
     false
+}
+
+/// This machine's IANA time zone name, e.g. `America/Vancouver`.
+pub fn local_tz_name() -> Option<String> {
+    iana_time_zone::get_timezone().ok()
 }
 
 #[cfg(all(windows, not(test)))]
@@ -3086,6 +3097,49 @@ mod tests {
         assert_eq!(back.repo_path, pc_repo);
         assert_eq!(back.home, Some(ChatHome::Pc));
         assert_eq!(back.parked_location.as_ref().map(|l| l.repo_path.clone()), Some(moved.repo_path.clone()));
+    }
+
+    fn at(s: &str) -> chrono::DateTime<Utc> {
+        s.parse().expect("time")
+    }
+
+    #[test]
+    fn daily_time_uses_the_task_time_zone() {
+        let now = at("2026-12-09T17:00:00Z"); // 09:00 in Vancouver, 18:00 in Berlin
+        assert!(is_schedule_due("daily 09:00", Some("America/Vancouver"), None, now));
+        assert!(!is_schedule_due("daily 09:00", Some("Europe/Berlin"), None, now));
+    }
+
+    #[test]
+    fn daily_time_follows_dst() {
+        let now = at("2026-07-09T16:00:00Z"); // 09:00 in Vancouver in summer
+        assert!(is_schedule_due("daily 09:00", Some("America/Vancouver"), None, now));
+    }
+
+    #[test]
+    fn cron_uses_the_task_time_zone() {
+        let now = at("2026-12-09T17:00:00Z");
+        assert!(is_schedule_due("0 9 * * *", Some("America/Vancouver"), None, now));
+        assert!(!is_schedule_due("0 9 * * *", Some("Europe/Berlin"), None, now));
+    }
+
+    #[test]
+    fn same_minute_guard_holds_in_the_task_zone() {
+        let now = at("2026-12-09T17:00:30Z");
+        assert!(!is_schedule_due("daily 09:00", Some("America/Vancouver"), Some(at("2026-12-09T17:00:05Z")), now));
+    }
+
+    #[test]
+    fn old_task_without_new_fields_loads() {
+        let v = serde_json::json!({
+            "id": Uuid::new_v4(), "name": "a", "schedule": "every 5m", "prompt": "p",
+            "repo_path": "/x", "driver": "mock"
+        });
+        let t: ScheduledAgent = serde_json::from_value(v).expect("old task");
+        assert_eq!(t.home, None);
+        assert_eq!(t.tz, None);
+        assert!(!t.running);
+        assert_eq!(t.deleted_at, None);
     }
 
     #[tokio::test]
@@ -3596,9 +3650,9 @@ mod tests {
 
         // Scheduled agent CRUD + due evaluation + manual run.
         let now = Utc::now();
-        assert!(is_schedule_due("every 15m", None, now));
-        assert!(!is_schedule_due("every 15m", Some(now - chrono::Duration::minutes(5)), now));
-        assert!(is_schedule_due("every 15m", Some(now - chrono::Duration::minutes(20)), now));
+        assert!(is_schedule_due("every 15m", None, None, now));
+        assert!(!is_schedule_due("every 15m", None, Some(now - chrono::Duration::minutes(5)), now));
+        assert!(is_schedule_due("every 15m", None, Some(now - chrono::Duration::minutes(20)), now));
 
         let sched = ScheduledAgent {
             id: Uuid::new_v4(),
@@ -3610,6 +3664,12 @@ mod tests {
             enabled: true,
             last_run_at: None,
             last_summary: None,
+            home: None,
+            tz: None,
+            updated_at: None,
+            running: false,
+            parked_repo_path: None,
+            deleted_at: None,
         };
         engine.upsert_schedule(sched.clone()).expect("upsert");
         assert_eq!(engine.list_schedules().len(), 1);

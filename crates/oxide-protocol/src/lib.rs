@@ -291,6 +291,8 @@ pub enum OxideEvent {
     /// Peer-link state as the phone needs it: is the PC connected to the server, and how
     /// many prompts wait (per chat) for it to come back. Sent on the server only.
     PeerStatus { pc_online: bool, queued: std::collections::HashMap<Uuid, u32> },
+    /// The list of scheduled tasks changed (here or from the other machine).
+    SchedulesChanged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,6 +558,24 @@ pub struct ScheduledAgent {
     pub last_run_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_summary: Option<String>,
+    /// The machine that runs it (like a chat's home). `None` = not pinned yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<ChatHome>,
+    /// IANA time zone its clock times are written in, e.g. `America/Vancouver`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+    /// Last edit, for syncing: the newer copy wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    /// A run is in progress on its home.
+    #[serde(default)]
+    pub running: bool,
+    /// Its folder on the other machine, kept while it runs here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_repo_path: Option<String>,
+    /// Deleted at this time; kept so an older copy from the other machine does not revive it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {

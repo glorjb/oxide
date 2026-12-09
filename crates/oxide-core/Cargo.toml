@@ -16,6 +16,8 @@ desktop = ["dep:enigo", "dep:xcap"]
 async-trait = { workspace = true }
 base64 = "0.22"
 chrono = { workspace = true }
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
 enigo = { version = "0.6", optional = true }
 futures-util = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
