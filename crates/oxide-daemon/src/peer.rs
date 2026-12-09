@@ -728,6 +728,10 @@ pub async fn dispatch_prompt(st: &AppState, s: &Session, client_msg_id: String, 
 /// everything to send goes to `tx`.
 async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, tx: mpsc::UnboundedSender<Out>) {
     let conn = st.peer.attach(tx.clone());
+    // One alert per event: while linked, the server sends them for the PC's chats too.
+    if st.engine.role() == MachineRole::Pc {
+        st.remote.set_alerts_quiet(true);
+    }
     st.engine.pin_homes().await;
     let changes = st.engine.store_changes();
     let mut manifest = Vec::new();
@@ -752,6 +756,9 @@ async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, t
     fwd.abort();
     live.abort();
     st.peer.detach(conn);
+    if st.engine.role() == MachineRole::Pc {
+        st.remote.set_alerts_quiet(false);
+    }
     if st.engine.role() == MachineRole::Server {
         unsend_queue(&st);
     }

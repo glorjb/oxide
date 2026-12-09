@@ -2335,6 +2335,15 @@ mod tests {
         assert_eq!(saved.home, Some(oxide_protocol::ChatHome::Pc));
     }
 
+    #[tokio::test]
+    async fn pc_is_quiet_while_linked() {
+        let (server, pc) = spawn_pair().await;
+        assert!(eventually(3, || async { pc.state.remote.alerts_quiet() }).await, "the server alerts for the PC");
+        assert!(!server.state.remote.alerts_quiet());
+        take_server_offline(&server, &pc).await;
+        assert!(eventually(3, || async { !pc.state.remote.alerts_quiet() }).await, "no server: the PC alerts itself");
+    }
+
     // ===== Review fixes: link robustness =====
 
     #[tokio::test]

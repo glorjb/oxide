@@ -159,6 +159,8 @@ pub struct RemoteHub {
     log: Mutex<EventLog>,
     outbox_seen: Mutex<VecDeque<String>>,
     running: Mutex<Option<Running>>,
+    /// The PC holds its alerts while linked to its server, which alerts for every chat.
+    quiet: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -186,7 +188,17 @@ impl RemoteHub {
             log: Mutex::new(EventLog::default()),
             outbox_seen: Mutex::new(outbox_seen),
             running: Mutex::new(None),
+            quiet: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Holds (true) or resumes (false) push alerts; events are still recorded.
+    pub fn set_alerts_quiet(&self, on: bool) {
+        self.quiet.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn alerts_quiet(&self) -> bool {
+        self.quiet.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// For tests: nothing is read from or written to disk except under `home`.
@@ -488,6 +500,7 @@ impl RemoteHub {
                 let cfg = hub.config();
                 if let Some((title, body)) = note
                     && !cfg.ntfy_topic.trim().is_empty()
+                    && !hub.alerts_quiet()
                 {
                     let url = format!("{}/{}", cfg.ntfy_server.trim_end_matches('/'), cfg.ntfy_topic.trim());
                     let req = http.post(url).header("Title", title).header("Tags", "robot").body(body);
@@ -756,6 +769,45 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxide-remote-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         (RemoteHub::in_memory(&dir), dir)
+    }
+
+    /// A stand-in ntfy server: counts the alerts it receives.
+    async fn ntfy_counter() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                use tokio::io::AsyncWriteExt;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[tokio::test]
+    async fn quiet_hub_sends_no_alert() {
+        let (hub, _dir) = hub();
+        let hub = Arc::new(hub);
+        let (url, hits) = ntfy_counter().await;
+        *lock(&hub.config) = RemoteConfig { ntfy_topic: "t".into(), ntfy_server: url, ..RemoteConfig::default() };
+        let (tx, rx) = tokio::sync::broadcast::channel(8);
+        hub.spawn_recorder(rx);
+        hub.set_alerts_quiet(true);
+        tx.send(OxideEvent::PcControlHalted { reason: "x".into() }).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "quiet: the server alerts instead");
+        hub.set_alerts_quiet(false);
+        tx.send(OxideEvent::PcControlHalted { reason: "x".into() }).unwrap();
+        for _ in 0..30 {
+            if hits.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
