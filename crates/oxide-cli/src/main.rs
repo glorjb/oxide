@@ -39,6 +39,70 @@ enum Commands {
     Export { session_id: Uuid },
     /// Trigger the global PC Control emergency kill switch
     HaltPc,
+    /// Create a pairing code (and a QR code to scan) for a phone or for your PC
+    Pair {
+        /// `chat` for a phone, `full` for a trusted device, `peer` for your PC syncing with this server
+        #[arg(short, long, default_value = "chat")]
+        scope: String,
+    },
+    /// Turn remote access off, on for the local network, or on for Tailscale only
+    Remote {
+        /// off | lan | tailscale
+        mode: String,
+    },
+    /// List paired devices
+    Devices,
+}
+
+/// The `PUT /api/remote` body: the current settings with only the mode changed.
+fn remote_body(current: &serde_json::Value, mode: &str) -> Result<serde_json::Value> {
+    let mode = mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "off" | "lan" | "tailscale") {
+        anyhow::bail!("mode must be off, lan or tailscale");
+    }
+    let mut body = current.clone();
+    if !body.is_object() {
+        body = serde_json::json!({});
+    }
+    body["mode"] = serde_json::Value::String(mode);
+    Ok(body)
+}
+
+/// Human-readable text for a pairing offer from `POST /api/devices/pair`.
+fn pair_summary(offer: &serde_json::Value) -> String {
+    let p = &offer["payload"];
+    let mut out = format!(
+        "Pairing code: {}  (scope: {}, valid for a few minutes)
+",
+        offer["code"].as_str().unwrap_or("?"),
+        offer["scope"].as_str().unwrap_or("?")
+    );
+    if let Some(urls) = p["urls"].as_array() {
+        for u in urls.iter().filter_map(|u| u.as_str()) {
+            out.push_str(&format!("Server address: {u}
+"));
+        }
+    }
+    if let Some(fp) = p["fp"].as_str() {
+        out.push_str(&format!("Certificate fingerprint: {fp}
+"));
+    }
+    if let Some(link) = p["pair_url"].as_str() {
+        out.push_str(&format!("Phone link: {link}
+"));
+    }
+    out
+}
+
+/// A QR code drawn with block characters, for scanning straight off an SSH terminal.
+fn terminal_qr(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    Some(
+        code.render::<qrcode::render::unicode::Dense1x2>()
+            .dark_color(qrcode::render::unicode::Dense1x2::Light)
+            .light_color(qrcode::render::unicode::Dense1x2::Dark)
+            .build(),
+    )
 }
 
 fn parse_driver(s: &str) -> DriverKind {
@@ -164,7 +228,92 @@ async fn main() -> Result<()> {
             client.post(format!("{base}/api/pc-control/halt")).send().await?.error_for_status()?;
             println!("PC Control emergency kill switch engaged.");
         }
+        Commands::Pair { scope } => {
+            let offer: serde_json::Value = client
+                .post(format!("{base}/api/devices/pair"))
+                .json(&serde_json::json!({ "scope": scope.trim().to_ascii_lowercase() }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            print!("{}", pair_summary(&offer));
+            if let Some(qr) = offer["payload"]["pair_url"].as_str().and_then(terminal_qr) {
+                println!("
+Scan with your phone's camera:
+{qr}");
+            }
+        }
+        Commands::Remote { mode } => {
+            let current: serde_json::Value = client
+                .get(format!("{base}/api/remote"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let body = remote_body(&current["config"], &mode)?;
+            let resp: serde_json::Value = client
+                .put(format!("{base}/api/remote"))
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp["status"])?);
+        }
+        Commands::Devices => {
+            let devices: Vec<serde_json::Value> = client
+                .get(format!("{base}/api/devices"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if devices.is_empty() {
+                println!("No paired devices.");
+            }
+            for d in devices {
+                println!(
+                    "{}  {:<20}  {:<8}  {}",
+                    d["id"].as_str().unwrap_or("?"),
+                    d["name"].as_str().unwrap_or(""),
+                    d["scope"].as_str().unwrap_or(""),
+                    d["platform"].as_str().unwrap_or("")
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_body_changes_only_the_mode() {
+        let current = serde_json::json!({ "mode": "off", "port": 4100, "ntfy_topic": "t", "ntfy_server": "s" });
+        let body = remote_body(&current, "tailscale").expect("valid mode");
+        assert_eq!(body["mode"], "tailscale");
+        assert_eq!(body["port"], 4100);
+        assert_eq!(body["ntfy_topic"], "t");
+        assert!(remote_body(&current, "everywhere").is_err());
+    }
+
+    #[test]
+    fn pair_summary_shows_code_link_and_fingerprint() {
+        let offer = serde_json::json!({
+            "code": "ABC123",
+            "scope": "peer",
+            "payload": { "urls": ["https://oxide-server.tail.ts.net:4100"], "fp": "aa:bb", "pair_url": "https://x/phone/#pair=ABC123" }
+        });
+        let text = pair_summary(&offer);
+        assert!(text.contains("ABC123"));
+        assert!(text.contains("https://oxide-server.tail.ts.net:4100"));
+        assert!(text.contains("aa:bb"));
+        assert!(text.contains("https://x/phone/#pair=ABC123"));
+    }
 }

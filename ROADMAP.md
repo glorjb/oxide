@@ -105,6 +105,14 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: �
 - The QR code is now a link (`/phone/#pair=…`); the code stays in the URL fragment.
 - Desktop: Settings → GENERAL → **UI SIZE** (NORMAL / BIG / HUGE) zooms the window through WebView2 and makes the UI chunkier.
 
+## ✅ Chunk J — Always-on server and chat sync
+- Headless build (`--no-default-features`, no screen/input crates) and `OXIDE_ROLE=server`.
+- Peer link: the PC keeps one WebSocket to the server (`peer` device scope); chats merge entry by entry (newer history wins, the chat's home wins a conflict), deletions travel as tombstones.
+- Each chat has a home (SERVER / PC). Prompts, approvals, STOP and HALT go to the home; live replies stream back. While the PC is off the server queues its prompts; **Continue on server / PC** moves a chat.
+- Phone and desktop: SERVER / PC badges, PC status dot, WAITING FOR PC, run-on picker, SYNC WITH SERVER settings.
+- `deploy/server/setup.sh` + `oxide.service` and [`docs/SERVER.md`](docs/SERVER.md).
+- Scheduled tasks on the server: one list on both machines (newer edit wins, deletions kept), each task runs on its home (SERVER by default, or PC), time zone per task, **RUN NOW** forwarded to the home, **Move** between machines, a phone SCHEDULED TASKS screen. While linked only the server sends ntfy alerts.
+
 ---
 
 ## How the APK can work while the PC is off

@@ -45,6 +45,8 @@ pub enum Scope {
     Chat,
     /// Everything except managing devices, remote access and API keys (owner only).
     Full,
+    /// The user's PC syncing chats with this server: the peer link and nothing else.
+    Peer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,13 +287,17 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 /// The event socket and terminal sockets (`/api/term/{id}/ws`).
 fn is_socket_path(path: &str) -> bool {
     path == "/ws"
+        || path == PEER_WS
         || path == "/api/browser/ws"
         || (path.starts_with("/api/term/") && path.ends_with("/ws"))
 }
 
 /// Device management, remote access and API keys stay with the owner (the local UI).
+/// The chat-sync link between the PC and the server.
+pub const PEER_WS: &str = "/api/peer/ws";
+
 fn owner_only(path: &str) -> bool {
-    ["/api/devices", "/api/remote", "/api/providers"]
+    ["/api/devices", "/api/remote", "/api/providers", "/api/peer/link"]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
@@ -310,6 +316,8 @@ fn chat_allowed(path: &str) -> bool {
             "/api/models",
             "/api/workspaces",
             "/api/prompts",
+            "/api/peer/status",
+            "/api/schedules",
         ]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")))
@@ -407,6 +415,12 @@ pub async fn guard(State(auth): State<AuthConfig>, mut req: Request, next: Next)
             if owner_only(&path) {
                 return reject(StatusCode::FORBIDDEN, "only the OXIDE desktop app can do this");
             }
+            if scope == Scope::Peer && path != PEER_WS {
+                return reject(StatusCode::FORBIDDEN, "this device is paired for chat sync only");
+            }
+            if scope != Scope::Peer && path == PEER_WS {
+                return reject(StatusCode::FORBIDDEN, "only a PC paired for chat sync can open this");
+            }
             if scope == Scope::Chat && !chat_allowed(&path) {
                 return reject(StatusCode::FORBIDDEN, "this device is paired for chat only");
             }
@@ -491,5 +505,7 @@ mod tests {
         assert!(!chat_allowed("/api/term"));
         assert!(!chat_allowed("/api/shell/run"));
         assert!(!chat_allowed("/api/fs/read"));
+        assert!(chat_allowed("/api/schedules"), "the phone manages scheduled tasks");
+        assert!(chat_allowed("/api/schedules/1/run"));
     }
 }

@@ -47,6 +47,42 @@ impl DriverKind {
     }
 }
 
+/// Which machine a chat runs on: only its home runs turns; the other forwards or queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatHome {
+    Server,
+    Pc,
+}
+
+/// Changes whenever a chat's history is rewritten (rewind, edit, compaction, re-import), so a
+/// merge knows the older copy's removed messages must stay removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEpoch {
+    pub id: Uuid,
+    pub at: DateTime<Utc>,
+}
+
+/// Where a chat works on one machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLocation {
+    pub repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session_id: Option<String>,
+}
+
+/// Which kind of machine this OXIDE runs on. The always-on server is the home base for chats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineRole {
+    #[default]
+    Pc,
+    Server,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyMode {
@@ -122,6 +158,9 @@ pub enum TimelineEntry {
         text: String,
         attachments: Vec<String>,
         created_at: DateTime<Utc>,
+        /// Machine that ran this turn (absent before chat sync existed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ChatHome>,
     },
     Thinking {
         id: Uuid,
@@ -150,6 +189,9 @@ pub enum TimelineEntry {
         /// Model that actually produced this reply (older sessions: absent).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Machine that produced this reply (absent before chat sync existed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ChatHome>,
     },
     Gate {
         request: ApprovalRequest,
@@ -219,6 +261,15 @@ pub struct Session {
     pub usage: SessionUsage,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Where this chat runs. `None`: this machine (older chats, or before any sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<ChatHome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_epoch: Option<HistoryEpoch>,
+    /// The other machine's location for this chat; `repo_path`, `worktree_path`, `branch` and
+    /// `cli_session_id` above always describe the home machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_location: Option<ChatLocation>,
 }
 
 /// Real-time events broadcast over WebSocket to Desktop UI, CLI, and future Android Remote.
@@ -236,6 +287,12 @@ pub enum OxideEvent {
     QuotaUpdated { snapshots: Vec<QuotaSnapshot> },
     PortsDetected { ports: Vec<DetectedPort> },
     PcControlHalted { reason: String },
+    SessionDeleted { session_id: Uuid },
+    /// Peer-link state as the phone needs it: is the PC connected to the server, and how
+    /// many prompts wait (per chat) for it to come back. Sent on the server only.
+    PeerStatus { pc_online: bool, queued: std::collections::HashMap<Uuid, u32> },
+    /// The list of scheduled tasks changed (here or from the other machine).
+    SchedulesChanged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,6 +558,24 @@ pub struct ScheduledAgent {
     pub last_run_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_summary: Option<String>,
+    /// The machine that runs it (like a chat's home). `None` = not pinned yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<ChatHome>,
+    /// IANA time zone its clock times are written in, e.g. `America/Vancouver`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+    /// Last edit, for syncing: the newer copy wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    /// A run is in progress on its home.
+    #[serde(default)]
+    pub running: bool,
+    /// Its folder on the other machine, kept while it runs here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_repo_path: Option<String>,
+    /// Deleted at this time; kept so an older copy from the other machine does not revive it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {

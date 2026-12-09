@@ -168,6 +168,10 @@
         <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(s.name)}</strong>
         <span class="badge drv">${esc(driverLabel(s.driver))}${s.model ? ' · ' + esc(s.model) : ''}</span>
         ${s.source ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))} · ${esc(cleanPath(s.source.path))}">⇩ ${esc(appLabel(s.source.app))}</span>` : ''}
+        ${homePill(s)}
+        ${syncOn() ? (homeOf(s) === 'pc'
+          ? `<button class="act" onclick="moveHome('${s.id}', 'server')" title="Run this chat on the always-on server from now on">CONTINUE ON SERVER</button>`
+          : `<button class="act" onclick="moveHome('${s.id}', 'pc')" title="Run this chat on this PC from now on">CONTINUE ON PC</button>`) : ''}
         ${s.status === 'thinking' || s.status === 'running' ? '<span class="pill pill-primary blink">● THINKING</span>' : ''}
       </div>
       <div class="row muted" style="font-size:11px;">
@@ -261,7 +265,15 @@
         Continue anywhere: pick any driver below and send — the recent history goes along as context.
         <button class="pill" style="padding:0 6px; font-size:10px;" onclick="reimportActive()" title="Pull in turns added in ${esc(appLabel(s.source.app))} since the import">↻ RE-SYNC</button>
       </div>` : '';
-    el.innerHTML = banner + s.timeline.map((item, idx) => {
+    // A line where the chat moved between the PC and the server (prompts carry `origin`).
+    const movedBefore = new Map();
+    let lastOrigin = null;
+    s.timeline.forEach((item, idx) => {
+      if (item.type !== 'user_prompt' || !item.origin) return;
+      if (lastOrigin && lastOrigin !== item.origin) movedBefore.set(idx, `<div class="moved-divider mono">CONTINUED ON ${item.origin === 'pc' ? 'PC' : 'SERVER'}</div>`);
+      lastOrigin = item.origin;
+    });
+    const entryHtmlAt = (item, idx) => {
       const key = entryKey(item);
       if (item.type === 'user_prompt') {
         COPY_STORE.set(key, item.text);
@@ -362,7 +374,8 @@
         </div>`;
       }
       return '';
-    }).join('') + (state.streamBuffers[s.id] ? `
+    };
+    el.innerHTML = banner + s.timeline.map((item, idx) => (movedBefore.get(idx) || '') + entryHtmlAt(item, idx)).join('') + (state.streamBuffers[s.id] ? `
       <div class="box surface pulse-glow" style="border-color:var(--primary); padding:12px;">
         <div class="mono muted" style="font-size:11px; margin-bottom:6px; display:flex; justify-content:space-between;">
           <span><span class="live-braille" style="color:var(--primary);">⠋</span> <strong style="color:var(--primary);">STREAMING</strong> · ${esc(driverLabel(s.driver))}</span>
@@ -586,6 +599,8 @@
     const driver = document.getElementById('sch-drv')?.value || 'auto';
     const prompt = document.getElementById('sch-prompt')?.value.trim();
     if (!name || !prompt) { toast('Name and prompt are required'); return; }
+    const home = syncOn() ? (document.getElementById('sch-home')?.value || 'server') : null;
+    const here = state.peer?.role === 'server' ? 'server' : 'pc';
     try {
       await api('/api/schedules', {
         method: 'POST',
@@ -594,9 +609,12 @@
           name,
           schedule,
           prompt,
-          repo_path: state.activeWorkspacePath || state.fsDir || '.',
+          // A task on the other machine starts in that machine's default folder.
+          repo_path: !home || home === here ? (state.activeWorkspacePath || state.fsDir || '.') : '',
           driver,
-          enabled: true
+          enabled: true,
+          tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          ...(home ? { home } : {})
         })
       });
       state.schedules = await api('/api/schedules');
@@ -615,13 +633,47 @@
   }
 
   async function runScheduleNow(id) {
-    toast('Running scheduled agent…');
     try {
-      await api('/api/schedules/' + id + '/run', { method: 'POST' });
+      const r = await api('/api/schedules/' + id + '/run', { method: 'POST' });
+      toast(r?.status === 'forwarded' ? 'Started on the other machine; the result opens as a [SCHED] chat' : 'Started; the result opens as a [SCHED] chat');
+    } catch (e) { toast('Run error: ' + e.message); }
+  }
+
+  async function moveSchedule(id, to) {
+    try {
+      await api('/api/schedules/' + id + '/home', { method: 'POST', body: JSON.stringify({ to }) });
       state.schedules = await api('/api/schedules');
       renderSettings();
-      toast('Scheduled agent finished');
-    } catch (e) { toast('Run error: ' + e.message); }
+      toast('Now runs on the ' + (to === 'pc' ? 'PC' : 'server'));
+    } catch (e) { toast('Move error: ' + e.message); }
+  }
+
+  /** Whether the machine `h` can be reached right now (this one always can). */
+  function machineUp(h) {
+    const here = state.peer?.role === 'server' ? 'server' : 'pc';
+    if (h === here) return true;
+    return here === 'server' ? !!state.peer?.pc_online : !!state.peer?.connected;
+  }
+
+  function scheduleRow(sc) {
+    const h = homeOf(sc);
+    const other = h === 'pc' ? 'server' : 'pc';
+    const otherName = other === 'pc' ? 'PC' : 'SERVER';
+    const last = sc.last_run_at ? 'ran ' + new Date(sc.last_run_at).toLocaleString() : 'not run yet';
+    return `
+            <div class="box" style="padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px;">
+              <div style="min-width:0;">
+                ${syncOn() ? homePill(sc) : ''}<strong>${esc(sc.name)}</strong> <span class="badge">${esc(sc.schedule)}</span> <span class="muted">${esc(driverLabel(sc.driver))}</span>
+                ${sc.running ? '<span class="badge">RUNNING</span>' : ''}
+                <div class="muted" style="font-size:10px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(sc.prompt)}</div>
+                <div class="muted" style="font-size:10px; margin-top:2px;">${esc(last)}${sc.tz ? ' · ' + esc(sc.tz) : ''}${sc.last_summary ? ' · ' + esc(sc.last_summary) : ''}</div>
+              </div>
+              <span class="row" style="gap:4px; flex-shrink:0;">
+                <button class="act" onclick="runScheduleNow('${sc.id}')" ${sc.running ? 'disabled' : ''}>▶ RUN</button>
+                ${syncOn() ? `<button class="act" onclick="moveSchedule('${sc.id}', '${other}')" ${machineUp(other) && !sc.running ? '' : 'disabled'} title="${machineUp(other) ? '' : otherName + ' is offline'}">→ ${otherName}</button>` : ''}
+                <button class="act" onclick="deleteSchedule('${sc.id}')">×</button>
+              </span>
+            </div>`;
   }
 
   async function refreshPcWindows() {
@@ -740,7 +792,7 @@
     document.getElementById('split-head').innerHTML = `
       <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${busy ? '<span class="live-braille" style="color:var(--primary);">⠋</span>' : '◫'} <b>${esc(s.name)}</b> <span class="muted">${esc(DRIVER_LABEL[s.driver] || s.driver)} · ${esc(String(s.status).replace(/_/g, ' '))}</span></span>
       <span class="row" style="gap:4px; flex-shrink:0;">
-        ${busy ? `<button class="act" onclick="api('/api/sessions/${s.id}/stop', {method:'POST'})" title="Stop this chat">■ STOP</button>` : ''}
+        ${busy ? `<button class="act" onclick="stopSession('${s.id}')" title="Stop this chat">■ STOP</button>` : ''}
         <button class="act" onclick="swapSplit()" title="Make this the main chat">⇄ SWAP</button>
         <button class="act" onclick="closeSplit()" title="Close split view">×</button>
       </span>`;
@@ -782,7 +834,8 @@
     }
     inp.value = '';
     try {
-      const updated = await api(`/api/sessions/${s.id}/prompt`, { method: 'POST', body: JSON.stringify({ text, attachments: [] }) });
+      const res = await api(`/api/sessions/${s.id}/prompt`, { method: 'POST', body: JSON.stringify({ text, attachments: [] }) });
+      const updated = res.status && res.session ? res.session : res;
       const idx = state.sessions.findIndex(x => x.id === updated.id);
       if (idx >= 0) state.sessions[idx] = updated;
       renderSplit();
@@ -1304,24 +1357,16 @@
               <option value="auto">AUTO</option>
               ${RACE_DRIVERS.map(d => `<option value="${d}">${esc(driverLabel(d))}</option>`).join('')}
             </select>
+            ${syncOn() ? `<select id="sch-home" class="pill" style="font-size:10px;" title="Runs on">
+              <option value="server" ${machineUp('server') ? '' : 'disabled'}>RUNS ON SERVER</option>
+              <option value="pc" ${machineUp('pc') ? '' : 'disabled'}>RUNS ON PC</option>
+            </select>` : ''}
           </div>
           <div class="row" style="gap:6px;">
             <input id="sch-prompt" placeholder="Prompt to run (e.g. Run tests and summarize any failures)" style="flex:1; padding:5px 8px; font-size:11px;" />
             <button class="pill pill-primary" onclick="addSchedule()">+ ADD</button>
           </div>
-          ${(state.schedules || []).map(sc => `
-            <div class="box" style="padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px;">
-              <div style="min-width:0;">
-                <strong>${esc(sc.name)}</strong> <span class="badge">${esc(sc.schedule)}</span> <span class="muted">${esc(driverLabel(sc.driver))}</span>
-                <div class="muted" style="font-size:10px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(sc.prompt)}</div>
-                ${sc.last_summary ? `<div class="muted" style="font-size:10px; margin-top:2px;">Last: ${esc(sc.last_summary)}</div>` : ''}
-              </div>
-              <span class="row" style="gap:4px; flex-shrink:0;">
-                <button class="act" onclick="runScheduleNow('${sc.id}')">▶ RUN</button>
-                <button class="act" onclick="deleteSchedule('${sc.id}')">×</button>
-              </span>
-            </div>
-          `).join('') || '<div class="muted" style="font-size:11px;">No scheduled agents yet.</div>'}
+          ${(state.schedules || []).map(scheduleRow).join('') || '<div class="muted" style="font-size:11px;">No scheduled agents yet.</div>'}
         </div>`;
     }
   }
