@@ -1222,6 +1222,9 @@ impl OxideEngine {
             None => memory_context,
         };
 
+        // The chat's assistant (if any) travels as system rules to every driver.
+        let assistant_rules = self.assistant_rules(session_id);
+
         // Inject attached file contents so every driver (CLI, Groq, Local) can read attached files
         let mut full_prompt = req.text.clone();
         if !req.attachments.is_empty() {
@@ -1380,7 +1383,7 @@ impl OxideEngine {
                         model: effective_model_label.clone(),
                         repo_path: repo_path.clone(),
                         memory_context: memory_context.clone(),
-                        system_rules: None,
+                        system_rules: assistant_rules.clone(),
                         cli_session_id: if idx == 0 && driver_kind != DriverKind::Auto {
                             cli_session_id.clone()
                         } else {
@@ -1974,6 +1977,60 @@ impl OxideEngine {
         load_extensions(&self.oxide_home)
     }
 
+    /* ---------- Assistants (links live on this machine only, never on the synced Session) ---------- */
+
+    pub fn list_assistants(&self) -> Vec<oxide_protocol::ExternalAgentProfile> {
+        crate::assistants::list_assistants(&self.oxide_home)
+    }
+
+    pub fn save_assistant(
+        &self,
+        a: &oxide_protocol::ExternalAgentProfile,
+    ) -> OxideResult<oxide_protocol::ExternalAgentProfile> {
+        crate::assistants::save_assistant(&self.oxide_home, a)
+    }
+
+    pub fn delete_assistant(&self, id: &str) -> OxideResult<()> {
+        crate::assistants::delete_assistant(&self.oxide_home, id)
+    }
+
+    /// Chat id -> assistant id, for chats started from an assistant.
+    pub fn chat_assistant_links(&self) -> std::collections::HashMap<String, String> {
+        self.store
+            .load_kv_json("chat_assistants")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_chat_assistant(&self, session_id: Uuid, assistant_id: Option<&str>) -> OxideResult<()> {
+        let mut links = self.chat_assistant_links();
+        match assistant_id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if crate::assistants::find_assistant(&self.oxide_home, id).is_none() {
+                    return Err(OxideError::InvalidInput(format!("unknown assistant: {id}")));
+                }
+                links.insert(session_id.to_string(), id.to_string());
+            }
+            None => {
+                links.remove(&session_id.to_string());
+            }
+        }
+        self.store.save_kv_json("chat_assistants", &serde_json::to_value(&links)?)
+    }
+
+    pub fn assistant_for(&self, session_id: Uuid) -> Option<oxide_protocol::ExternalAgentProfile> {
+        let id = self.chat_assistant_links().remove(&session_id.to_string())?;
+        crate::assistants::find_assistant(&self.oxide_home, &id)
+    }
+
+    fn assistant_rules(&self, session_id: Uuid) -> Option<String> {
+        self.assistant_for(session_id)
+            .map(|a| a.system_prompt)
+            .filter(|p| !p.trim().is_empty())
+    }
+
     /// Global emergency kill-switch for PC Control skill.
     pub async fn halt_pc_control(&self, reason: impl Into<String>) {
         self.pc.halt(reason);
@@ -2069,6 +2126,7 @@ impl OxideEngine {
             let history_clone = history.clone();
             let repo_clone = repo_path.clone();
             let mem_clone = memory_context.clone();
+            let rules_clone = self.assistant_rules(session_id);
             let browser = self.browser();
             let pc = self.pc();
             let mcp = self.mcp_access(session_id);
@@ -2084,7 +2142,7 @@ impl OxideEngine {
                             model: effective_model.clone(),
                             repo_path: repo_clone,
                             memory_context: mem_clone,
-                            system_rules: None,
+                            system_rules: rules_clone,
                             cli_session_id: None,
                             autonomy,
                             gate_checker: None,

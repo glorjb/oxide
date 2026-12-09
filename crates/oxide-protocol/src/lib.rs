@@ -669,6 +669,19 @@ pub struct ExternalAgentProfile {
     pub driver: DriverKind,
     pub model: String,
     pub system_prompt: String,
+    /// Assistant card fields (all optional, so older agent files and clients still work).
+    #[serde(default)]
+    pub specialty: String,
+    #[serde(default)]
+    pub tagline: String,
+    /// A built-in avatar id (see `ui/js/assistants.js`).
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub starters: Vec<String>,
+    /// Shipped with OXIDE: read-only, duplicate to edit.
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

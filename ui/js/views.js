@@ -11,12 +11,23 @@
     persistPrefs(); renderFleet();
   }
   function projectOf(s) { return cleanPath((s.source && s.source.project_dir) || s.repo_path || ''); }
-  function groupKeyOf(s) {
-    if (state.groupBy === 'app') {
+  /** Simple mode always lists chats by day; Pro uses the group-by the user picked. */
+  function effectiveGroupBy() { return state.uiMode === 'simple' ? 'date' : state.groupBy; }
+  function groupKeyOf(s, groupBy = state.groupBy) {
+    if (groupBy === 'date') {
+      const d = new Date(s.updated_at), now = new Date();
+      const day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+      const diff = Math.round((day(now) - day(d)) / 86400000);
+      if (diff <= 0) return { key: 'today', label: 'Today', title: '', last: 0 };
+      if (diff === 1) return { key: 'yesterday', label: 'Yesterday', title: '', last: 1 };
+      if (diff < 7) return { key: 'week', label: 'This week', title: '', last: 2 };
+      return { key: 'earlier', label: 'Earlier', title: '', last: 3 };
+    }
+    if (groupBy === 'app') {
       const a = s.source ? s.source.app : 'oxide';
       return { key: a, label: s.source ? appLabel(a) : 'OXIDE (native)', title: '', last: 0 };
     }
-    if (state.groupBy === 'project') {
+    if (groupBy === 'project') {
       const dir = projectOf(s);
       if (!dir || dir === '.') return { key: '', label: 'No folder', title: '', last: 1 };
       const parts = dir.split(/[\\/]+/).filter(Boolean);
@@ -165,24 +176,27 @@
     hdr.innerHTML = `
       <div class="row" style="min-width:0;">
         ${leftBtn}
+        ${assistantChip(s)}
         <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(s.name)}</strong>
-        <span class="badge drv">${esc(driverLabel(s.driver))}${s.model ? ' · ' + esc(s.model) : ''}</span>
+        <span class="badge drv" title="Agent and model">${esc(driverLabel(s.driver))}${s.model ? ' · ' + esc(s.model) : ''}</span>
         ${s.source ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))} · ${esc(cleanPath(s.source.path))}">⇩ ${esc(appLabel(s.source.app))}</span>` : ''}
         ${homePill(s)}
         ${syncOn() ? (homeOf(s) === 'pc'
           ? `<button class="act" onclick="moveHome('${s.id}', 'server')" title="Run this chat on the always-on server from now on">CONTINUE ON SERVER</button>`
           : `<button class="act" onclick="moveHome('${s.id}', 'pc')" title="Run this chat on this PC from now on">CONTINUE ON PC</button>`) : ''}
-        ${s.status === 'thinking' || s.status === 'running' ? '<span class="pill pill-primary blink">● THINKING</span>' : ''}
+        ${s.status === 'thinking' || s.status === 'running' ? '<span class="pill pill-primary blink pro-only">● THINKING</span><span class="working-chip simple-only">Working…</span>' : ''}
       </div>
       <div class="row muted" style="font-size:11px;">
         <span class="pro-only" title="Git branch label">${esc(s.branch)}</span>
-        <span>${(s.usage.input_tokens + s.usage.output_tokens).toLocaleString()} tok</span>
+        ${s.timeline.length ? `<button class="act" onclick="saveChatAsAssistant()" title="Turn this chat's setup into a reusable assistant">☆ <span class="cap">Save as assistant</span></button>` : ''}
+        <span class="pro-only">${(s.usage.input_tokens + s.usage.output_tokens).toLocaleString()} tok</span>
         ${rightBtn}
       </div>
     `;
     document.getElementById('driver-select').value = s.driver;
     renderModelPicker();
-    document.getElementById('autonomy-btn').textContent = 'GATE: ' + s.autonomy.toUpperCase();
+    const gateName = { ask: 'Ask first', auto_edit: 'Auto-edit', full_auto: 'Full auto' }[s.autonomy] || s.autonomy;
+    document.getElementById('autonomy-btn').innerHTML = `<span class="pro-only">GATE: ${esc(s.autonomy.toUpperCase())}</span><span class="simple-only">Permissions: ${esc(gateName)}</span>`;
     document.getElementById('stop-btn').style.display = s.status === 'thinking' || s.status === 'running' ? 'inline-block' : 'none';
     renderUsagePill();
   }
@@ -195,12 +209,13 @@
     const done = s.tasks.filter(t => t.status === 'done').length;
     const total = s.tasks.length;
     const bar = '[' + '█'.repeat(Math.round((done / total) * 8)) + '░'.repeat(8 - Math.round((done / total) * 8)) + ']';
+    const folded = !!state.planFolded;
     strip.innerHTML = `
-      <div style="display:flex; justify-content:space-between;">
-        <span><strong style="color:var(--primary);">${bar}</strong> STEP ${Math.min(done + 1, total)}/${total}</span>
-        <span class="muted">${done}/${total} DONE</span>
+      <div style="display:flex; justify-content:space-between; cursor:pointer;" onclick="state.planFolded=!state.planFolded; renderTasks();" title="${folded ? 'Show the plan' : 'Fold the plan'}">
+        <span><strong style="color:var(--primary);">${bar}</strong> <span class="cap">Step</span> ${Math.min(done + 1, total)}/${total}</span>
+        <span class="muted">${done}/${total} <span class="cap">done</span> ${folded ? '▸' : '▾'}</span>
       </div>
-      <div class="task-grid">
+      <div class="task-grid" style="${folded ? 'display:none;' : ''}">
         ${s.tasks.map(t => `
           <div style="color:${t.status === 'done' ? 'var(--muted)' : 'var(--fg)'}; text-decoration:${t.status === 'done' ? 'line-through' : 'none'};">
             ${t.status === 'done' ? '[x]' : t.status === 'in_progress' ? '[>]' : '[ ]'} ${esc(t.title)}
@@ -241,11 +256,7 @@
       return;
     }
     if (!s || !s.timeline.length) {
-      el.innerHTML = `<div class="muted mono anim-in" style="margin:auto; text-align:center; max-width:440px; line-height:1.7;">
-        <div style="color:var(--fg); font-weight:700; margin-bottom:6px; font-size:15px;">What are we building?</div>
-        Pick a driver below (Claude Code, Codex, Gemini, Groq, local models…) and send a message.
-        Every reply can be copied, forked into a new chat, or retried — on any driver.
-      </div>`;
+      el.innerHTML = renderHome(s);
       lastRenderedSession = s?.id || null;
       return;
     }
@@ -289,20 +300,20 @@
             </div>
           </div>`;
         }
-        return `<div class="msg ${anim(key)}" style="padding-left:12px; border-left:2px solid var(--primary);">
-          <div class="mono muted" style="font-size:11px; margin-bottom:4px;">YOU // TURN #${item.turn}</div>
+        return `<div class="msg msg-user ${anim(key)}" style="padding-left:12px; border-left:2px solid var(--primary);">
+          <div class="mono muted pro-only" style="font-size:11px; margin-bottom:4px;">YOU // TURN #${item.turn}</div>
           <div style="white-space:pre-wrap; word-break:break-word;">${esc(item.text)}</div>
           ${atts ? `<div class="row" style="gap:4px; flex-wrap:wrap; margin-top:4px;">${atts}</div>` : ''}
           <div class="msg-actions">
-            <button class="act" onclick="copyEntry('${key}', this)">COPY</button>
-            ${busy ? '' : `<button class="act" onclick="startEdit('${key}')" title="Edit this prompt and run it again">✎ EDIT</button>
-            <button class="act" onclick="retryTurn(${item.turn})" title="Run this prompt again on ${esc(driverLabel(s.driver))}">↻ RETRY</button>`}
+            <button class="act" onclick="copyEntry('${key}', this)"><span class="cap">Copy</span></button>
+            ${busy ? '' : `<button class="act" onclick="startEdit('${key}')" title="Edit this prompt and run it again">✎ <span class="cap">Edit</span></button>
+            <button class="act" onclick="retryTurn(${item.turn})" title="Run this prompt again on ${esc(driverLabel(s.driver))}">↻ <span class="cap">Retry</span></button>`}
           </div>
         </div>`;
       }
       if (item.type === 'thinking') {
         return `<details class="box ${anim(key)}" style="padding:8px 10px; font-size:12px;">
-          <summary class="mono muted" style="cursor:pointer;">◇ REASONING TRACE (${(item.duration_ms / 1000).toFixed(1)}s)</summary>
+          <summary class="mono muted" style="cursor:pointer;">◇ <span class="pro-only">REASONING TRACE</span><span class="simple-only">Thinking</span> (${(item.duration_ms / 1000).toFixed(1)}s)</summary>
           <div class="muted" style="margin-top:6px; padding-top:6px; border-top:1px var(--border-style) var(--border); white-space:pre-wrap;">${esc(item.summary)}</div>
         </details>`;
       }
@@ -335,7 +346,7 @@
         COPY_STORE.set(key, item.text);
         const importedTurn = !item.driver && s.source && idx < (s.source.entries || 0);
         const drv = item.driver ? driverLabel(item.driver) : importedTurn ? appLabel(s.source.app).toUpperCase() : null;
-        return `<div class="msg box surface ${anim(key)}" style="padding:12px;">
+        return `<div class="msg msg-bot box surface ${anim(key)}" style="padding:12px;">
           <div class="mono muted" style="font-size:11px; display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
             <span class="row" style="gap:6px; min-width:0;">
               ${drv ? `<span class="badge drv">${esc(drv)}</span>${item.model ? `<span class="badge" title="model">${esc(item.model)}</span>` : ''}`
@@ -345,9 +356,9 @@
           </div>
           <div class="md" style="line-height:1.6;">${renderMd(item.text)}</div>
           <div class="msg-actions">
-            <button class="act" onclick="copyEntry('${key}', this)">COPY</button>
-            <button class="act" onclick="forkAt('${key}')" title="New chat with the history up to here">⑂ FORK</button>
-            ${!busy && item.turn ? `<button class="act" onclick="retryTurn(${item.turn})" title="Regenerate on ${esc(driverLabel(s.driver))}">↻ RETRY</button>` : ''}
+            <button class="act" onclick="copyEntry('${key}', this)"><span class="cap">Copy</span></button>
+            <button class="act" onclick="forkAt('${key}')" title="New chat with the history up to here">⑂ <span class="cap">Fork</span></button>
+            ${!busy && item.turn ? `<button class="act" onclick="retryTurn(${item.turn})" title="Regenerate on ${esc(driverLabel(s.driver))}">↻ <span class="cap">Retry</span></button>` : ''}
             ${item.checkpoint_id ? `<button class="act pro-only" onclick="rewindTo('${item.checkpoint_id}')" title="Go back to this reply: later messages are dropped and files are restored to how they were then">↺ REWIND</button>` : ''}
           </div>
         </div>`;
@@ -357,8 +368,8 @@
         if (!g.resolved) {
           return `<div class="box surface anim-in pulse-glow mono" style="padding:12px; border-color:var(--warning); display:flex; flex-direction:column; gap:8px;">
             <div style="display:flex; justify-content:space-between; font-size:11px;">
-              <strong style="color:var(--warning);">◆ EXECUTION GATE · ${esc(String(g.kind).toUpperCase())}</strong>
-              <span class="muted">ACTION REQUIRED</span>
+              <strong style="color:var(--warning);">◆ <span class="pro-only">EXECUTION GATE · ${esc(String(g.kind).toUpperCase())}</span><span class="simple-only">Needs your OK · ${esc(String(g.kind).replace(/_/g, ' '))}</span></strong>
+              <span class="muted pro-only">ACTION REQUIRED</span>
             </div>
             <div style="padding:8px; background:var(--bg); border:1px var(--border-style) var(--border); font-size:11px; word-break:break-word;">${esc(g.summary)}</div>
             <div class="row" style="gap:6px;">
@@ -1034,11 +1045,12 @@
   }
 
   function renderSettings() {
-    ['api', 'themes', 'usage', 'voice', 'mcp', 'ext', 'general', 'remote'].forEach(t => {
+    ['assistants', 'api', 'themes', 'usage', 'voice', 'mcp', 'ext', 'general', 'remote'].forEach(t => {
       const btn = document.getElementById('stab-' + t);
       if (btn) btn.style.borderColor = t === state.settingsTab ? 'var(--primary)' : 'var(--border)';
     });
     const body = document.getElementById('settings-body');
+    if (state.settingsTab === 'assistants') { body.innerHTML = renderAssistantSettings(); return; }
 
     if (state.settingsTab === 'api') {
       const p = state.providers || {};
@@ -1088,6 +1100,10 @@
         <div class="row" style="margin:12px 0; flex-wrap:wrap; gap:6px;">
           <span class="muted">BACKDROP ANIMATION:</span>
           ${BACKDROP_MODES.map(m => `<button class="pill ${state.backdropMode === m ? 'pill-primary' : ''}" onclick="setBackdropMode('${m}')">${m.toUpperCase()}</button>`).join('')}
+        </div>
+        <div class="row" style="margin:0 0 12px; gap:8px;">
+          <button class="pill ${state.simpleMotion ? 'pill-primary' : ''}" onclick="state.simpleMotion=!state.simpleMotion; persistPrefs(); requestBackdropFrame(); renderSettings();">${state.simpleMotion ? 'ON' : 'OFF'}</button>
+          <span class="muted" style="font-size:11px;">Motion in Simple mode: animate the backdrop in Simple too (Pro always animates; off when Windows asks for reduced motion)</span>
         </div>
         <div class="grid-2">
           ${Object.entries(THEMES).map(([id, th]) => `

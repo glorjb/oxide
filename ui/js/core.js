@@ -64,6 +64,8 @@
     theme: savedPrefs.theme || 'swiss_dark',
     schemes: Object.assign({ swiss_dark: 0, swiss: 0, carbon: 0, dither: 0, ascii: 0, crt: 0, blueprint: 0 }, savedPrefs.schemes || {}),
     backdropMode: savedPrefs.backdropMode || 'auto',
+    simpleMotion: !!savedPrefs.simpleMotion,
+    moreOpen: false,
     usageStyle: savedPrefs.usageStyle || 'lines',
     sessions: [],
     workspaces: [],
@@ -218,6 +220,7 @@
       state.schedules = schedules || [];
       state.autostart = autostart || { enabled: false, supported: false };
       document.getElementById('daemon-status').textContent = `v${health.version} · LIVE`;
+      setBrandStatus(true, `OXIDE v${health.version} · connected`);
       if (!state.sessions.length) {
         await createNewSession();
       } else {
@@ -233,6 +236,7 @@
       connectWs();
     } catch (e) {
       document.getElementById('daemon-status').textContent = 'OFFLINE';
+      setBrandStatus(false, 'OXIDE daemon offline');
       toast('Daemon unreachable: ' + e.message);
     }
   }
@@ -906,6 +910,15 @@
     }
   }
 
+  /** Simple mode shows connection state as a dot on the brand mark instead of text. */
+  function setBrandStatus(ok, text) {
+    const b = document.getElementById('brand-mark');
+    if (!b) return;
+    b.classList.toggle('live', ok);
+    b.classList.toggle('offline', !ok);
+    b.title = text;
+  }
+
   function updatePcBadge() {
     const b = document.getElementById('pc-kill-btn');
     if (!b) return;
@@ -973,13 +986,13 @@
     if (!SR) { toast('Browser WebSpeech STT unavailable — daemon Whisper ready'); return; }
     const rec = new SR();
     rec.lang = 'en-US';
-    document.getElementById('stt-btn').textContent = '● LISTENING';
+    document.getElementById('stt-btn').innerHTML = '● <span class="cap">Listening</span>';
     rec.onresult = (e) => {
       document.getElementById('prompt-input').value = e.results[0][0].transcript;
-      document.getElementById('stt-btn').textContent = '◉ MIC';
+      document.getElementById('stt-btn').innerHTML = '◉ <span class="cap">Mic</span>';
       toast('Transcribed voice prompt');
     };
-    rec.onerror = () => { document.getElementById('stt-btn').textContent = '◉ MIC'; };
+    rec.onerror = () => { document.getElementById('stt-btn').innerHTML = '◉ <span class="cap">Mic</span>'; };
     rec.start();
   }
 
@@ -994,6 +1007,7 @@
     document.getElementById('top-swatches').innerHTML = th.schemes.map((sc, i) =>
       `<button class="swatch ${i === sIdx ? 'active' : ''}" style="background:${sc.dot}" title="${sc.name}" onclick="setTheme('${state.theme}', ${i})"></button>`
     ).join('');
+    if (typeof requestBackdropFrame === 'function') requestBackdropFrame();
   }
 
   function persistPrefs() {
@@ -1002,6 +1016,7 @@
         theme: state.theme,
         schemes: state.schemes,
         backdropMode: state.backdropMode,
+        simpleMotion: !!state.simpleMotion,
         fontSize: state.fontSize,
         uiSize: state.uiSize,
         defaultAutonomy: state.defaultAutonomy,

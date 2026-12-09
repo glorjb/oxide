@@ -158,6 +158,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/voice/tts", post(voice_tts))
         .route("/memory", get(list_memory).post(upsert_memory))
         .route("/extensions", get(list_extensions))
+        .route("/assistants", get(list_assistants).post(save_assistant))
+        .route("/assistants/{id}", axum::routing::delete(delete_assistant))
+        .route("/sessions/{id}/assistant", post(set_chat_assistant))
         .route("/prompts", get(list_prompts))
         .route("/fs/list", get(fs_list))
         .route("/fs/read", get(fs_read))
@@ -199,8 +202,18 @@ pub fn build_router(state: AppState) -> Router {
         // The phone web app. Its own folder, so `/phone/...` can never reach the desktop UI.
         .nest_service("/phone", ServeDir::new(ui_dir.join("phone")))
         .fallback_service(ServeDir::new(ui_dir))
+        .layer(axum::middleware::map_response(revalidate))
         .layer(axum::middleware::from_fn_with_state(auth, auth::guard))
         .with_state(state)
+}
+
+/// UI files change with every OXIDE update, so the WebView must revalidate them instead of
+/// running a stale cached script. Everything is local, so the extra check costs nothing.
+async fn revalidate(mut res: Response) -> Response {
+    res.headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-cache"));
+    res
 }
 
 /// Serves the UI shell with the per-launch API token injected as a `<meta>` tag.
@@ -583,7 +596,18 @@ async fn send_prompt(
         return Err(ApiError(OxideError::InvalidInput("prompt text cannot be empty".into())));
     }
     let s = st.engine.get_session(id).await?;
-    if let Some(r) = route_prompt(&st, &s, Uuid::new_v4().to_string(), &req.text, &req.attachments).await {
+    // A chat that runs on the other machine can't see this PC's assistant files, so its
+    // instructions travel inside the first prompt (later turns use the CLI's own history).
+    let mut text = req.text.clone();
+    let first_turn = !s.timeline.iter().any(|e| matches!(e, oxide_protocol::TimelineEntry::UserPrompt { .. }));
+    let remote_assistant = (first_turn && !st.engine.is_local_home(&s))
+        .then(|| st.engine.assistant_for(id))
+        .flatten()
+        .filter(|a| !a.system_prompt.trim().is_empty());
+    if let Some(a) = remote_assistant {
+        text = oxide_core::drivers::with_assistant_rules(&a.system_prompt, &text);
+    }
+    if let Some(r) = route_prompt(&st, &s, Uuid::new_v4().to_string(), &text, &req.attachments).await {
         return Ok(r);
     }
     let updated = st.engine.send_prompt(id, req).await?;
@@ -842,6 +866,50 @@ async fn list_prompts(State(st): State<AppState>, Query(q): Query<MemoryQuery>) 
 
 async fn list_extensions(State(st): State<AppState>) -> impl IntoResponse {
     Json(st.engine.list_extensions())
+}
+
+/// Assistants for the home screen, which chats use which, and whether each CLI looks signed in.
+async fn list_assistants(State(st): State<AppState>) -> impl IntoResponse {
+    let home = oxide_core::usage::user_home();
+    let sign_in: serde_json::Map<String, serde_json::Value> = oxide_core::assistants::cli_sign_in(home.as_deref())
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let key = serde_json::to_value(&k).ok()?.as_str()?.to_string();
+            Some((key, serde_json::json!(v)))
+        })
+        .collect();
+    Json(serde_json::json!({
+        "assistants": st.engine.list_assistants(),
+        "links": st.engine.chat_assistant_links(),
+        "sign_in": sign_in,
+    }))
+}
+
+async fn save_assistant(
+    State(st): State<AppState>,
+    Json(a): Json<oxide_protocol::ExternalAgentProfile>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.save_assistant(&a)?))
+}
+
+async fn delete_assistant(State(st): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    st.engine.delete_assistant(&id)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ChatAssistantBody {
+    assistant_id: Option<String>,
+}
+
+async fn set_chat_assistant(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(b): Json<ChatAssistantBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.get_session(id).await?;
+    st.engine.set_chat_assistant(id, b.assistant_id.as_deref())?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// Native local filesystem listing for the active workspace folder.
