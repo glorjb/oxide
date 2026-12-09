@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub mod auth;
 pub mod mcp;
 pub mod peer;
+mod preview;
 pub mod remote;
 pub mod term;
 pub use auth::AuthConfig;
@@ -161,6 +162,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assistants", get(list_assistants).post(save_assistant))
         .route("/assistants/{id}", axum::routing::delete(delete_assistant))
         .route("/sessions/{id}/assistant", post(set_chat_assistant))
+        .route("/preview/token", post(preview::mint))
+        .route("/preview/convert", post(preview::convert))
+        .route("/preview/capabilities", get(preview::capabilities))
+        .route("/preview/open", post(preview::open_default))
         .route("/prompts", get(list_prompts))
         .route("/fs/list", get(fs_list))
         .route("/fs/read", get(fs_read))
@@ -199,6 +204,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/{session}", post(mcp::post).get(mcp::get))
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        .route("/preview/f/{token}/{*path}", get(preview::file))
+        .route("/preview/c/{token}/{name}", get(preview::cached))
+        .route("/preview/mermaid", get(preview::mermaid_host))
         // The phone web app. Its own folder, so `/phone/...` can never reach the desktop UI.
         .nest_service("/phone", ServeDir::new(ui_dir.join("phone")))
         .fallback_service(ServeDir::new(ui_dir))
@@ -219,10 +227,14 @@ async fn revalidate(mut res: Response) -> Response {
 /// Serves the UI shell with the per-launch API token injected as a `<meta>` tag.
 /// Only same-origin loopback pages can read it: the auth guard refuses foreign
 /// `Host`/`Origin` headers and no CORS headers are ever sent.
-async fn serve_index(State(st): State<AppState>) -> Response {
+async fn serve_index(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
     // The remote listener must never hand out this page: it carries the owner token.
     if st.auth.is_remote() {
         return axum::response::Redirect::temporary("/phone/").into_response();
+    }
+    // Nor may a frame load it (a sandboxed preview navigating itself here would read the token).
+    if headers.get("sec-fetch-dest").is_some_and(|v| v != "document") {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let path = st.ui_dir.join("index.html");
     match tokio::fs::read_to_string(&path).await {
@@ -236,6 +248,8 @@ async fn serve_index(State(st): State<AppState>) -> Response {
                 [
                     (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
                     (axum::http::header::CACHE_CONTROL, "no-store"),
+                    (axum::http::header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+                    (axum::http::header::X_FRAME_OPTIONS, "DENY"),
                 ],
                 html,
             )

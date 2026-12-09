@@ -355,7 +355,9 @@ pub async fn guard(State(auth): State<AuthConfig>, mut req: Request, next: Next)
     }
 
     // 2. Cross-origin browser requests are refused outright.
-    if let Some(origin) = header_str(headers, header::ORIGIN) {
+    // Sandboxed preview pages have an opaque origin ("null"); they may load their own files.
+    let preview_path = req.uri().path().starts_with("/preview/");
+    if let Some(origin) = header_str(headers, header::ORIGIN).filter(|o| !(preview_path && *o == "null")) {
         let origin_host = origin
             .strip_prefix("http://")
             .or_else(|| origin.strip_prefix("https://"))

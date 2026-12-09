@@ -130,6 +130,8 @@
       </main>
 
       <!-- SPLIT VIEW: a second chat beside the main one -->
+      <section id="preview-pane" class="preview-pane"></section>
+
       <section id="split-pane" class="mono pro-only">
         <div id="split-head" class="split-head"></div>
         <div id="split-tl" class="split-tl"></div>
@@ -151,6 +153,7 @@
             <button id="itab-web" onclick="setInspector('web')">WEB</button>
             <button id="itab-mcp" onclick="setInspector('mcp')">MCP</button>
             <button id="itab-memory" onclick="setInspector('memory')">MEM</button>
+            <button id="itab-preview" onclick="setInspector('preview')" title="Preview pages, images, PDFs and documents">VIEW</button>
           </div>
         </div>
         <div id="inspector-body" class="scroll"></div>
@@ -250,6 +253,7 @@
 <script src="/js/panels.js"></script>
 <script src="/js/views.js"></script>
 <script src="/js/effects.js"></script>
-<script src="/js/assistants.js"></script>
+  <script src="/js/assistants.js"></script>
+  <script src="/js/preview.js"></script>
 </body>
 </html>

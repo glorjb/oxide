@@ -1008,6 +1008,7 @@
       `<button class="swatch ${i === sIdx ? 'active' : ''}" style="background:${sc.dot}" title="${sc.name}" onclick="setTheme('${state.theme}', ${i})"></button>`
     ).join('');
     if (typeof requestBackdropFrame === 'function') requestBackdropFrame();
+    if (typeof refreshDiagrams === 'function') setTimeout(refreshDiagrams, 0);
   }
 
   function persistPrefs() {

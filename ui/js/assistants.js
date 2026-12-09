@@ -135,6 +135,7 @@
       <div class="home-label">Assistants <button class="as-link" onclick="openAssistantEditor()">+ New assistant</button></div>
       <div class="as-grid">
         ${list.map(x => `<button class="as-card" onclick="pickAssistant(${jsArg(x.id)})" title="${esc(x.tagline || x.specialty)}">
+          ${DOC_ASSISTANTS.includes(x.id) && docsMissing() ? '<span class="as-warn" title="Needs Python libraries or LibreOffice: see Settings → Assistants">!</span>' : ''}
           ${avatarSvg(x, 44)}
           <strong>${esc(x.name)}</strong>
           <span class="muted">${esc(x.specialty || 'Assistant')}</span>
@@ -252,10 +253,13 @@
   }
 
   /* ---------- Settings → Assistants ---------- */
+  const DOC_ASSISTANTS = ['documents', 'slides', 'sheets'];
   function renderAssistantSettings() {
+    if (!PV.caps) loadPreviewCaps().then(() => { if (state.settingsTab === 'assistants') renderSettings(); });
     return `<h3 style="margin-bottom:6px;">Assistants</h3>
       <div class="muted" style="font-size:11px; margin-bottom:12px;">Built-in assistants are read-only — duplicate one to change it. Yours are saved as files in <code>~/.oxide/agents</code>, so you can back them up or share them.</div>
       <div class="row" style="margin-bottom:12px;"><button class="pill pill-primary" onclick="openAssistantEditor()">+ New assistant</button></div>
+      ${renderDocsSetup()}
       <div class="as-list">
         ${AS.list.map(a => `<div class="as-item">
           ${avatarSvg(a, 34)}
@@ -269,3 +273,4 @@
 
   addEventListener('keydown', e => { if (e.key === 'Escape') closeAssistantEditor(); });
   setTimeout(loadAssistants, 0);
+  setTimeout(() => loadPreviewCaps().then(() => { const s = activeSession(); if (s && !s.timeline?.length) renderTimeline(); }), 1500);

@@ -12,6 +12,7 @@
     if (typeof requestBackdropFrame === 'function') requestBackdropFrame();
     positionSeg('mode-seg');
     setTimeout(() => positionSeg('inspector-tabs'), 320);
+    if (typeof placePreviewPane === 'function') placePreviewPane();
   }
 
   /* Simple mode keeps the same DOM as Pro: a few controls get short labels, and the
@@ -128,6 +129,8 @@
   }
 
   async function previewFile(path) {
+    // Pages, images, PDFs and documents open in the preview panel when they're in the chat's folder.
+    if (previewKind(path) && await openPreview(path, { quiet: true })) return;
     try {
       const res = await api('/api/fs/read?path=' + encodeURIComponent(path));
       state.previewPath = res.path;

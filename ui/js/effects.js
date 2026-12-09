@@ -78,6 +78,12 @@
       const idx = ++codeBlockSeq;
       COPY_STORE.set('code:' + idx, code);
       const shellish = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1?|cmd|bat)$/i.test(lang);
+      // A finished ```mermaid block is drawn (still-streaming ones stay code until the fence closes).
+      if (/^mermaid$/i.test(lang) && m[0].lastIndexOf('```') > 0 && typeof mermaidBlock === 'function') {
+        html += mermaidBlock(idx);
+        last = m.index + m[0].length;
+        continue;
+      }
       html += `<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><span class="row" style="gap:4px;">${shellish ? `<button class="act" onclick="runCodeInTerm(${idx})" title="Paste into the terminal (you press Enter)">▶ TERM</button>` : ''}<button class="act" onclick="copyCode(${idx}, this)">COPY</button></span></div><pre>${highlight(code, lang)}</pre></div>`;
       last = m.index + m[0].length;
       if (m[0].length === 0) break;

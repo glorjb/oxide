@@ -248,6 +248,7 @@
   function renderTimeline() {
     const s = activeSession();
     const el = document.getElementById('timeline');
+    previewOnChatChange();
     for (const k of [...COPY_STORE.keys()]) if (k.startsWith('code:')) COPY_STORE.delete(k);
     codeBlockSeq = 0;
     if (s && s.timeline_lazy) {
@@ -355,6 +356,7 @@
             <span class="muted" title="${esc(new Date(item.created_at).toLocaleString())}">${esc(new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</span>
           </div>
           <div class="md" style="line-height:1.6;">${renderMd(item.text)}</div>
+          ${fileChips(turnFilePaths(s.timeline, idx))}
           <div class="msg-actions">
             <button class="act" onclick="copyEntry('${key}', this)"><span class="cap">Copy</span></button>
             <button class="act" onclick="forkAt('${key}')" title="New chat with the history up to here">⑂ <span class="cap">Fork</span></button>
@@ -415,6 +417,7 @@
     lastRenderedSession = s.id;
     // Code-block copy ids are renumbered on every main render; keep the split pane's in step.
     if (state.splitId) renderSplitBody();
+    renderMermaidIn(el);
   }
 
   /* ===== SPLIT VIEW ===== */
@@ -898,13 +901,31 @@
     } catch (e) { toast('Pin error: ' + e.message); }
   }
 
+  /** Files a reply mentions, plus the ones its tool calls touched since the user's message. */
+  function turnFilePaths(timeline, idx) {
+    let text = timeline[idx].text || '';
+    for (let i = idx - 1; i >= 0 && timeline[i].type !== 'user_prompt'; i--) {
+      if (timeline[i].type === 'tool_call' && timeline[i].ok !== false && timeline[i].tool_name !== 'driver_error') text += ' \n' + (timeline[i].detail || '');
+    }
+    return filePathsIn(text);
+  }
+
   function renderInspector() {
-    ['files', 'diff', 'term', 'tasks', 'web', 'mcp', 'memory'].forEach(t => {
+    ['files', 'diff', 'term', 'tasks', 'web', 'mcp', 'memory', 'preview'].forEach(t => {
       document.getElementById('itab-' + t)?.classList.toggle('on', t === state.inspector);
     });
     positionSeg('inspector-tabs');
     const body = document.getElementById('inspector-body');
     const s = activeSession();
+    placePreviewPane();
+    if (state.inspector === 'preview') {
+      if (PV.open && !PV.max) return;
+      body.innerHTML = `<div class="muted" style="font-size:11px; line-height:1.6; padding:4px;">
+        ${PV.open ? 'The preview is open large beside the chat.' : 'Nothing open. Click a file chip under a reply, an HTML, image, PDF or Office file in FILES, or "Open large" on a diagram.'}
+        ${PV.tabs.length && !PV.open ? `<div style="margin-top:8px; display:flex; flex-direction:column; gap:4px;">${PV.tabs.map((t, i) => `<button class="box" style="padding:5px 8px; text-align:left;" onclick="PV.active=${i}; PV.open=true; showPreview();">${esc(t.name)}</button>`).join('')}</div>` : ''}
+      </div>`;
+      return;
+    }
 
     if (state.inspector === 'files') {
       if (state.previewPath) {
