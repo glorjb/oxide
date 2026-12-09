@@ -197,6 +197,16 @@ impl RemoteHub {
         self.quiet.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// An ntfy topic is set, so this machine sends phone alerts.
+    pub fn alerts_set_up(&self) -> bool {
+        !lock(&self.config).ntfy_topic.trim().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ntfy_topic_for_test(&self, topic: &str) {
+        lock(&self.config).ntfy_topic = topic.into();
+    }
+
     pub fn alerts_quiet(&self) -> bool {
         self.quiet.load(std::sync::atomic::Ordering::SeqCst)
     }

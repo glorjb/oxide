@@ -74,6 +74,9 @@ pub enum PeerFrame {
     Schedules { list: Vec<ScheduledAgent> },
     /// Run a scheduled task the receiver is home of, now.
     RunSchedule { id: Uuid },
+    /// Whether the sender sends phone alerts (an ntfy topic is set). A PC linked to a server
+    /// that does holds its own, so each alert arrives once.
+    Alerts { on: bool },
 }
 
 /// A prompt the server holds for a PC chat while the PC is offline (kept in the database).
@@ -451,6 +454,11 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
             let root = default_folder(&st.engine);
             st.engine.merge_schedules(list, |p| inside(p, &root));
         }
+        PeerFrame::Alerts { on } => {
+            if st.engine.role() == MachineRole::Pc {
+                st.remote.set_alerts_quiet(on);
+            }
+        }
         PeerFrame::RunSchedule { id } => {
             let here = st.engine.role_home();
             if st.engine.list_schedules().iter().any(|s| s.id == id && s.home == Some(here)) {
@@ -500,7 +508,7 @@ pub fn default_folder(engine: &OxideEngine) -> String {
 }
 
 /// `path` is `root` or below it, with no `..` to climb out.
-fn inside(path: &str, root: &str) -> bool {
+pub(crate) fn inside(path: &str, root: &str) -> bool {
     let p = std::path::Path::new(path);
     !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) && p.starts_with(root)
 }
@@ -728,10 +736,6 @@ pub async fn dispatch_prompt(st: &AppState, s: &Session, client_msg_id: String, 
 /// everything to send goes to `tx`.
 async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, tx: mpsc::UnboundedSender<Out>) {
     let conn = st.peer.attach(tx.clone());
-    // One alert per event: while linked, the server sends them for the PC's chats too.
-    if st.engine.role() == MachineRole::Pc {
-        st.remote.set_alerts_quiet(true);
-    }
     st.engine.pin_homes().await;
     let changes = st.engine.store_changes();
     let mut manifest = Vec::new();
@@ -741,6 +745,8 @@ async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, t
     }
     let tombstones = st.engine.tombstones().unwrap_or_default();
     send(&tx, &PeerFrame::Hello { manifest, tombstones });
+    // One alert per event: while linked, a server with a topic alerts for the PC's chats too.
+    send(&tx, &PeerFrame::Alerts { on: st.remote.alerts_set_up() });
     st.engine.pin_schedule_homes();
     send(&tx, &PeerFrame::Schedules { list: st.engine.schedules_for_sync() });
     let fwd = tokio::spawn(forward_changes(st.clone(), tx.clone(), changes));

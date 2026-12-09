@@ -1114,7 +1114,8 @@ async fn upsert_schedule(
     let home = stored_schedule(&st, req.id)
         .and_then(|s| s.home)
         .or(req.home)
-        .unwrap_or(ChatHome::Server);
+        // A task from before sync belongs to this machine.
+        .unwrap_or_else(|| st.engine.role_home());
     if let Some(r) = schedule_home_offline(&st, home) {
         return Ok(r);
     }
@@ -1173,7 +1174,7 @@ async fn move_schedule(
             return Ok(r);
         }
     }
-    Ok(Json(st.engine.move_schedule(id, req.to)?).into_response())
+    Ok(Json(st.engine.move_schedule(id, req.to, |p| peer::inside(p, &peer::default_folder(&st.engine)))?).into_response())
 }
 
 async fn list_recovery(State(st): State<AppState>) -> impl IntoResponse {
@@ -2338,10 +2339,28 @@ mod tests {
     #[tokio::test]
     async fn pc_is_quiet_while_linked() {
         let (server, pc) = spawn_pair().await;
-        assert!(eventually(3, || async { pc.state.remote.alerts_quiet() }).await, "the server alerts for the PC");
+        assert!(eventually(3, || async { peer_status(&pc).await["connected"] == true }).await);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!pc.state.remote.alerts_quiet(), "the server has no topic: the PC keeps alerting");
+        take_server_offline(&server, &pc).await;
+        server.state.remote.set_ntfy_topic_for_test("t");
+        reopen(&server).await;
+        assert!(eventually(5, || async { pc.state.remote.alerts_quiet() }).await, "the server alerts for the PC");
         assert!(!server.state.remote.alerts_quiet());
         take_server_offline(&server, &pc).await;
         assert!(eventually(3, || async { !pc.state.remote.alerts_quiet() }).await, "no server: the PC alerts itself");
+    }
+
+    #[tokio::test]
+    async fn task_from_before_sync_can_be_edited_on_a_pc_without_a_server() {
+        let node = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        let mut old = sched("old", "pc", "");
+        old.home = None;
+        old.tz = None;
+        node.state.engine.kv_set("scheduled_agents", &serde_json::json!([old])).expect("seed");
+        old.name = "renamed".into();
+        let r = post(&node.local, "/api/schedules", serde_json::to_value(&old).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK, "no server: nothing is offline");
     }
 
     // ===== Review fixes: link robustness =====

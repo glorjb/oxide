@@ -97,8 +97,10 @@ are the same list on the PC and the server. Each one runs on one machine, shown 
 
 ## Alerts
 
-Push alerts ("needs approval", "finished", "error") go through the free ntfy app. While the PC
-is linked, only the server sends them, so each alert arrives once. Set the topic on the server:
+Push alerts ("needs approval", "finished", "error") go through the free ntfy app. Set the same
+topic on the server and on the PC (Settings → `07 / DEVICES & REMOTE` → PHONE NOTIFICATIONS). While they are linked only the
+server sends alerts, so each one arrives once; when the server can't be reached, the PC sends its
+own. On the server:
 
 ```bash
 ssh -t root@oxide-server sudo -iu oxide nano .oxide/remote.json

@@ -432,6 +432,8 @@ impl OxideEngine {
         let mut changed = false;
         for s in list.iter_mut().filter(|s| s.running && s.home.unwrap_or(here) == here) {
             s.running = false;
+            // Newer than the running copy the other machine holds, so it takes this one.
+            s.updated_at = Some(Utc::now());
             changed = true;
         }
         if changed {
@@ -441,7 +443,9 @@ impl OxideEngine {
 
     /// Moves a task to the other machine. Its folder is parked and the other machine's parked
     /// folder (if any) comes back; with none, the receiving machine uses its default folder.
-    pub fn move_schedule(&self, id: Uuid, to: ChatHome) -> OxideResult<ScheduledAgent> {
+    /// A parked folder may have come over the link: moving here, `folder_ok` must accept it
+    /// or the task uses this machine's default folder.
+    pub fn move_schedule(&self, id: Uuid, to: ChatHome, folder_ok: impl Fn(&str) -> bool) -> OxideResult<ScheduledAgent> {
         let _g = self.schedules_guard();
         let mut list = self.schedules_for_sync();
         let s = list
@@ -457,6 +461,9 @@ impl OxideEngine {
         let current = std::mem::take(&mut s.repo_path);
         s.repo_path = s.parked_repo_path.take().unwrap_or_default();
         s.parked_repo_path = (!current.is_empty()).then_some(current);
+        if to == self.role_home() && !s.repo_path.is_empty() && !folder_ok(&s.repo_path) {
+            s.repo_path = String::new();
+        }
         s.home = Some(to);
         s.updated_at = Some(Utc::now());
         let moved = s.clone();
@@ -479,14 +486,27 @@ impl OxideEngine {
                     if theirs.updated_at <= ours.updated_at {
                         continue;
                     }
+                    let sent = serde_json::to_value(&theirs).ok();
                     let mut next = theirs;
-                    if ours.home == Some(here) && next.home == Some(here) {
+                    let was_here = ours.home == Some(here);
+                    if was_here && next.home == Some(here) {
                         next.running = ours.running;
                         next.last_run_at = ours.last_run_at;
                         next.last_summary = ours.last_summary.clone();
                     }
-                    if next.home == Some(here) && next.repo_path != ours.repo_path && !folder_ok(&next.repo_path) {
-                        next.repo_path = ours.repo_path.clone();
+                    // A folder is checked whenever the task will run here and its folder or home
+                    // changes. Empty means this machine's default folder. Refused: a task that
+                    // already ran here keeps its folder, one arriving here gets the default.
+                    if next.home == Some(here)
+                        && !next.repo_path.is_empty()
+                        && (next.repo_path != ours.repo_path || !was_here)
+                        && !folder_ok(&next.repo_path)
+                    {
+                        next.repo_path = if was_here { ours.repo_path.clone() } else { String::new() };
+                    }
+                    if serde_json::to_value(&next).ok() != sent {
+                        // Corrected by the home: newer, so the other machine takes it back.
+                        next.updated_at = Some(Utc::now());
                     }
                     if serde_json::to_value(&next).ok() != serde_json::to_value(&*ours).ok() {
                         *ours = next;
@@ -525,6 +545,28 @@ impl OxideEngine {
         }
     }
 
+    /// Marks a task running and stamps its start, in one step under the lock, so two starts
+    /// at once (a double tap, a tick and RUN NOW) run it only once.
+    pub fn start_run(&self, id: Uuid) -> OxideResult<ScheduledAgent> {
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let s = list
+            .iter_mut()
+            .find(|s| s.id == id && s.deleted_at.is_none())
+            .ok_or_else(|| OxideError::InvalidInput(format!("schedule {id} not found")))?;
+        if s.running {
+            return Err(OxideError::InvalidInput("this task is already running".into()));
+        }
+        let now = Utc::now();
+        s.running = true;
+        s.last_run_at = Some(now);
+        s.updated_at = Some(now);
+        let out = s.clone();
+        self.save_schedules(&list)?;
+        self.emit(OxideEvent::SchedulesChanged);
+        Ok(out)
+    }
+
     /// Writes a task's run state (only its home does this).
     fn set_run_state(&self, id: Uuid, f: impl FnOnce(&mut ScheduledAgent)) -> OxideResult<Option<ScheduledAgent>> {
         let _g = self.schedules_guard();
@@ -541,21 +583,10 @@ impl OxideEngine {
     /// Executes one scheduled task now as a `[SCHED]` chat. `last_run_at` is stamped when the
     /// run starts and `running` is set until it ends, so it is never started twice.
     pub async fn run_scheduled_agent(self: &Arc<Self>, id: Uuid) -> OxideResult<ScheduledAgent> {
-        let sched = self
-            .list_schedules()
-            .into_iter()
-            .find(|s| s.id == id)
-            .ok_or_else(|| OxideError::InvalidInput(format!("schedule {id} not found")))?;
-        if sched.running {
-            return Err(OxideError::InvalidInput("this task is already running".into()));
-        }
-        let repo_path = self.schedule_folder(&sched)?;
-        self.set_run_state(id, |s| {
-            s.running = true;
-            s.last_run_at = Some(Utc::now());
-        })?;
+        let sched = self.start_run(id)?;
 
         let outcome = async {
+            let repo_path = self.schedule_folder(&sched)?;
             let sess = self
                 .create_session(CreateSessionRequest {
                     name: Some(format!("[SCHED] {}", sched.name)),
@@ -3387,11 +3418,11 @@ mod tests {
         let mut t = task("a", "every 5m", "C:\\proj");
         t.home = Some(ChatHome::Pc);
         let saved = server.upsert_schedule(t).expect("save");
-        let moved = server.move_schedule(saved.id, ChatHome::Server).expect("to server");
+        let moved = server.move_schedule(saved.id, ChatHome::Server, |_| true).expect("to server");
         assert_eq!(moved.home, Some(ChatHome::Server));
         assert_eq!(moved.repo_path, "");
         assert_eq!(moved.parked_repo_path.as_deref(), Some("C:\\proj"));
-        let back = server.move_schedule(saved.id, ChatHome::Pc).expect("to pc");
+        let back = server.move_schedule(saved.id, ChatHome::Pc, |_| true).expect("to pc");
         assert_eq!(back.repo_path, "C:\\proj");
         assert_eq!(back.parked_repo_path, None, "nothing of the server's to park");
     }
@@ -3403,7 +3434,7 @@ mod tests {
         t.home = Some(ChatHome::Server);
         t.running = true;
         server.save_schedules(std::slice::from_ref(&t)).expect("seed");
-        let err = server.move_schedule(t.id, ChatHome::Pc).expect_err("busy");
+        let err = server.move_schedule(t.id, ChatHome::Pc, |_| true).expect_err("busy");
         assert!(err.to_string().contains("this task is running"), "{err}");
     }
 
@@ -3452,6 +3483,100 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(ran, "an unpinned task belongs to this machine");
+    }
+
+    fn newer(mut t: ScheduledAgent) -> ScheduledAgent {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t.updated_at = Some(Utc::now());
+        t
+    }
+
+    #[test]
+    fn move_made_on_the_other_machine_runs_here_in_the_default_folder() {
+        let (server, _) = sync_engine(MachineRole::Server);
+        let mut t = task("a", "every 5m", "C:\\proj");
+        t.home = Some(ChatHome::Pc);
+        t.updated_at = Some(Utc::now());
+        server.merge_schedules(vec![t.clone()], |p| p.starts_with("/ok"));
+        let mut moved = t.clone();
+        moved.home = Some(ChatHome::Server);
+        moved.repo_path = String::new();
+        moved.parked_repo_path = Some("C:\\proj".into());
+        server.merge_schedules(vec![newer(moved)], |p| p.starts_with("/ok"));
+        assert_eq!(stored(&server, t.id).repo_path, "", "the PC's folder must not be run on the server");
+    }
+
+    #[test]
+    fn folder_of_a_task_moving_here_is_checked() {
+        let (server, _) = sync_engine(MachineRole::Server);
+        let mut t = task("a", "every 5m", "/root");
+        t.home = Some(ChatHome::Pc);
+        t.updated_at = Some(Utc::now());
+        server.merge_schedules(vec![t.clone()], |p| p.starts_with("/ok"));
+        let mut moved = t.clone();
+        moved.home = Some(ChatHome::Server);
+        server.merge_schedules(vec![newer(moved)], |p| p.starts_with("/ok"));
+        assert_eq!(stored(&server, t.id).repo_path, "");
+    }
+
+    #[test]
+    fn parked_folder_from_the_link_is_checked_when_moving_here() {
+        let (server, _) = sync_engine(MachineRole::Server);
+        let mut t = task("a", "every 5m", "C:\\proj");
+        t.home = Some(ChatHome::Pc);
+        t.parked_repo_path = Some("/root".into());
+        t.updated_at = Some(Utc::now());
+        server.merge_schedules(vec![t.clone()], |p| p.starts_with("/ok"));
+        let moved = server.move_schedule(t.id, ChatHome::Server, |p| p.starts_with("/ok")).expect("move");
+        assert_eq!(moved.repo_path, "");
+    }
+
+    #[test]
+    fn home_keeps_its_run_result_and_sends_it_as_newer() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let mut t = task("a", "every 5m", &root.display().to_string());
+        t.home = Some(ChatHome::Pc);
+        let saved = pc.upsert_schedule(t).expect("save");
+        pc.set_run_state(saved.id, |s| s.running = true).expect("start");
+        let mut theirs = stored(&pc, saved.id);
+        pc.set_run_state(saved.id, |s| {
+            s.running = false;
+            s.last_summary = Some("done".into());
+        })
+        .expect("end");
+        theirs.name = "renamed".into();
+        let theirs = newer(theirs);
+        pc.merge_schedules(vec![theirs.clone()], |_| true);
+        let got = stored(&pc, saved.id);
+        assert_eq!(got.name, "renamed");
+        assert!(!got.running);
+        assert_eq!(got.last_summary.as_deref(), Some("done"));
+        assert!(got.updated_at > theirs.updated_at, "the other machine must take the corrected copy");
+    }
+
+    #[test]
+    fn clearing_a_cut_off_run_is_newer_than_the_running_copy() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let mut t = task("a", "every 5m", &root.display().to_string());
+        t.home = Some(ChatHome::Pc);
+        let saved = pc.upsert_schedule(t).expect("save");
+        pc.set_run_state(saved.id, |s| s.running = true).expect("start");
+        let before = stored(&pc, saved.id).updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        pc.clear_stale_runs();
+        let after = stored(&pc, saved.id);
+        assert!(!after.running);
+        assert!(after.updated_at > before);
+    }
+
+    #[test]
+    fn a_task_cannot_be_started_twice() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let mut t = task("a", "every 5m", &root.display().to_string());
+        t.home = Some(ChatHome::Pc);
+        let saved = pc.upsert_schedule(t).expect("save");
+        assert!(pc.start_run(saved.id).is_ok());
+        assert!(pc.start_run(saved.id).is_err(), "second start while running");
     }
 
     #[tokio::test]
