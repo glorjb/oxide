@@ -47,6 +47,42 @@ impl DriverKind {
     }
 }
 
+/// Which machine a chat runs on: only its home runs turns; the other forwards or queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatHome {
+    Server,
+    Pc,
+}
+
+/// Changes whenever a chat's history is rewritten (rewind, edit, compaction, re-import), so a
+/// merge knows the older copy's removed messages must stay removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEpoch {
+    pub id: Uuid,
+    pub at: DateTime<Utc>,
+}
+
+/// Where a chat works on one machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLocation {
+    pub repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session_id: Option<String>,
+}
+
+/// Which kind of machine this OXIDE runs on. The always-on server is the home base for chats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineRole {
+    #[default]
+    Pc,
+    Server,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyMode {
@@ -122,6 +158,9 @@ pub enum TimelineEntry {
         text: String,
         attachments: Vec<String>,
         created_at: DateTime<Utc>,
+        /// Machine that ran this turn (absent before chat sync existed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ChatHome>,
     },
     Thinking {
         id: Uuid,
@@ -150,6 +189,9 @@ pub enum TimelineEntry {
         /// Model that actually produced this reply (older sessions: absent).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Machine that produced this reply (absent before chat sync existed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ChatHome>,
     },
     Gate {
         request: ApprovalRequest,
@@ -219,6 +261,15 @@ pub struct Session {
     pub usage: SessionUsage,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Where this chat runs. `None`: this machine (older chats, or before any sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<ChatHome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_epoch: Option<HistoryEpoch>,
+    /// The other machine's location for this chat; `repo_path`, `worktree_path`, `branch` and
+    /// `cli_session_id` above always describe the home machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_location: Option<ChatLocation>,
 }
 
 /// Real-time events broadcast over WebSocket to Desktop UI, CLI, and future Android Remote.
@@ -236,6 +287,10 @@ pub enum OxideEvent {
     QuotaUpdated { snapshots: Vec<QuotaSnapshot> },
     PortsDetected { ports: Vec<DetectedPort> },
     PcControlHalted { reason: String },
+    SessionDeleted { session_id: Uuid },
+    /// Peer-link state as the phone needs it: is the PC connected to the server, and how
+    /// many prompts wait (per chat) for it to come back. Sent on the server only.
+    PeerStatus { pc_online: bool, queued: std::collections::HashMap<Uuid, u32> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,6 +669,19 @@ pub struct ExternalAgentProfile {
     pub driver: DriverKind,
     pub model: String,
     pub system_prompt: String,
+    /// Assistant card fields (all optional, so older agent files and clients still work).
+    #[serde(default)]
+    pub specialty: String,
+    #[serde(default)]
+    pub tagline: String,
+    /// A built-in avatar id (see `ui/js/assistants.js`).
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub starters: Vec<String>,
+    /// Shipped with OXIDE: read-only, duplicate to edit.
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

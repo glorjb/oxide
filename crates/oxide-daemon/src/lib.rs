@@ -11,10 +11,10 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::{OxideEngine, OxideError, OxideStore, extensions::default_oxide_home};
 use oxide_protocol::{
-    CreateSessionRequest, ForkSessionRequest, ImportRequest, McpServerConfig, PlanRunRequest,
+    ChatHome, CreateSessionRequest, ForkSessionRequest, ImportRequest, McpServerConfig, PlanRunRequest,
     ProviderSettings, RaceRequest, RaceResolveRequest, ResolveApprovalRequest, RetryTurnRequest,
     ScheduledAgent, SendPromptRequest, SetGroupRequest, SwitchDriverRequest, UpdateAutonomyRequest,
-    UpsertMemoryRequest, VoiceConfig,
+    MachineRole, Session, UpsertMemoryRequest, VoiceConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 pub mod auth;
 pub mod mcp;
+pub mod peer;
+mod preview;
 pub mod remote;
 pub mod term;
 pub use auth::AuthConfig;
@@ -35,6 +37,7 @@ pub struct AppState {
     pub ui_dir: PathBuf,
     pub terms: Arc<term::TermManager>,
     pub remote: Arc<remote::RemoteHub>,
+    pub peer: Arc<peer::PeerHub>,
 }
 
 struct ApiError(OxideError);
@@ -131,6 +134,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/race/resolve", post(resolve_race))
         .route("/sessions/{id}/plan-run", post(plan_run))
         .route("/sessions/{id}/stop", post(stop_session))
+        .route("/sessions/{id}/home", post(move_home))
         .route("/sessions/{id}/driver", post(switch_driver))
         .route("/sessions/{id}/autonomy", post(set_autonomy))
         .route("/sessions/{id}/repo", post(set_repo))
@@ -155,6 +159,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/voice/tts", post(voice_tts))
         .route("/memory", get(list_memory).post(upsert_memory))
         .route("/extensions", get(list_extensions))
+        .route("/assistants", get(list_assistants).post(save_assistant))
+        .route("/assistants/{id}", axum::routing::delete(delete_assistant))
+        .route("/sessions/{id}/assistant", post(set_chat_assistant))
+        .route("/preview/token", post(preview::mint))
+        .route("/preview/convert", post(preview::convert))
+        .route("/preview/capabilities", get(preview::capabilities))
+        .route("/preview/open", post(preview::open_default))
         .route("/prompts", get(list_prompts))
         .route("/fs/list", get(fs_list))
         .route("/fs/read", get(fs_read))
@@ -182,6 +193,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/devices/{id}", axum::routing::delete(revoke_device))
         .route("/remote", get(remote_status).put(update_remote))
         .route("/sync/events", get(sync_events))
+        .route("/peer/ws", get(peer::ws))
+        .route("/peer/status", get(peer::get_status))
+        .route("/peer/link", axum::routing::put(peer::put_link).delete(peer::delete_link))
         .route("/outbox", post(outbox_send));
 
     Router::new()
@@ -190,20 +204,37 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/{session}", post(mcp::post).get(mcp::get))
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        .route("/preview/f/{token}/{*path}", get(preview::file))
+        .route("/preview/c/{token}/{name}", get(preview::cached))
+        .route("/preview/mermaid", get(preview::mermaid_host))
         // The phone web app. Its own folder, so `/phone/...` can never reach the desktop UI.
         .nest_service("/phone", ServeDir::new(ui_dir.join("phone")))
         .fallback_service(ServeDir::new(ui_dir))
+        .layer(axum::middleware::map_response(revalidate))
         .layer(axum::middleware::from_fn_with_state(auth, auth::guard))
         .with_state(state)
+}
+
+/// UI files change with every OXIDE update, so the WebView must revalidate them instead of
+/// running a stale cached script. Everything is local, so the extra check costs nothing.
+async fn revalidate(mut res: Response) -> Response {
+    res.headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-cache"));
+    res
 }
 
 /// Serves the UI shell with the per-launch API token injected as a `<meta>` tag.
 /// Only same-origin loopback pages can read it: the auth guard refuses foreign
 /// `Host`/`Origin` headers and no CORS headers are ever sent.
-async fn serve_index(State(st): State<AppState>) -> Response {
+async fn serve_index(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
     // The remote listener must never hand out this page: it carries the owner token.
     if st.auth.is_remote() {
         return axum::response::Redirect::temporary("/phone/").into_response();
+    }
+    // Nor may a frame load it (a sandboxed preview navigating itself here would read the token).
+    if headers.get("sec-fetch-dest").is_some_and(|v| v != "document") {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let path = st.ui_dir.join("index.html");
     match tokio::fs::read_to_string(&path).await {
@@ -217,6 +248,8 @@ async fn serve_index(State(st): State<AppState>) -> Response {
                 [
                     (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
                     (axum::http::header::CACHE_CONTROL, "no-store"),
+                    (axum::http::header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+                    (axum::http::header::X_FRAME_OPTIONS, "DENY"),
                 ],
                 html,
             )
@@ -235,10 +268,20 @@ pub async fn spawn_daemon(
     addr: SocketAddr,
     ui_dir: PathBuf,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_daemon_with_role(addr, ui_dir, oxide_protocol::MachineRole::Pc).await
+}
+
+/// [`spawn_daemon`] for a given machine role (`OXIDE_ROLE=server` on the always-on server).
+pub async fn spawn_daemon_with_role(
+    addr: SocketAddr,
+    ui_dir: PathBuf,
+    role: oxide_protocol::MachineRole,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let home = default_oxide_home();
     let db_path = home.join("oxide.db");
     let store = OxideStore::open_file(&db_path)?;
     let engine = OxideEngine::new(store, Some(home.clone()))?;
+    engine.set_role(role);
 
     // Bind before touching the token file, so a second instance that fails to bind
     // can't overwrite the running daemon's token.
@@ -261,14 +304,42 @@ pub async fn spawn_daemon(
         ui_dir,
         terms: Arc::default(),
         remote: Arc::clone(&remote),
+        peer: Arc::new(peer::PeerHub::default()),
     };
+    // The PC keeps its chats in sync with its server, when one is set up.
+    peer::spawn_client(state.clone());
     // Remote access stays as the user left it (off unless they turned it on).
+    // At boot Tailscale may not have an address yet, so a failed start is tried again.
     let cfg = remote.config();
     if cfg.mode != remote::RemoteMode::Off {
-        let st = remote.apply(cfg, &auth, state.clone()).await;
-        if let Some(e) = st.error {
-            tracing::warn!("remote access not started: {e}");
-        }
+        let (remote, auth, st) = (Arc::clone(&remote), auth.clone(), state.clone());
+        tokio::spawn(async move {
+            let delays = [2u64, 4, 8, 16, 30, 30, 30, 30, 30, 30].map(std::time::Duration::from_secs);
+            let started = until_ok(
+                || {
+                    let (remote, auth, st) = (Arc::clone(&remote), auth.clone(), st.clone());
+                    async move {
+                        // The user may have changed or turned it off since boot.
+                        let cfg = remote.config();
+                        if cfg.mode == remote::RemoteMode::Off || remote.status().running {
+                            return true;
+                        }
+                        match remote.apply(cfg, &auth, st).await.error {
+                            Some(e) => {
+                                tracing::warn!("remote access not started yet: {e}");
+                                false
+                            }
+                            None => true,
+                        }
+                    }
+                },
+                delays.into_iter(),
+            )
+            .await;
+            if !started {
+                tracing::warn!("remote access not started; turn it on again in Settings");
+            }
+        });
     }
     let app = build_router(state);
 
@@ -344,12 +415,104 @@ async fn import_chats(
     Ok(Json(st.engine.import_chats(req).await?))
 }
 
+#[derive(Deserialize)]
+struct CreateSessionBody {
+    #[serde(flatten)]
+    req: CreateSessionRequest,
+    /// Which machine runs the new chat (default: this one).
+    #[serde(default)]
+    run_on: Option<ChatHome>,
+}
+
+fn machine_label(h: ChatHome) -> &'static str {
+    match h {
+        ChatHome::Pc => "PC",
+        ChatHome::Server => "Server",
+    }
+}
+
+fn status_error(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+}
+
 async fn create_session(
     State(st): State<AppState>,
-    Json(req): Json<CreateSessionRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let sess = st.engine.create_session(req).await?;
-    Ok((StatusCode::CREATED, Json(sess)))
+    Json(body): Json<CreateSessionBody>,
+) -> Result<Response, ApiError> {
+    let target = body.run_on.unwrap_or_else(|| st.engine.role_home());
+    let mut body = body;
+    if target == st.engine.role_home() {
+        if body.run_on.is_some() && body.req.repo_path.trim().is_empty() {
+            // "Home folder" in the phone's new-chat sheet; a forwarded one is filled where it runs.
+            body.req.repo_path = peer::default_folder(&st.engine);
+        }
+        let sess = st.engine.create_session(body.req).await?;
+        return Ok((StatusCode::CREATED, Json(sess)).into_response());
+    }
+    if st.peer.send_frame(&peer::PeerFrame::Create { request: Box::new(body.req) }) {
+        return Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "forwarded" }))).into_response());
+    }
+    Ok(status_error(StatusCode::CONFLICT, format!("{} is offline", machine_label(target))))
+}
+
+#[derive(Deserialize)]
+struct MoveHomeRequest {
+    to: ChatHome,
+}
+
+/// `POST /api/sessions/{id}/home`: Continue on server / Continue on PC.
+async fn move_home(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<MoveHomeRequest>,
+) -> Result<Response, ApiError> {
+    let s = st.engine.get_session(id).await?;
+    if st.engine.home_of(&s) == req.to {
+        return Ok(Json(s).into_response());
+    }
+    // Handing a chat to the other machine needs it online: it runs the chat from then on.
+    if req.to != st.engine.role_home() && !st.peer.is_connected() {
+        return Ok(status_error(StatusCode::CONFLICT, format!("{} is offline", machine_label(req.to))));
+    }
+    if st.engine.is_local_home(&s) {
+        return Ok(Json(st.engine.move_home(id, req.to).await?).into_response());
+    }
+    if st.peer.send_frame(&peer::PeerFrame::MoveHome { session_id: id, to: req.to }) {
+        return Ok((StatusCode::ACCEPTED, Json(s)).into_response());
+    }
+    // The chat's home is unreachable and the user takes it over here.
+    let moved = st.engine.move_home(id, req.to).await?;
+    peer::run_queued_here(&st, id).await;
+    Ok(Json(st.engine.get_session(id).await.unwrap_or(moved)).into_response())
+}
+
+/// Runs `attempt` until it succeeds, waiting each delay in turn between tries. False when the
+/// delays run out first.
+async fn until_ok<F, Fut>(mut attempt: F, delays: impl Iterator<Item = std::time::Duration>) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if attempt().await {
+        return true;
+    }
+    for delay in delays {
+        tokio::time::sleep(delay).await;
+        if attempt().await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sends a prompt to the chat's home; `None` means "run it here".
+async fn route_prompt(st: &AppState, s: &Session, client_msg_id: String, text: &str, attachments: &[String]) -> Option<Response> {
+    match peer::dispatch_prompt(st, s, client_msg_id, text.to_string(), attachments.to_vec()).await {
+        peer::Dispatch::Local => None,
+        peer::Dispatch::Forwarded => Some((StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "forwarded", "session": s }))).into_response()),
+        peer::Dispatch::Queued => Some((StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "queued", "session": s }))).into_response()),
+        peer::Dispatch::Unreachable => Some(status_error(StatusCode::SERVICE_UNAVAILABLE, "Server unreachable")),
+    }
 }
 
 async fn get_session(
@@ -390,12 +553,26 @@ async fn fork_session(
     Ok((StatusCode::CREATED, Json(fork)))
 }
 
+/// History rewrites (retry, rewind, compact, race, plan run) happen only where the chat runs,
+/// so every rewrite carries that machine's clock and the two copies merge cleanly.
+async fn not_home_here(st: &AppState, id: Uuid) -> Result<Option<Response>, ApiError> {
+    let s = st.engine.get_session(id).await?;
+    if st.engine.is_local_home(&s) {
+        return Ok(None);
+    }
+    let msg = format!("This chat runs on the {}; continue it here first", machine_label(st.engine.home_of(&s)));
+    Ok(Some(status_error(StatusCode::CONFLICT, msg)))
+}
+
 async fn retry_turn(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<RetryTurnRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.retry_turn(id, req.turn, req.text).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.retry_turn(id, req.turn, req.text).await?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -428,16 +605,42 @@ async fn send_prompt(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<SendPromptRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if req.text.trim().is_empty() {
+        return Err(ApiError(OxideError::InvalidInput("prompt text cannot be empty".into())));
+    }
+    let s = st.engine.get_session(id).await?;
+    // A chat that runs on the other machine can't see this PC's assistant files, so its
+    // instructions travel inside the first prompt (later turns use the CLI's own history).
+    let mut text = req.text.clone();
+    let first_turn = !s.timeline.iter().any(|e| matches!(e, oxide_protocol::TimelineEntry::UserPrompt { .. }));
+    let remote_assistant = (first_turn && !st.engine.is_local_home(&s))
+        .then(|| st.engine.assistant_for(id))
+        .flatten()
+        .filter(|a| !a.system_prompt.trim().is_empty());
+    if let Some(a) = remote_assistant {
+        text = oxide_core::drivers::with_assistant_rules(&a.system_prompt, &text);
+    }
+    if let Some(r) = route_prompt(&st, &s, Uuid::new_v4().to_string(), &text, &req.attachments).await {
+        return Ok(r);
+    }
     let updated = st.engine.send_prompt(id, req).await?;
-    Ok(Json(updated))
+    Ok(Json(updated).into_response())
 }
 
 async fn stop_session(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.stop_session(id).await?))
+) -> Result<Response, ApiError> {
+    let s = st.engine.get_session(id).await?;
+    if !st.engine.is_local_home(&s) {
+        if st.peer.send_frame(&peer::PeerFrame::Stop { session_id: id }) {
+            return Ok(Json(s).into_response());
+        }
+        let msg = format!("{} is offline; the chat keeps running there", machine_label(st.engine.home_of(&s)));
+        return Ok(status_error(StatusCode::SERVICE_UNAVAILABLE, msg));
+    }
+    Ok(Json(st.engine.stop_session(id).await?).into_response())
 }
 
 async fn switch_driver(
@@ -469,20 +672,26 @@ async fn set_repo(
 async fn rewind_checkpoint(
     State(st): State<AppState>,
     Path((id, cp)): Path<(Uuid, String)>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
     let (session, files) = st.engine.rewind_with_files(id, &cp).await?;
     let mut v = serde_json::to_value(session).map_err(|e| ApiError(OxideError::InvalidInput(e.to_string())))?;
     if let Some(obj) = v.as_object_mut() {
         obj.insert("rewind_files".into(), serde_json::to_value(files).unwrap_or_default());
     }
-    Ok(Json(v))
+    Ok(Json(v).into_response())
 }
 
 async fn compact_session(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.compact_session(id).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.compact_session(id).await?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -519,8 +728,11 @@ async fn run_race(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<RaceRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.run_race(id, req).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.run_race(id, req).await?).into_response())
 }
 
 async fn resolve_race(
@@ -535,8 +747,11 @@ async fn plan_run(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<PlanRunRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(st.engine.run_planner_workers(id, req).await?))
+) -> Result<Response, ApiError> {
+    if let Some(r) = not_home_here(&st, id).await? {
+        return Ok(r);
+    }
+    Ok(Json(st.engine.run_planner_workers(id, req).await?).into_response())
 }
 
 async fn resolve_gate(
@@ -544,8 +759,14 @@ async fn resolve_gate(
     Path(gate_id): Path<Uuid>,
     Json(req): Json<ResolveApprovalRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.engine.resolve_approval(gate_id, req.decision).await?;
-    Ok(StatusCode::NO_CONTENT)
+    match st.engine.resolve_approval(gate_id, req.decision).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        // The gate waits on the other machine (a chat that runs there).
+        Err(OxideError::GateNotFound(_)) if st.peer.send_frame(&peer::PeerFrame::ResolveGate { gate_id, decision: req.decision }) => {
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(e) => Err(ApiError(e)),
+    }
 }
 
 async fn get_quotas(State(st): State<AppState>) -> impl IntoResponse {
@@ -661,6 +882,50 @@ async fn list_extensions(State(st): State<AppState>) -> impl IntoResponse {
     Json(st.engine.list_extensions())
 }
 
+/// Assistants for the home screen, which chats use which, and whether each CLI looks signed in.
+async fn list_assistants(State(st): State<AppState>) -> impl IntoResponse {
+    let home = oxide_core::usage::user_home();
+    let sign_in: serde_json::Map<String, serde_json::Value> = oxide_core::assistants::cli_sign_in(home.as_deref())
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let key = serde_json::to_value(&k).ok()?.as_str()?.to_string();
+            Some((key, serde_json::json!(v)))
+        })
+        .collect();
+    Json(serde_json::json!({
+        "assistants": st.engine.list_assistants(),
+        "links": st.engine.chat_assistant_links(),
+        "sign_in": sign_in,
+    }))
+}
+
+async fn save_assistant(
+    State(st): State<AppState>,
+    Json(a): Json<oxide_protocol::ExternalAgentProfile>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.save_assistant(&a)?))
+}
+
+async fn delete_assistant(State(st): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    st.engine.delete_assistant(&id)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ChatAssistantBody {
+    assistant_id: Option<String>,
+}
+
+async fn set_chat_assistant(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(b): Json<ChatAssistantBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    st.engine.get_session(id).await?;
+    st.engine.set_chat_assistant(id, b.assistant_id.as_deref())?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 /// Native local filesystem listing for the active workspace folder.
 async fn fs_list(Query(q): Query<PathQuery>) -> Result<impl IntoResponse, ApiError> {
     let base = q
@@ -738,7 +1003,27 @@ async fn fs_read(Query(q): Query<PathQuery>) -> Result<impl IntoResponse, ApiErr
     })))
 }
 
+#[cfg(not(feature = "desktop"))]
+fn no_dialogs() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": "File dialogs are not available on the server" })),
+    )
+        .into_response()
+}
+
+#[cfg(not(feature = "desktop"))]
+async fn fs_pick_folder() -> Response {
+    no_dialogs()
+}
+
+#[cfg(not(feature = "desktop"))]
+async fn fs_pick_file() -> Response {
+    no_dialogs()
+}
+
 /// Opens the native OS folder picker dialog so the user can attach any local repo/project.
+#[cfg(feature = "desktop")]
 async fn fs_pick_folder() -> impl IntoResponse {
     let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
         .await
@@ -749,6 +1034,7 @@ async fn fs_pick_folder() -> impl IntoResponse {
 }
 
 /// Opens the native OS file picker dialog to attach one or more files to the prompt.
+#[cfg(feature = "desktop")]
 async fn fs_pick_file() -> impl IntoResponse {
     let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_files())
         .await
@@ -1093,11 +1379,17 @@ async fn shell_run(Json(req): Json<ShellRunRequest>) -> Result<impl IntoResponse
     })))
 }
 
-async fn halt_pc_control(State(st): State<AppState>) -> impl IntoResponse {
-    st.engine
-        .halt_pc_control("Emergency kill switch triggered")
-        .await;
-    Json(serde_json::json!({ "armed": false }))
+async fn halt_pc_control(State(st): State<AppState>) -> Response {
+    let reason = "Emergency kill switch triggered";
+    st.engine.halt_pc_control(reason).await;
+    if st.engine.role() == MachineRole::Server {
+        if st.peer.send_frame(&peer::PeerFrame::HaltPc { reason: reason.into() }) {
+            return Json(serde_json::json!({ "armed": false, "pc_reached": true })).into_response();
+        }
+        let body = serde_json::json!({ "armed": false, "pc_reached": false, "error": "PC is offline; HALT did not reach it" });
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    }
+    Json(serde_json::json!({ "armed": false })).into_response()
 }
 
 async fn arm_pc_control(
@@ -1244,6 +1536,10 @@ async fn outbox_send(State(st): State<AppState>, Json(m): Json<OutboxMessage>) -
     }
     if !st.remote.outbox_first_time(&m.client_msg_id) {
         return Ok(Json(serde_json::json!({ "status": "duplicate" })).into_response());
+    }
+    let s = st.engine.get_session(m.session_id).await?;
+    if let Some(r) = route_prompt(&st, &s, m.client_msg_id.clone(), &m.text, &m.attachments).await {
+        return Ok(r);
     }
     let session = st
         .engine
@@ -1443,7 +1739,7 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxide_protocol::DriverKind;
+    use oxide_protocol::{DriverKind, OxideEvent};
 
     const TEST_TOKEN: &str = "test-token-0123456789";
 
@@ -1451,6 +1747,534 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxide-daemon-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp home");
         dir
+    }
+
+    // ===== Chat sync between a PC and the always-on server (peer link) =====
+
+    struct Node {
+        home: PathBuf,
+        state: AppState,
+        local: String,
+        remote: String,
+        remote_task: tokio::task::JoinHandle<()>,
+        remote_addr: SocketAddr,
+    }
+
+    async fn serve_on(addr: &str, app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let l = tokio::net::TcpListener::bind(addr).await.expect("bind");
+        let a = l.local_addr().expect("addr");
+        (a, tokio::spawn(async move { let _ = axum::serve(l, app).await; }))
+    }
+
+    async fn spawn_node(role: oxide_protocol::MachineRole) -> Node {
+        let home = test_home().join(".oxide");
+        std::fs::create_dir_all(&home).expect("home");
+        let hub = Arc::new(remote::RemoteHub::in_memory(&home));
+        let auth = AuthConfig::new(TEST_TOKEN).with_devices(Arc::clone(&hub.devices));
+        let engine = OxideEngine::new(OxideStore::open_in_memory().expect("store"), Some(home.clone())).expect("engine");
+        engine.set_role(role);
+        let state = AppState {
+            engine,
+            started_at: Instant::now(),
+            auth: auth.clone(),
+            ui_dir: PathBuf::from("ui"),
+            terms: Arc::default(),
+            remote: hub,
+            peer: Arc::new(peer::PeerHub::default()),
+        };
+        let (l, _) = serve_on("127.0.0.1:0", build_router(state.clone())).await;
+        let (r, remote_task) =
+            serve_on("127.0.0.1:0", build_router(AppState { auth: auth.for_remote(), ..state.clone() })).await;
+        Node { home, state, local: format!("http://{l}"), remote: format!("http://{r}"), remote_task, remote_addr: r }
+    }
+
+    async fn eventually<F, Fut>(secs: u64, mut f: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let end = Instant::now() + std::time::Duration::from_secs(secs);
+        while Instant::now() < end {
+            if f().await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    async fn peer_status(node: &Node) -> serde_json::Value {
+        reqwest::Client::new().get(format!("{}/api/peer/status", node.local)).bearer_auth(TEST_TOKEN)
+            .send().await.unwrap().json().await.unwrap()
+    }
+
+    /// A server and a PC, the PC linked to the server with a `peer` pairing.
+    async fn spawn_pair() -> (Node, Node) {
+        let server = spawn_node(oxide_protocol::MachineRole::Server).await;
+        let pc = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        let c = reqwest::Client::new();
+        let offer: serde_json::Value = c.post(format!("{}/api/devices/pair", server.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "scope": "peer" })).send().await.unwrap().json().await.unwrap();
+        let code = offer["code"].as_str().expect("code").to_string();
+        let r = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": server.remote, "code": code })).send().await.unwrap();
+        assert!(r.status().is_success(), "link: {}", r.text().await.unwrap_or_default());
+        assert!(eventually(5, || async { peer_status(&pc).await["connected"] == true }).await, "PC never connected");
+        (server, pc)
+    }
+
+    async fn mock_chat(node: &Node, name: &str) -> oxide_protocol::Session {
+        node.state.engine.create_session(oxide_protocol::CreateSessionRequest {
+            name: Some(name.into()),
+            repo_path: std::env::temp_dir().display().to_string(),
+            driver: DriverKind::Mock,
+            model: None,
+            autonomy: None,
+            isolate_worktree: Some(false),
+        }).await.expect("create")
+    }
+
+    #[tokio::test]
+    async fn peer_scope_reaches_only_peer_ws() {
+        let (server, _pc) = spawn_pair().await;
+        let devices = server.state.remote.devices.list();
+        assert!(devices.iter().any(|d| d.scope == auth::Scope::Peer));
+        let c = reqwest::Client::new();
+        // A peer token works for the link but nothing else.
+        let (_, peer_token) = server.state.remote.devices.add("Test PC", "oxide-pc", auth::Scope::Peer);
+        let r = c.get(format!("{}/api/sessions", server.remote)).bearer_auth(&peer_token).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // A phone (chat) token cannot open the link.
+        let (_, chat_token) = server.state.remote.devices.add("Phone", "android", auth::Scope::Chat);
+        let r = c.get(format!("{}/api/peer/ws?token={chat_token}", server.remote)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // ...but may read whether the PC is online.
+        let r = c.get(format!("{}/api/peer/status", server.remote)).bearer_auth(&chat_token).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn pc_chat_appears_on_server_and_back() {
+        let (server, pc) = spawn_pair().await;
+        let s = mock_chat(&pc, "made on pc").await;
+        assert!(eventually(3, || async { server.state.engine.get_session(s.id).await.is_ok() }).await);
+        let on_server = server.state.engine.get_session(s.id).await.unwrap();
+        assert_eq!(on_server.home, Some(oxide_protocol::ChatHome::Pc));
+        server.state.engine.toggle_pin(s.id).await.expect("pin on server");
+        assert!(eventually(3, || async { pc.state.engine.get_session(s.id).await.map(|x| x.pinned).unwrap_or(false) }).await);
+        let t = mock_chat(&server, "made on server").await;
+        assert!(eventually(3, || async { pc.state.engine.get_session(t.id).await.is_ok() }).await);
+        assert_eq!(pc.state.engine.get_session(t.id).await.unwrap().home, Some(oxide_protocol::ChatHome::Server));
+    }
+
+    #[tokio::test]
+    async fn delete_propagates_both_ways() {
+        let (server, pc) = spawn_pair().await;
+        let a = mock_chat(&pc, "a").await;
+        let b = mock_chat(&server, "b").await;
+        assert!(eventually(3, || async {
+            server.state.engine.get_session(a.id).await.is_ok() && pc.state.engine.get_session(b.id).await.is_ok()
+        }).await);
+        pc.state.engine.delete_session(a.id).await.unwrap();
+        server.state.engine.delete_session(b.id).await.unwrap();
+        assert!(eventually(3, || async {
+            server.state.engine.get_session(a.id).await.is_err() && pc.state.engine.get_session(b.id).await.is_err()
+        }).await);
+    }
+
+    #[tokio::test]
+    async fn peer_reconnect_after_server_restart_converges() {
+        let (server, pc) = spawn_pair().await;
+        server.remote_task.abort();
+        server.state.peer.disconnect();
+        assert!(eventually(3, || async { peer_status(&pc).await["connected"] == false }).await);
+        let a = mock_chat(&pc, "offline 1").await;
+        let b = mock_chat(&pc, "offline 2").await;
+        let _again = serve_on(&server.remote_addr.to_string(),
+            build_router(AppState { auth: server.state.auth.for_remote(), ..server.state.clone() })).await;
+        assert!(eventually(15, || async {
+            server.state.engine.get_session(a.id).await.is_ok() && server.state.engine.get_session(b.id).await.is_ok()
+        }).await, "server never caught up");
+        let ids: Vec<Uuid> = server.state.engine.list_sessions().await.iter().map(|s| s.id).collect();
+        assert_eq!(ids.iter().filter(|id| **id == a.id).count(), 1);
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn peer_link_over_tls_with_pinned_fingerprint() {
+        let server = spawn_node(oxide_protocol::MachineRole::Server).await;
+        let pc = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        let remote_auth = server.state.auth.for_remote();
+        let tls_addr = server.state.remote
+            .serve_tls_for_test(&remote_auth, AppState { auth: remote_auth.clone(), ..server.state.clone() })
+            .await.expect("tls");
+        let fp = auth::sha256_hex(&std::fs::read(server.home.join("remote").join("cert.der")).expect("cert"));
+        let c = reqwest::Client::new();
+        let pair = |scope: &'static str| {
+            let c = c.clone();
+            let local = server.local.clone();
+            async move {
+                let offer: serde_json::Value = c.post(format!("{local}/api/devices/pair")).bearer_auth(TEST_TOKEN)
+                    .json(&serde_json::json!({ "scope": scope })).send().await.unwrap().json().await.unwrap();
+                offer["code"].as_str().expect("code").to_string()
+            }
+        };
+        let url = format!("https://{tls_addr}");
+        // A wrong pin is refused.
+        let bad = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": url, "code": pair("peer").await, "fingerprint": "00".repeat(32) }))
+            .send().await.unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        // A phone code is refused with a clear message.
+        let phone = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": url, "code": pair("chat").await, "fingerprint": fp }))
+            .send().await.unwrap();
+        assert_eq!(phone.status(), StatusCode::BAD_REQUEST);
+        assert!(phone.text().await.unwrap().contains("--scope peer"));
+        // The right pin links and syncs.
+        let ok = c.put(format!("{}/api/peer/link", pc.local)).bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({ "url": url, "code": pair("peer").await, "fingerprint": fp }))
+            .send().await.unwrap();
+        assert!(ok.status().is_success(), "{}", ok.text().await.unwrap_or_default());
+        assert!(eventually(5, || async { peer_status(&pc).await["connected"] == true }).await);
+        let s = mock_chat(&pc, "over tls").await;
+        assert!(eventually(3, || async { server.state.engine.get_session(s.id).await.is_ok() }).await);
+    }
+
+    async fn post(base: &str, path: &str, body: serde_json::Value) -> reqwest::Response {
+        reqwest::Client::new().post(format!("{base}{path}")).bearer_auth(TEST_TOKEN).json(&body).send().await.unwrap()
+    }
+
+    fn replies(s: &oxide_protocol::Session) -> usize {
+        s.timeline.iter().filter(|e| matches!(e, oxide_protocol::TimelineEntry::AssistantMessage { .. })).count()
+    }
+
+    /// Replies produced on `machine` (the `origin` stamp says where the turn ran).
+    fn replies_on(s: &oxide_protocol::Session, machine: oxide_protocol::ChatHome) -> usize {
+        s.timeline.iter().filter(|e| matches!(e, oxide_protocol::TimelineEntry::AssistantMessage { origin: Some(o), .. } if *o == machine)).count()
+    }
+
+    fn prompts_with(s: &oxide_protocol::Session, text: &str) -> usize {
+        s.timeline.iter().filter(|e| matches!(e, oxide_protocol::TimelineEntry::UserPrompt { text: t, .. } if t == text)).count()
+    }
+
+    async fn synced_pc_chat(server: &Node, pc: &Node, name: &str) -> Uuid {
+        let s = mock_chat(pc, name).await;
+        assert!(eventually(3, || async { server.state.engine.get_session(s.id).await.is_ok() }).await);
+        s.id
+    }
+
+    /// Cuts the link and keeps the PC out until `reopen` is called.
+    async fn take_server_offline(server: &Node, pc: &Node) {
+        server.remote_task.abort();
+        server.state.peer.disconnect();
+        assert!(eventually(3, || async { peer_status(pc).await["connected"] == false }).await);
+    }
+
+    async fn reopen(server: &Node) {
+        let _ = serve_on(&server.remote_addr.to_string(),
+            build_router(AppState { auth: server.state.auth.for_remote(), ..server.state.clone() })).await;
+    }
+
+    #[tokio::test]
+    async fn prompt_to_pc_chat_from_server_runs_on_pc_and_streams_back() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "pc chat").await;
+        let mut events = server.state.engine.subscribe();
+        let relayed = tokio::spawn(async move {
+            while let Ok(ev) = events.recv().await {
+                if matches!(ev, OxideEvent::ThinkingDelta { session_id, .. } | OxideEvent::TimelineAppended { session_id, .. } if session_id == id) {
+                    return true;
+                }
+            }
+            false
+        });
+        let r = post(&server.local, &format!("/api/sessions/{id}/prompt"), serde_json::json!({ "text": "hello pc", "attachments": [] })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["status"], "forwarded");
+        assert!(eventually(5, || async { replies_on(&pc.state.engine.get_session(id).await.unwrap(), oxide_protocol::ChatHome::Pc) == 1 }).await, "ran on the PC");
+        assert!(eventually(3, || async { replies(&server.state.engine.get_session(id).await.unwrap()) == 1 }).await, "synced back");
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(3), relayed).await.unwrap().unwrap(), "live events relayed");
+    }
+
+    #[tokio::test]
+    async fn forwarded_prompt_is_idempotent_by_client_msg_id() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "dedupe").await;
+        let msg = serde_json::json!({ "client_msg_id": "m-1", "session_id": id, "text": "once" });
+        post(&server.local, "/api/outbox", msg.clone()).await;
+        post(&server.local, "/api/outbox", msg).await;
+        assert!(eventually(5, || async { replies_on(&pc.state.engine.get_session(id).await.unwrap(), oxide_protocol::ChatHome::Pc) >= 1 }).await, "ran on the PC");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(prompts_with(&pc.state.engine.get_session(id).await.unwrap(), "once"), 1);
+    }
+
+    #[tokio::test]
+    async fn prompt_queued_while_pc_offline_runs_on_reconnect() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "queued").await;
+        take_server_offline(&server, &pc).await;
+        let r = post(&server.local, &format!("/api/sessions/{id}/prompt"), serde_json::json!({ "text": "later", "attachments": [] })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["status"], "queued");
+        let st = peer_status(&server).await;
+        assert_eq!(st["pc_online"], false);
+        assert_eq!(st["queued"][id.to_string()], 1);
+        reopen(&server).await;
+        assert!(eventually(15, || async { replies_on(&pc.state.engine.get_session(id).await.unwrap(), oxide_protocol::ChatHome::Pc) == 1 }).await, "queue drained");
+        assert!(eventually(3, || async { peer_status(&server).await["queued"].as_object().map(|m| m.is_empty()).unwrap_or(false) }).await);
+    }
+
+    #[tokio::test]
+    async fn queued_prompts_dropped_when_chat_deleted() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "doomed").await;
+        take_server_offline(&server, &pc).await;
+        post(&server.local, &format!("/api/sessions/{id}/prompt"), serde_json::json!({ "text": "never", "attachments": [] })).await;
+        assert_eq!(peer_status(&server).await["queued"][id.to_string()], 1);
+        server.state.engine.delete_session(id).await.unwrap();
+        assert!(peer_status(&server).await["queued"].as_object().unwrap().is_empty(), "badge clears at once");
+        reopen(&server).await;
+        assert!(eventually(15, || async { pc.state.engine.get_session(id).await.is_err() }).await, "deleted on the PC too");
+        assert!(peer_status(&server).await["queued"].as_object().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn continue_on_server_while_pc_offline_runs_on_server() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "move me").await;
+        take_server_offline(&server, &pc).await;
+        post(&server.local, &format!("/api/sessions/{id}/prompt"), serde_json::json!({ "text": "waiting", "attachments": [] })).await;
+        let server_chat = mock_chat(&server, "stays").await;
+        let to_pc = post(&server.local, &format!("/api/sessions/{}/home", server_chat.id), serde_json::json!({ "to": "pc" })).await;
+        assert_eq!(to_pc.status(), StatusCode::CONFLICT, "cannot hand a chat to an offline PC");
+        let r = post(&server.local, &format!("/api/sessions/{id}/home"), serde_json::json!({ "to": "server" })).await;
+        assert!(r.status().is_success());
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["home"], "server");
+        assert!(eventually(5, || async { replies_on(&server.state.engine.get_session(id).await.unwrap(), oxide_protocol::ChatHome::Server) == 1 }).await, "queued prompt ran on the server");
+        assert!(peer_status(&server).await["queued"].as_object().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gate_on_pc_chat_resolved_from_server() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "gated").await;
+        let rx = pc.state.engine
+            .request_approval(id, oxide_protocol::GateKind::ShellCommand, "run ls".into(), "ls".into())
+            .await.expect("gate");
+        let gate_id = pc.state.engine.get_session(id).await.unwrap().timeline.iter().find_map(|e| match e {
+            oxide_protocol::TimelineEntry::Gate { request } => Some(request.gate_id),
+            _ => None,
+        }).expect("gate entry");
+        let r = post(&server.local, &format!("/api/gates/{gate_id}/resolve"), serde_json::json!({ "decision": "approve_once" })).await;
+        assert!(r.status().is_success(), "{}", r.status());
+        let decision = tokio::time::timeout(std::time::Duration::from_secs(3), rx).await.expect("in time").expect("decided");
+        assert_eq!(decision, oxide_protocol::ApprovalDecision::ApproveOnce);
+    }
+
+    #[tokio::test]
+    async fn stop_and_halt_are_forwarded() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "stop me").await;
+        let before = pc.state.engine.get_session(id).await.unwrap().updated_at;
+        let mut pc_events = pc.state.engine.subscribe();
+        post(&server.local, &format!("/api/sessions/{id}/stop"), serde_json::json!({})).await;
+        assert!(eventually(3, || async { pc.state.engine.get_session(id).await.unwrap().updated_at > before }).await, "stop reached the PC");
+        post(&server.local, "/api/pc-control/halt", serde_json::json!({})).await;
+        let halted = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Ok(ev) = pc_events.recv().await {
+                if matches!(ev, OxideEvent::PcControlHalted { .. }) {
+                    return true;
+                }
+            }
+            false
+        }).await.unwrap_or(false);
+        assert!(halted, "HALT reached the PC");
+    }
+
+    #[tokio::test]
+    async fn stop_and_halt_say_when_the_pc_is_out_of_reach() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "unreachable").await;
+        take_server_offline(&server, &pc).await;
+        let r = post(&server.local, &format!("/api/sessions/{id}/stop"), serde_json::json!({})).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"], "PC is offline; the chat keeps running there");
+        let r = post(&server.local, "/api/pc-control/halt", serde_json::json!({})).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["pc_reached"], false);
+    }
+
+    #[tokio::test]
+    async fn server_chat_prompt_from_pc_runs_on_server() {
+        let (server, pc) = spawn_pair().await;
+        let s = mock_chat(&server, "server chat").await;
+        assert!(eventually(3, || async { pc.state.engine.get_session(s.id).await.is_ok() }).await);
+        let r = post(&pc.local, &format!("/api/sessions/{}/prompt", s.id), serde_json::json!({ "text": "hi server", "attachments": [] })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert!(eventually(5, || async { replies_on(&server.state.engine.get_session(s.id).await.unwrap(), oxide_protocol::ChatHome::Server) == 1 }).await);
+        assert!(eventually(3, || async { replies(&pc.state.engine.get_session(s.id).await.unwrap()) == 1 }).await);
+    }
+
+    #[tokio::test]
+    async fn new_chat_in_home_folder_on_the_server() {
+        let (server, _pc) = spawn_pair().await;
+        let r = post(&server.local, "/api/sessions", serde_json::json!({
+            "name": "server home", "repo_path": "", "driver": "mock", "model": null, "autonomy": null,
+            "isolate_worktree": false, "run_on": "server"
+        })).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let s: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(s["repo_path"], server.state.engine.work_root().display().to_string(), "the server's chats live in its work folder");
+    }
+
+    #[tokio::test]
+    async fn chat_the_pc_asks_the_server_for_gets_a_server_folder_and_no_full_auto() {
+        let (server, pc) = spawn_pair().await;
+        let r = post(&pc.local, "/api/sessions", serde_json::json!({
+            "name": "from pc", "repo_path": "", "driver": "mock", "model": null, "autonomy": "full_auto",
+            "isolate_worktree": false, "run_on": "server"
+        })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert!(eventually(5, || async {
+            server.state.engine.list_sessions().await.iter().any(|s| s.name == "from pc")
+        }).await);
+        let s = server.state.engine.list_sessions().await.into_iter().find(|s| s.name == "from pc").unwrap();
+        assert_eq!(s.repo_path, server.state.engine.work_root().display().to_string());
+        assert_eq!(s.autonomy, oxide_protocol::AutonomyMode::AutoEdit, "the other machine can't start a full-auto chat");
+    }
+
+    #[tokio::test]
+    async fn chat_the_pc_asks_for_outside_the_server_work_folder_is_refused() {
+        let (server, pc) = spawn_pair().await;
+        let r = post(&pc.local, "/api/sessions", serde_json::json!({
+            "name": "escape", "repo_path": "/etc", "driver": "mock", "model": null, "autonomy": null,
+            "isolate_worktree": false, "run_on": "server"
+        })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!server.state.engine.list_sessions().await.iter().any(|s| s.name == "escape"));
+    }
+
+    #[tokio::test]
+    async fn new_chat_on_pc_from_the_phone() {
+        let (server, pc) = spawn_pair().await;
+        let r = post(&server.local, "/api/sessions", serde_json::json!({
+            "name": "from phone", "repo_path": "", "driver": "mock", "model": null, "autonomy": null,
+            "isolate_worktree": false, "run_on": "pc"
+        })).await;
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert!(eventually(5, || async {
+            pc.state.engine.list_sessions().await.iter().any(|s| s.name == "from phone" && s.home == Some(oxide_protocol::ChatHome::Pc))
+        }).await);
+        assert!(eventually(3, || async { server.state.engine.list_sessions().await.iter().any(|s| s.name == "from phone") }).await);
+    }
+
+    #[tokio::test]
+    async fn history_rewrites_of_a_pc_chat_are_refused_on_the_server() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "rewrites").await;
+        let calls = [
+            (format!("/api/sessions/{id}/retry"), serde_json::json!({ "turn": 1 })),
+            (format!("/api/sessions/{id}/compact"), serde_json::json!({})),
+            (format!("/api/sessions/{id}/rewind/cp1"), serde_json::json!({})),
+            (format!("/api/sessions/{id}/race"), serde_json::json!({ "text": "x", "drivers": ["mock"] })),
+            (format!("/api/sessions/{id}/plan-run"), serde_json::json!({ "goal": "x", "worker_driver": "mock" })),
+        ];
+        for (path, body) in calls {
+            let r = post(&server.local, &path, body).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{path}");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["error"], "This chat runs on the PC; continue it here first", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_access_is_retried_until_it_starts() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let started = until_ok(
+            move || {
+                let c = c.clone();
+                async move { c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 }
+            },
+            std::iter::repeat(std::time::Duration::from_millis(1)).take(5),
+        ).await;
+        assert!(started);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3, "stops once it works");
+        let never = until_ok(|| async { false }, std::iter::repeat(std::time::Duration::from_millis(1)).take(2)).await;
+        assert!(!never, "gives up after the last delay");
+    }
+
+    // ===== Review fixes: link robustness =====
+
+    #[tokio::test]
+    async fn chat_between_16_and_32_mib_syncs_without_dropping_the_link() {
+        let (server, pc) = spawn_pair().await;
+        let mut s = mock_chat(&pc, "huge import").await;
+        let big = "x".repeat(20 * 1024 * 1024);
+        s.timeline.push(oxide_protocol::TimelineEntry::UserPrompt {
+            id: Uuid::new_v4(), turn: 1, text: big, attachments: vec![], created_at: chrono::Utc::now(), origin: None,
+        });
+        s.updated_at = chrono::Utc::now();
+        pc.state.engine.apply_synced(s.clone()).await.expect("store big chat");
+        assert!(eventually(20, || async {
+            server.state.engine.get_session(s.id).await.is_ok_and(|x| !x.timeline.is_empty())
+        }).await, "20 MB chat reached the server");
+        assert_eq!(peer_status(&pc).await["connected"], true);
+    }
+
+    #[tokio::test]
+    async fn pc_drops_a_silent_link_and_reconnects() {
+        // A "server" that completes the WebSocket handshake and then never answers (a
+        // half-open connection: the VPS rebooted without closing it).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+                    held.push(ws); // never read, never answer pings
+                }
+            }
+        });
+        let pc = spawn_node(oxide_protocol::MachineRole::Pc).await;
+        pc.state.peer.set_heartbeat(std::time::Duration::from_millis(100), std::time::Duration::from_millis(500));
+        pc.state.engine.kv_set("peer_link", &serde_json::json!({ "url": format!("http://{addr}") })).unwrap();
+        pc.state.engine.secret_set("peer_token", "test-peer-token").unwrap();
+        peer::spawn_client(pc.state.clone());
+        assert!(eventually(6, || async { accepted.load(std::sync::atomic::Ordering::SeqCst) >= 2 }).await, "reconnected after silence");
+        pc.state.peer.disconnect();
+        pc.state.engine.secret_delete("peer_token");
+    }
+
+    #[tokio::test]
+    async fn prompt_lost_on_a_dead_link_is_sent_again_after_reconnect() {
+        let (server, pc) = spawn_pair().await;
+        let id = synced_pc_chat(&server, &pc, "lost in transit").await;
+        server.state.peer.drop_runs_for_test(true); // the frame goes into a dead socket
+        let r = post(&server.local, &format!("/api/sessions/{id}/prompt"), serde_json::json!({ "text": "again", "attachments": [] })).await;
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["status"], "forwarded");
+        server.state.peer.drop_runs_for_test(false);
+        server.state.peer.disconnect(); // the link is noticed dead
+        assert!(eventually(10, || async { replies_on(&pc.state.engine.get_session(id).await.unwrap(), oxide_protocol::ChatHome::Pc) == 1 }).await, "re-sent after reconnect");
+        assert!(eventually(3, || async { server.state.engine.kv_get("peer_queue").and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0) == 0 }).await, "acknowledged and cleared");
+    }
+
+    #[tokio::test]
+    async fn oversized_session_is_skipped_not_fatal() {
+        let (server, pc) = spawn_pair().await;
+        pc.state.peer.set_max_session_bytes(4_000);
+        let big = mock_chat(&pc, &"x".repeat(5_000)).await;
+        let small = mock_chat(&pc, "small").await;
+        assert!(eventually(3, || async { server.state.engine.get_session(small.id).await.is_ok() }).await);
+        assert!(server.state.engine.get_session(big.id).await.is_err());
+        assert_eq!(peer_status(&pc).await["connected"], true);
     }
 
     async fn spawn_test_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -1463,6 +2287,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
+            peer: Arc::new(peer::PeerHub::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1550,6 +2375,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1684,6 +2510,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::clone(&hub),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let serve = |app: Router| async move {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1786,6 +2613,7 @@ mod tests {
             ui_dir: PathBuf::from("ui"),
             terms: Arc::default(),
             remote: Arc::clone(&hub),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let serve = |app: Router| async move {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1879,6 +2707,7 @@ mod tests {
             ui_dir,
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
+            peer: Arc::new(peer::PeerHub::default()),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");

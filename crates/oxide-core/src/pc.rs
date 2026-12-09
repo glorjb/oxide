@@ -12,6 +12,10 @@
 //! Coordinates the agent sees and sends are screenshot pixels (the primary monitor, scaled
 //! down to at most [`SHOT_MAX_W`] wide); they are mapped back to real screen positions here.
 
+// The headless server build keeps the shared types and checks but none of the backends.
+#![cfg_attr(not(feature = "desktop"), allow(dead_code, unused_imports))]
+
+#[cfg(feature = "desktop")]
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use oxide_protocol::OxideEvent;
 use serde::Serialize;
@@ -37,6 +41,12 @@ pub enum PcError {
     WindowLocked(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// What every screen/input call answers in the headless server build.
+#[cfg(not(feature = "desktop"))]
+fn unavailable() -> PcError {
+    PcError::Other("PC control is not available on the server".into())
 }
 
 fn other(e: impl std::fmt::Display) -> PcError {
@@ -168,6 +178,10 @@ impl PcControl {
     }
 
     /// Watches the real cursor while armed; the top-left corner disarms immediately.
+    #[cfg(not(feature = "desktop"))]
+    fn spawn_failsafe_watcher(&self) {}
+
+    #[cfg(feature = "desktop")]
     fn spawn_failsafe_watcher(&self) {
         let armed = Arc::clone(&self.armed);
         let events = self.events.clone();
@@ -224,6 +238,7 @@ impl PcControl {
         tokio::task::spawn_blocking(list_windows).await.map_err(other)?
     }
 
+    #[cfg(feature = "desktop")]
     pub async fn click(&self, x: f64, y: f64, button: &str, double: bool) -> Result<String, PcError> {
         let btn = match button {
             "" | "left" => Button::Left,
@@ -245,6 +260,7 @@ impl PcControl {
         .await
     }
 
+    #[cfg(feature = "desktop")]
     pub async fn move_to(&self, x: f64, y: f64) -> Result<String, PcError> {
         self.with_input(Some((x, y)), move |enigo, g| {
             let (sx, sy) = g.to_screen(x, y);
@@ -254,6 +270,7 @@ impl PcControl {
         .await
     }
 
+    #[cfg(feature = "desktop")]
     pub async fn type_text(&self, text: &str) -> Result<String, PcError> {
         if text.chars().count() > MAX_TYPE_CHARS {
             return Err(PcError::Other(format!("text too long (max {MAX_TYPE_CHARS} characters)")));
@@ -267,6 +284,7 @@ impl PcControl {
     }
 
     /// A key or combo such as `enter`, `ctrl+s`, `alt+tab`, `ctrl+shift+t`.
+    #[cfg(feature = "desktop")]
     pub async fn key(&self, combo: &str) -> Result<String, PcError> {
         let keys = parse_combo(combo)?;
         let combo = combo.to_string();
@@ -287,6 +305,7 @@ impl PcControl {
     }
 
     /// Scrolls at the cursor (or at x, y if given). Positive `dy` scrolls down, in notches.
+    #[cfg(feature = "desktop")]
     pub async fn scroll(&self, dy: i32, at: Option<(f64, f64)>) -> Result<String, PcError> {
         let dy = dy.clamp(-50, 50);
         self.with_input(at, move |enigo, g| {
@@ -300,12 +319,43 @@ impl PcControl {
         .await
     }
 
+    #[cfg(not(feature = "desktop"))]
+    pub async fn click(&self, _x: f64, _y: f64, _button: &str, _double: bool) -> Result<String, PcError> {
+        self.check_armed()?;
+        Err(unavailable())
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    pub async fn move_to(&self, _x: f64, _y: f64) -> Result<String, PcError> {
+        self.check_armed()?;
+        Err(unavailable())
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    pub async fn type_text(&self, _text: &str) -> Result<String, PcError> {
+        self.check_armed()?;
+        Err(unavailable())
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    pub async fn key(&self, _combo: &str) -> Result<String, PcError> {
+        self.check_armed()?;
+        Err(unavailable())
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    pub async fn scroll(&self, _dy: i32, _at: Option<(f64, f64)>) -> Result<String, PcError> {
+        self.check_armed()?;
+        Err(unavailable())
+    }
+
     fn check_armed(&self) -> Result<(), PcError> {
         if self.is_armed() { Ok(()) } else { Err(PcError::NotArmed) }
     }
 
     /// Runs one input action on a blocking thread, with the armed, window-lock, and failsafe
     /// checks immediately before it.
+    #[cfg(feature = "desktop")]
     async fn with_input<F>(&self, point: Option<(f64, f64)>, f: F) -> Result<String, PcError>
     where
         F: FnOnce(&mut Enigo, Geometry) -> Result<String, PcError> + Send + 'static,
@@ -348,6 +398,7 @@ impl PcControl {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn primary_monitor() -> Result<xcap::Monitor, PcError> {
     let monitors = xcap::Monitor::all().map_err(other)?;
     let mut fallback = None;
@@ -360,6 +411,22 @@ fn primary_monitor() -> Result<xcap::Monitor, PcError> {
     fallback.ok_or_else(|| PcError::Other("no monitor found".into()))
 }
 
+#[cfg(not(feature = "desktop"))]
+fn primary_geometry() -> Result<Geometry, PcError> {
+    Err(unavailable())
+}
+
+#[cfg(not(feature = "desktop"))]
+fn capture_primary() -> Result<Shot, PcError> {
+    Err(unavailable())
+}
+
+#[cfg(not(feature = "desktop"))]
+fn list_windows() -> Result<Vec<WindowInfo>, PcError> {
+    Err(unavailable())
+}
+
+#[cfg(feature = "desktop")]
 fn primary_geometry() -> Result<Geometry, PcError> {
     let m = primary_monitor()?;
     Ok(Geometry::of(
@@ -370,6 +437,7 @@ fn primary_geometry() -> Result<Geometry, PcError> {
     ))
 }
 
+#[cfg(feature = "desktop")]
 fn capture_primary() -> Result<Shot, PcError> {
     use base64::Engine as _;
     let m = primary_monitor()?;
@@ -394,6 +462,7 @@ fn capture_primary() -> Result<Shot, PcError> {
     })
 }
 
+#[cfg(feature = "desktop")]
 fn list_windows() -> Result<Vec<WindowInfo>, PcError> {
     let g = primary_geometry()?;
     let mut out = Vec::new();
@@ -426,6 +495,7 @@ fn list_windows() -> Result<Vec<WindowInfo>, PcError> {
 }
 
 /// `ctrl+shift+t` → [Control, Shift, Unicode('t')]. The last key is the one pressed.
+#[cfg(feature = "desktop")]
 fn parse_combo(combo: &str) -> Result<Vec<Key>, PcError> {
     let parts: Vec<&str> = combo.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
     if parts.is_empty() || parts.len() > 4 {
@@ -434,6 +504,7 @@ fn parse_combo(combo: &str) -> Result<Vec<Key>, PcError> {
     parts.iter().map(|p| key_named(p)).collect()
 }
 
+#[cfg(feature = "desktop")]
 fn key_named(name: &str) -> Result<Key, PcError> {
     let lower = name.to_ascii_lowercase();
     let k = match lower.as_str() {
@@ -540,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn key_combos_parse() {
         assert_eq!(parse_combo("ctrl+shift+T").unwrap(), vec![Key::Control, Key::Shift, Key::Unicode('t')]);
         assert_eq!(parse_combo("Enter").unwrap(), vec![Key::Return]);

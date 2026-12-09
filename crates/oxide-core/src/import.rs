@@ -185,6 +185,7 @@ pub fn to_session(chat: &ParsedChat) -> Session {
                     text: m.text.clone(),
                     attachments: Vec::new(),
                     created_at: m.at,
+                    origin: None,
                 }
             }
             MsgKind::Assistant => TimelineEntry::AssistantMessage {
@@ -197,6 +198,7 @@ pub fn to_session(chat: &ParsedChat) -> Session {
                 // the app name (see `ImportSource::entries`).
                 driver: None,
                 model: chat.model.clone(),
+                origin: None,
             },
             MsgKind::Tool { name } => TimelineEntry::ToolCall {
                 id: Uuid::new_v4(),
@@ -240,6 +242,9 @@ pub fn to_session(chat: &ParsedChat) -> Session {
         usage: SessionUsage::default(),
         created_at: chat.created_at,
         updated_at: chat.updated_at,
+        home: None,
+        history_epoch: None,
+        parked_location: None,
     }
 }
 

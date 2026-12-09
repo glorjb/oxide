@@ -1,7 +1,7 @@
 use chrono::Utc;
 use oxide_protocol::{
     ApprovalDecision, ApprovalRequest, AutonomyMode, CreateSessionRequest, DetectedPort,
-    DriverKind, ExtensionsCatalog, GateKind, McpServerConfig, MemoryEntry, OxideEvent,
+    ChatHome, ChatLocation, DriverKind, ExtensionsCatalog, GateKind, HistoryEpoch, MachineRole, McpServerConfig, MemoryEntry, OxideEvent,
     ImportCandidate, ImportKey, ImportReport, ImportRequest, PlanRunRequest, PlanRunResponse,
     ProviderSettings, QuotaSnapshot, RaceCandidateResult, RaceRequest, RaceResolveRequest,
     RaceResponse, ScheduledAgent, SearchHit, SendPromptRequest, Session, SessionStatus,
@@ -48,6 +48,8 @@ pub struct OxideEngine {
     browser: Arc<crate::browser::AgentBrowser>,
     /// Sessions that were Thinking/Running when the previous process crashed/exited.
     recovered_sessions: Vec<Uuid>,
+    /// PC (default) or the always-on server.
+    role: std::sync::RwLock<MachineRole>,
 }
 
 impl OxideEngine {
@@ -89,7 +91,222 @@ impl OxideEngine {
             pending_gates: RwLock::new(HashMap::new()),
             events_tx,
             recovered_sessions,
+            role: std::sync::RwLock::new(MachineRole::Pc),
         }))
+    }
+
+    pub fn role(&self) -> MachineRole {
+        *self.role.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_role(&self, role: MachineRole) {
+        *self.role.write().unwrap_or_else(|e| e.into_inner()) = role;
+    }
+
+    /// The `ChatHome` that means "this machine".
+    pub fn role_home(&self) -> ChatHome {
+        match self.role() {
+            MachineRole::Server => ChatHome::Server,
+            MachineRole::Pc => ChatHome::Pc,
+        }
+    }
+
+    /// Where a chat runs; chats from before sync run on the machine that has them.
+    pub fn home_of(&self, s: &Session) -> ChatHome {
+        s.home.unwrap_or_else(|| self.role_home())
+    }
+
+    /// True when this machine runs the chat's turns.
+    pub fn is_local_home(&self, s: &Session) -> bool {
+        self.home_of(s) == self.role_home()
+    }
+
+    /// Chat writes and deletions, for the sync link.
+    pub fn store_changes(&self) -> broadcast::Receiver<crate::storage::StoreChange> {
+        self.store.subscribe_changes()
+    }
+
+    pub fn tombstones(&self) -> OxideResult<Vec<(Uuid, chrono::DateTime<Utc>)>> {
+        self.store.tombstones()
+    }
+
+    /// Settings stored in the database (not secrets).
+    pub fn kv_get(&self, key: &str) -> Option<serde_json::Value> {
+        self.store.load_kv_json(key).ok().flatten()
+    }
+
+    pub fn kv_set(&self, key: &str, value: &serde_json::Value) -> OxideResult<()> {
+        self.store.save_kv_json(key, value)
+    }
+
+    pub fn kv_delete(&self, key: &str) {
+        let _ = self.store.save_kv_json(key, &serde_json::Value::Null);
+    }
+
+    /// A secret: the OS keychain when there is one, otherwise the database (as API keys do).
+    pub fn secret_get(&self, name: &str) -> Option<String> {
+        if let Some(v) = self.keychain().and_then(|kc| kc.get(name)) {
+            return Some(v);
+        }
+        self.kv_get(&format!("secret:{name}"))
+            .and_then(|v| v.as_str().map(String::from))
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn secret_set(&self, name: &str, value: &str) -> OxideResult<()> {
+        if self.keychain().is_some_and(|kc| kc.set(name, value)) {
+            self.kv_delete(&format!("secret:{name}"));
+            return Ok(());
+        }
+        self.kv_set(&format!("secret:{name}"), &serde_json::Value::String(value.into()))
+    }
+
+    pub fn secret_delete(&self, name: &str) {
+        if let Some(kc) = self.keychain() {
+            kc.delete(name);
+        }
+        self.kv_delete(&format!("secret:{name}"));
+    }
+
+    /// Gives every chat from before sync an explicit home (this machine), without counting it
+    /// as an edit, so the other machine never mistakes it for one of its own.
+    pub async fn pin_homes(&self) {
+        let role_home = self.role_home();
+        let mut pinned = Vec::new();
+        {
+            let mut sessions = self.sessions.write().await;
+            for s in sessions.values_mut().filter(|s| s.home.is_none()) {
+                s.home = Some(role_home);
+                pinned.push(s.clone());
+            }
+        }
+        for s in pinned {
+            let _ = self.store.save_session(&s);
+        }
+    }
+
+    /// The server's root for chats that have no project: `<home>/work`.
+    pub fn work_root(&self) -> std::path::PathBuf {
+        self.oxide_home.parent().unwrap_or(&self.oxide_home).join("work")
+    }
+
+    /// An empty folder of its own for a chat on the server.
+    fn work_folder(&self, name: &str, id: Uuid) -> OxideResult<String> {
+        let dir = self.work_root().join(format!("{}-{}", sanitize_branch(name), &id.to_string()[..8]));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir.display().to_string())
+    }
+
+    /// Re-broadcasts an event that happened on the other machine (live replies of PC chats).
+    pub fn emit_external(&self, event: OxideEvent) {
+        self.emit(event);
+    }
+
+    /// Takes in the other machine's copy of a chat. Returns the stored result when it changed
+    /// anything; `None` when it was already known or the chat was deleted here later.
+    pub async fn apply_synced(&self, remote: Session) -> OxideResult<Option<Session>> {
+        if self
+            .store
+            .tombstones()?
+            .iter()
+            .any(|(id, at)| *id == remote.id && *at >= remote.updated_at)
+        {
+            return Ok(None);
+        }
+        let mut sessions = self.sessions.write().await;
+        let (session, created) = match sessions.get(&remote.id) {
+            Some(local) => {
+                let out = crate::sync::merge_sessions(local, &remote, self.is_local_home(local));
+                if !out.changed {
+                    return Ok(None);
+                }
+                let mut merged = out.session;
+                if out.foreign_entries && self.is_local_home(&merged) {
+                    // The CLI's own conversation is missing the other machine's turns.
+                    merged.cli_session_id = None;
+                }
+                (merged, false)
+            }
+            None => (remote, true),
+        };
+        let mut session = session;
+        if self.role() == MachineRole::Server && self.is_local_home(&session) && session.repo_path.trim().is_empty() {
+            // Handed over with no folder: the machine that runs a chat picks its folder.
+            session.repo_path = self.work_folder(&session.name, session.id)?;
+            session.updated_at = Utc::now();
+        }
+        sessions.insert(session.id, session.clone());
+        drop(sessions);
+        self.store.save_session(&session)?;
+        self.emit(if created {
+            OxideEvent::SessionCreated { session: session.clone() }
+        } else {
+            OxideEvent::SessionUpdated { session: session.clone() }
+        });
+        Ok(Some(session))
+    }
+
+    /// The other machine deleted a chat at `deleted_at`; a copy edited here later survives.
+    pub async fn apply_tombstone(&self, id: Uuid, deleted_at: chrono::DateTime<Utc>) -> OxideResult<()> {
+        let older = self
+            .sessions
+            .read()
+            .await
+            .get(&id)
+            .map(|s| s.updated_at <= deleted_at);
+        if older == Some(true) {
+            if let Some(token) = self.cancellations.write().await.remove(&id) {
+                token.cancel();
+            }
+            self.sessions.write().await.remove(&id);
+            self.store.delete_session_at(id, deleted_at)?;
+            self.emit(OxideEvent::SessionDeleted { session_id: id });
+        }
+        self.store.add_tombstone(id, deleted_at)
+    }
+
+    /// Moves where a chat runs. Each machine keeps its own folder for the chat; a chat that
+    /// never ran on the server gets an empty one in `<home>/work`. Clears the CLI session, so
+    /// the next turn starts fresh with the chat history as context.
+    pub async fn move_home(&self, id: Uuid, to: ChatHome) -> OxideResult<Session> {
+        let mut sessions = self.sessions.write().await;
+        let sess = sessions.get_mut(&id).ok_or(OxideError::SessionNotFound(id))?;
+        if sess.home.unwrap_or_else(|| self.role_home()) == to {
+            return Ok(sess.clone());
+        }
+        if matches!(sess.status, SessionStatus::Thinking | SessionStatus::Running) {
+            return Err(OxideError::InvalidInput("this chat is busy; stop it first".into()));
+        }
+        let current = ChatLocation {
+            repo_path: sess.repo_path.clone(),
+            worktree_path: sess.worktree_path.clone(),
+            branch: sess.branch.clone(),
+            cli_session_id: sess.cli_session_id.clone(),
+        };
+        let next = match sess.parked_location.take() {
+            Some(loc) => loc,
+            None if to == ChatHome::Server && self.role() == MachineRole::Server => ChatLocation {
+                repo_path: self.work_folder(&sess.name, id)?,
+                worktree_path: None,
+                branch: String::new(),
+                cli_session_id: None,
+            },
+            // The machine that runs the chat picks its folder: the server when it takes the chat
+            // in (`apply_synced`), the PC falls back to its home folder (see `send_prompt`).
+            None => ChatLocation { repo_path: String::new(), worktree_path: None, branch: String::new(), cli_session_id: None },
+        };
+        sess.repo_path = next.repo_path;
+        sess.worktree_path = next.worktree_path;
+        sess.branch = next.branch;
+        sess.cli_session_id = None;
+        sess.parked_location = Some(current);
+        sess.home = Some(to);
+        sess.updated_at = Utc::now();
+        let updated = sess.clone();
+        drop(sessions);
+        self.store.save_session(&updated)?;
+        self.emit(OxideEvent::SessionUpdated { session: updated.clone() });
+        Ok(updated)
     }
 
     /// Returns IDs of sessions that were running when OXIDE last exited unexpectedly.
@@ -345,6 +562,7 @@ impl OxideEngine {
             .await;
         }
         self.store.delete_session(id)?;
+        self.emit(OxideEvent::SessionDeleted { session_id: id });
         Ok(())
     }
 
@@ -371,6 +589,8 @@ impl OxideEngine {
             .get_mut(&id)
             .ok_or(OxideError::SessionNotFound(id))?;
         sess.pinned = !sess.pinned;
+        // Edits count as edits for chat sync (the newer one wins on the other machine).
+        sess.updated_at = Utc::now();
         let updated = sess.clone();
         drop(sessions);
 
@@ -389,6 +609,7 @@ impl OxideEngine {
             .get_mut(&id)
             .ok_or(OxideError::SessionNotFound(id))?;
         sess.group = group;
+        sess.updated_at = Utc::now();
         let updated = sess.clone();
         drop(sessions);
         self.store.save_session(&updated)?;
@@ -475,11 +696,17 @@ impl OxideEngine {
                 Some((id, _)) => {
                     let mut sessions = self.sessions.write().await;
                     let Some(sess) = sessions.get_mut(id) else { continue };
+                    if sess.home.is_some_and(|h| h != self.role_home()) {
+                        // Re-reading rewrites history, which only the machine running the chat does.
+                        report.unchanged += 1;
+                        continue;
+                    }
                     let fresh = crate::import::to_session(&chat);
                     let kept_from = sess.source.as_ref().map_or(0, |s| s.entries);
                     let mut timeline = fresh.timeline;
                     timeline.extend(sess.timeline.iter().skip(kept_from).cloned());
                     sess.timeline = timeline;
+                    sess.history_epoch = Some(new_epoch());
                     sess.source = fresh.source;
                     sess.updated_at = sess.updated_at.max(fresh.updated_at);
                     let updated = sess.clone();
@@ -574,6 +801,7 @@ impl OxideEngine {
                 _ => (String::new(), Vec::new()),
             };
             sess.timeline.truncate(pos);
+            sess.history_epoch = Some(new_epoch());
             // The CLI's own conversation still contains the dropped turns.
             sess.cli_session_id = None;
             sess.updated_at = Utc::now();
@@ -663,6 +891,9 @@ impl OxideEngine {
             usage: SessionUsage::default(),
             created_at: now,
             updated_at: now,
+            home: None,
+            history_epoch: None,
+            parked_location: None,
         };
 
         self.store.save_session(&session)?;
@@ -826,6 +1057,7 @@ impl OxideEngine {
             .ok_or_else(|| OxideError::CheckpointNotFound(checkpoint_id.to_string()))?;
 
         sess.timeline.truncate(pos + 1);
+        sess.history_epoch = Some(new_epoch());
         sess.status = SessionStatus::ReadyToReview;
         sess.thinking_text = None;
         sess.updated_at = Utc::now();
@@ -897,6 +1129,7 @@ impl OxideEngine {
                 text: req.text.clone(),
                 attachments: req.attachments.clone(),
                 created_at: Utc::now(),
+                origin: Some(self.role_home()),
             };
             sess.timeline.push(user_entry.clone());
             sess.status = SessionStatus::Thinking;
@@ -956,7 +1189,7 @@ impl OxideEngine {
 
             (
                 next_turn,
-                sess.worktree_path.clone().unwrap_or_else(|| sess.repo_path.clone()),
+                effective_workdir(&sess.worktree_path.clone().unwrap_or_else(|| sess.repo_path.clone())),
                 sess.driver.clone(),
                 sess.model.clone(),
                 prior_history,
@@ -988,6 +1221,9 @@ impl OxideEngine {
             Some(note) => format!("{note}\n\n{memory_context}"),
             None => memory_context,
         };
+
+        // The chat's assistant (if any) travels as system rules to every driver.
+        let assistant_rules = self.assistant_rules(session_id);
 
         // Inject attached file contents so every driver (CLI, Groq, Local) can read attached files
         let mut full_prompt = req.text.clone();
@@ -1147,7 +1383,7 @@ impl OxideEngine {
                         model: effective_model_label.clone(),
                         repo_path: repo_path.clone(),
                         memory_context: memory_context.clone(),
-                        system_rules: None,
+                        system_rules: assistant_rules.clone(),
                         cli_session_id: if idx == 0 && driver_kind != DriverKind::Auto {
                             cli_session_id.clone()
                         } else {
@@ -1247,6 +1483,7 @@ impl OxideEngine {
                     created_at: Utc::now(),
                     driver: Some(used_driver.clone()),
                     model: Some(effective_model_label.clone()),
+                    origin: Some(self.role_home()),
                 };
                 sess.timeline.push(reply_entry.clone());
                 sess.thinking_text = None;
@@ -1449,7 +1686,9 @@ impl OxideEngine {
             created_at: Utc::now(),
             driver: None,
             model: Some("oxide-compact".into()),
+            origin: None,
         }];
+        sess.history_epoch = Some(new_epoch());
         sess.status = SessionStatus::Idle;
         sess.thinking_text = None;
         sess.updated_at = Utc::now();
@@ -1738,6 +1977,60 @@ impl OxideEngine {
         load_extensions(&self.oxide_home)
     }
 
+    /* ---------- Assistants (links live on this machine only, never on the synced Session) ---------- */
+
+    pub fn list_assistants(&self) -> Vec<oxide_protocol::ExternalAgentProfile> {
+        crate::assistants::list_assistants(&self.oxide_home)
+    }
+
+    pub fn save_assistant(
+        &self,
+        a: &oxide_protocol::ExternalAgentProfile,
+    ) -> OxideResult<oxide_protocol::ExternalAgentProfile> {
+        crate::assistants::save_assistant(&self.oxide_home, a)
+    }
+
+    pub fn delete_assistant(&self, id: &str) -> OxideResult<()> {
+        crate::assistants::delete_assistant(&self.oxide_home, id)
+    }
+
+    /// Chat id -> assistant id, for chats started from an assistant.
+    pub fn chat_assistant_links(&self) -> std::collections::HashMap<String, String> {
+        self.store
+            .load_kv_json("chat_assistants")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_chat_assistant(&self, session_id: Uuid, assistant_id: Option<&str>) -> OxideResult<()> {
+        let mut links = self.chat_assistant_links();
+        match assistant_id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if crate::assistants::find_assistant(&self.oxide_home, id).is_none() {
+                    return Err(OxideError::InvalidInput(format!("unknown assistant: {id}")));
+                }
+                links.insert(session_id.to_string(), id.to_string());
+            }
+            None => {
+                links.remove(&session_id.to_string());
+            }
+        }
+        self.store.save_kv_json("chat_assistants", &serde_json::to_value(&links)?)
+    }
+
+    pub fn assistant_for(&self, session_id: Uuid) -> Option<oxide_protocol::ExternalAgentProfile> {
+        let id = self.chat_assistant_links().remove(&session_id.to_string())?;
+        crate::assistants::find_assistant(&self.oxide_home, &id)
+    }
+
+    fn assistant_rules(&self, session_id: Uuid) -> Option<String> {
+        self.assistant_for(session_id)
+            .map(|a| a.system_prompt)
+            .filter(|p| !p.trim().is_empty())
+    }
+
     /// Global emergency kill-switch for PC Control skill.
     pub async fn halt_pc_control(&self, reason: impl Into<String>) {
         self.pc.halt(reason);
@@ -1833,6 +2126,7 @@ impl OxideEngine {
             let history_clone = history.clone();
             let repo_clone = repo_path.clone();
             let mem_clone = memory_context.clone();
+            let rules_clone = self.assistant_rules(session_id);
             let browser = self.browser();
             let pc = self.pc();
             let mcp = self.mcp_access(session_id);
@@ -1848,7 +2142,7 @@ impl OxideEngine {
                             model: effective_model.clone(),
                             repo_path: repo_clone,
                             memory_context: mem_clone,
-                            system_rules: None,
+                            system_rules: rules_clone,
                             cli_session_id: None,
                             autonomy,
                             gate_checker: None,
@@ -2062,6 +2356,7 @@ impl OxideEngine {
             text: req.prompt.clone(),
             attachments: vec![],
             created_at: Utc::now(),
+            origin: None,
         });
         sess.timeline.push(TimelineEntry::ToolCall {
             id: Uuid::new_v4(),
@@ -2084,6 +2379,7 @@ impl OxideEngine {
             created_at: Utc::now(),
             driver: Some(final_driver.clone()),
             model: Some(final_model.clone()),
+            origin: None,
         });
 
         sess.driver = final_driver;
@@ -2379,6 +2675,7 @@ impl OxideEngine {
             text: format!("[PLAN] {goal}"),
             attachments: vec![],
             created_at: Utc::now(),
+            origin: None,
         });
         sess.timeline.push(TimelineEntry::ToolCall {
             id: Uuid::new_v4(),
@@ -2402,6 +2699,7 @@ impl OxideEngine {
             created_at: Utc::now(),
             driver: Some(planner_driver),
             model: Some(planner_model),
+            origin: None,
         });
         for step in &mut sess.tasks {
             step.status = TaskStatus::Done;
@@ -2647,6 +2945,22 @@ fn default_model_for(kind: &DriverKind) -> String {
     }
 }
 
+/// The folder a turn runs in. A chat that has no folder on this machine yet (it only ever ran
+/// on the other one) runs in the user's home folder.
+fn effective_workdir(path: &str) -> String {
+    if !path.trim().is_empty() && std::path::Path::new(path).is_dir() {
+        return path.to_string();
+    }
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".into())
+}
+
+/// A fresh marker for "this chat's history was rewritten just now".
+fn new_epoch() -> HistoryEpoch {
+    HistoryEpoch { id: Uuid::new_v4(), at: Utc::now() }
+}
+
 fn sanitize_branch(name: &str) -> String {
     let cleaned: String = name
         .to_lowercase()
@@ -2664,6 +2978,224 @@ fn sanitize_branch(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn role_defaults_to_pc_and_can_be_set() {
+        let engine = OxideEngine::new(OxideStore::open_in_memory().expect("store"), None).expect("engine");
+        assert_eq!(engine.role(), MachineRole::Pc);
+        engine.set_role(MachineRole::Server);
+        assert_eq!(engine.role(), MachineRole::Server);
+    }
+
+    #[test]
+    fn workdir_falls_back_to_home_when_chat_has_no_folder_here() {
+        let tmp = std::env::temp_dir();
+        assert_eq!(effective_workdir(&tmp.display().to_string()), tmp.display().to_string());
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).expect("home");
+        assert_eq!(effective_workdir(""), home);
+        assert_eq!(effective_workdir("Z:/no/such/folder-oxide"), home);
+    }
+
+    #[tokio::test]
+    async fn secrets_and_settings_round_trip_without_keychain() {
+        let (engine, _) = sync_engine(MachineRole::Pc);
+        assert_eq!(engine.secret_get("peer_token"), None);
+        engine.secret_set("peer_token", "oxd_abc").expect("set");
+        assert_eq!(engine.secret_get("peer_token").as_deref(), Some("oxd_abc"));
+        engine.secret_delete("peer_token");
+        assert_eq!(engine.secret_get("peer_token"), None);
+        engine.kv_set("peer_link", &serde_json::json!({ "url": "x" })).expect("kv");
+        assert_eq!(engine.kv_get("peer_link").map(|v| v["url"].clone()), Some(serde_json::json!("x")));
+    }
+
+    #[tokio::test]
+    async fn pin_homes_marks_legacy_chats_without_touching_updated_at() {
+        let (engine, root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&engine, &root).await;
+        engine.sessions.write().await.get_mut(&s.id).expect("chat").home = None;
+        let before = engine.get_session(s.id).await.expect("chat").updated_at;
+        engine.pin_homes().await;
+        let after = engine.get_session(s.id).await.expect("chat");
+        assert_eq!(after.home, Some(ChatHome::Pc));
+        assert_eq!(after.updated_at, before);
+    }
+
+    /// An engine whose OXIDE home is a fresh temp folder (never the real `~/.oxide`).
+    fn sync_engine(role: MachineRole) -> (Arc<OxideEngine>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("oxide-sync-{}", Uuid::new_v4()));
+        let home = root.join(".oxide");
+        std::fs::create_dir_all(&home).expect("home");
+        let engine = OxideEngine::new(OxideStore::open_in_memory().expect("store"), Some(home)).expect("engine");
+        engine.set_role(role);
+        (engine, root)
+    }
+
+    async fn mock_chat(engine: &Arc<OxideEngine>, repo: &std::path::Path) -> Session {
+        engine
+            .create_session(CreateSessionRequest {
+                name: Some("sync chat".into()),
+                repo_path: repo.display().to_string(),
+                driver: DriverKind::Mock,
+                model: None,
+                autonomy: Some(AutonomyMode::Ask),
+                isolate_worktree: Some(false),
+            })
+            .await
+            .expect("create")
+    }
+
+    #[tokio::test]
+    async fn store_change_feed_reports_saves_and_deletes() {
+        let (engine, root) = sync_engine(MachineRole::Pc);
+        let mut changes = engine.store_changes();
+        let s = mock_chat(&engine, &root).await;
+        assert!(matches!(changes.recv().await, Ok(crate::storage::StoreChange::Saved(id)) if id == s.id));
+        engine.delete_session(s.id).await.expect("delete");
+        loop {
+            match changes.recv().await.expect("change") {
+                crate::storage::StoreChange::Deleted(id) => {
+                    assert_eq!(id, s.id);
+                    break;
+                }
+                crate::storage::StoreChange::Saved(_) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_records_tombstone_and_blocks_older_resync() {
+        let (engine, root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&engine, &root).await;
+        engine.delete_session(s.id).await.expect("delete");
+        assert!(engine.tombstones().expect("tombstones").iter().any(|(id, _)| *id == s.id));
+        assert!(engine.apply_synced(s.clone()).await.expect("apply").is_none());
+        assert!(engine.get_session(s.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_tombstone_deletes_and_emits() {
+        let (engine, root) = sync_engine(MachineRole::Server);
+        let s = mock_chat(&engine, &root).await;
+        let mut events = engine.subscribe();
+        engine.sessions.write().await.get_mut(&s.id).expect("chat").updated_at = Utc::now() - chrono::Duration::hours(1);
+        let deleted_at = Utc::now() - chrono::Duration::minutes(30);
+        engine.apply_tombstone(s.id, deleted_at).await.expect("tombstone");
+        assert!(engine.get_session(s.id).await.is_err());
+        let recorded = engine.tombstones().expect("tombstones").into_iter().find(|(id, _)| *id == s.id).map(|(_, at)| at);
+        assert_eq!(recorded.map(|t| t.timestamp_millis()), Some(deleted_at.timestamp_millis()), "keeps the other machine's deletion time");
+        assert!(matches!(events.recv().await, Ok(OxideEvent::SessionDeleted { session_id }) if session_id == s.id));
+    }
+
+    #[tokio::test]
+    async fn apply_synced_merges_and_clears_cli_session_on_foreign_entries() {
+        let (engine, root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&engine, &root).await;
+        {
+            let mut map = engine.sessions.write().await;
+            map.get_mut(&s.id).expect("chat").cli_session_id = Some("cli-123".into());
+        }
+        let mut remote = engine.get_session(s.id).await.expect("chat");
+        remote.timeline.push(TimelineEntry::UserPrompt {
+            id: Uuid::new_v4(),
+            turn: 1,
+            text: "from the phone".into(),
+            attachments: vec![],
+            created_at: Utc::now(),
+            origin: Some(ChatHome::Server),
+        });
+        let merged = engine.apply_synced(remote).await.expect("apply").expect("changed");
+        assert_eq!(merged.timeline.len(), 1);
+        assert_eq!(merged.cli_session_id, None, "the CLI session missed the server's turn");
+        assert_eq!(engine.get_session(s.id).await.expect("chat").timeline.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_synced_inserts_unknown_chat() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let (server, _) = sync_engine(MachineRole::Server);
+        let s = mock_chat(&pc, &root).await;
+        let mut from_pc = s.clone();
+        from_pc.home = Some(ChatHome::Pc);
+        server.apply_synced(from_pc).await.expect("apply").expect("new");
+        let got = server.get_session(s.id).await.expect("synced");
+        assert_eq!(server.home_of(&got), ChatHome::Pc);
+        assert!(!server.is_local_home(&got));
+    }
+
+    #[tokio::test]
+    async fn move_home_swaps_locations_and_clears_cli_session() {
+        let (engine, root) = sync_engine(MachineRole::Server);
+        let s = mock_chat(&engine, &root).await;
+        let pc_repo = "C:\\code\\proj".to_string();
+        {
+            let mut map = engine.sessions.write().await;
+            let sess = map.get_mut(&s.id).expect("chat");
+            sess.home = Some(ChatHome::Pc);
+            sess.repo_path = pc_repo.clone();
+            sess.cli_session_id = Some("pc-cli".into());
+        }
+        let moved = engine.move_home(s.id, ChatHome::Server).await.expect("to server");
+        assert_eq!(moved.home, Some(ChatHome::Server));
+        assert!(moved.repo_path.starts_with(&root.join("work").display().to_string()), "{}", moved.repo_path);
+        assert!(std::path::Path::new(&moved.repo_path).is_dir());
+        assert_eq!(moved.cli_session_id, None);
+        assert_eq!(moved.parked_location.as_ref().map(|l| l.repo_path.clone()), Some(pc_repo.clone()));
+        let back = engine.move_home(s.id, ChatHome::Pc).await.expect("to pc");
+        assert_eq!(back.repo_path, pc_repo);
+        assert_eq!(back.home, Some(ChatHome::Pc));
+        assert_eq!(back.parked_location.as_ref().map(|l| l.repo_path.clone()), Some(moved.repo_path.clone()));
+    }
+
+    #[tokio::test]
+    async fn moving_a_chat_away_leaves_the_folder_to_the_receiving_machine() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&pc, &root).await;
+        let moved = pc.move_home(s.id, ChatHome::Server).await.expect("to server");
+        assert_eq!(moved.repo_path, "", "a PC path means nothing on the server");
+        assert!(!root.join("work").exists(), "the PC made no server folder");
+        assert_eq!(moved.parked_location.as_ref().map(|l| l.repo_path.clone()), Some(s.repo_path.clone()));
+    }
+
+    #[tokio::test]
+    async fn server_gives_a_chat_handed_to_it_a_work_folder() {
+        let (server, root) = sync_engine(MachineRole::Server);
+        let (pc, pc_root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&pc, &pc_root).await;
+        let moved = pc.move_home(s.id, ChatHome::Server).await.expect("to server");
+        let got = server.apply_synced(moved).await.expect("apply").expect("new");
+        assert!(got.repo_path.starts_with(&root.join("work").display().to_string()), "{}", got.repo_path);
+        assert!(std::path::Path::new(&got.repo_path).is_dir());
+    }
+
+    #[tokio::test]
+    async fn compact_and_retry_bump_history_epoch() {
+        let (engine, root) = sync_engine(MachineRole::Pc);
+        let s = mock_chat(&engine, &root).await;
+        engine.send_prompt(s.id, SendPromptRequest { text: "one".into(), attachments: vec![] }).await.expect("turn");
+        let before = engine.get_session(s.id).await.expect("chat").history_epoch;
+        let retried = engine.retry_turn(s.id, 1, Some("one again".into())).await.expect("retry");
+        assert!(retried.history_epoch.is_some() && retried.history_epoch != before);
+        let after_retry = retried.history_epoch.clone();
+        let compacted = engine.compact_session(s.id).await.expect("compact");
+        assert!(compacted.history_epoch.is_some() && compacted.history_epoch != after_retry);
+    }
+
+    #[tokio::test]
+    async fn send_prompt_sets_origin_by_role() {
+        let (engine, root) = sync_engine(MachineRole::Server);
+        let s = mock_chat(&engine, &root).await;
+        let done = engine.send_prompt(s.id, SendPromptRequest { text: "hi".into(), attachments: vec![] }).await.expect("turn");
+        let prompt_origin = done.timeline.iter().find_map(|e| match e {
+            TimelineEntry::UserPrompt { origin, .. } => Some(*origin),
+            _ => None,
+        });
+        assert_eq!(prompt_origin, Some(Some(ChatHome::Server)));
+        let reply_origin = done.timeline.iter().find_map(|e| match e {
+            TimelineEntry::AssistantMessage { origin, .. } => Some(*origin),
+            _ => None,
+        });
+        assert_eq!(reply_origin, Some(Some(ChatHome::Server)));
+    }
 
     #[tokio::test]
     async fn full_session_lifecycle_prompt_checkpoint_rewind_and_report() {
@@ -2811,6 +3343,7 @@ mod tests {
                 text: "continued in oxide".into(),
                 attachments: vec![],
                 created_at: Utc::now(),
+                origin: None,
             });
         }
 
@@ -3101,6 +3634,9 @@ mod tests {
             usage: SessionUsage::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            home: None,
+            history_epoch: None,
+            parked_location: None,
         };
         store.save_session(&crashed).expect("save crashed");
         drop(store);

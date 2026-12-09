@@ -81,14 +81,16 @@ fn resolve_cli_binary_uncached(name: &str) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-fn build_cli_command(resolved: &Path, args: &[String]) -> Command {
-    let is_batch = cfg!(windows)
+fn is_batch_file(resolved: &Path) -> bool {
+    cfg!(windows)
         && resolved
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
 
-    if is_batch {
+fn build_cli_command(resolved: &Path, args: &[String]) -> Command {
+    if is_batch_file(resolved) {
         let mut cmd = Command::new("cmd.exe");
         cmd.arg("/C").arg(resolved).args(args);
         cmd
@@ -601,7 +603,7 @@ impl CliAgentDriver {
         }
     }
 
-    fn build_prompt_with_history(req: &DriverRequest, resuming_natively: bool) -> String {
+    pub(crate) fn build_prompt_with_history(req: &DriverRequest, resuming_natively: bool) -> String {
         let mut out = String::new();
         if !req.memory_context.trim().is_empty() && !resuming_natively {
             out.push_str(&req.memory_context);
@@ -801,13 +803,26 @@ impl AgentDriver for CliAgentDriver {
         if mcp.is_some() {
             full_prompt.push_str(MCP_PROMPT_NOTE);
         }
-        let (bin, args, pipe_stdin) =
+        let rules = req.system_rules.as_deref().filter(|r| !r.trim().is_empty());
+        if let Some(r) = rules.filter(|_| self.kind != DriverKind::ClaudeCli && resume_id.is_none()) {
+            full_prompt = with_assistant_rules(r, &full_prompt);
+        }
+        let (bin, mut args, pipe_stdin) =
             self.binary_and_args(&full_prompt, mcp, resume_id, req.autonomy);
         let resolved = resolve_cli_binary(bin).ok_or_else(|| OxideError::Driver {
             driver: self.kind.display_name().into(),
             message: format!("could not find `{bin}` on PATH (checked .exe/.cmd/.bat)"),
         })?;
 
+        if let Some(r) = rules.filter(|_| self.kind == DriverKind::ClaudeCli) {
+            // A multi-line argument does not survive cmd.exe (npm .cmd shims), so there
+            // the instructions ride in the piped prompt instead, like the other CLIs.
+            if !is_batch_file(&resolved) {
+                args.extend(["--append-system-prompt".into(), r.to_string()]);
+            } else if resume_id.is_none() {
+                full_prompt = with_assistant_rules(r, &full_prompt);
+            }
+        }
         let mut cmd = build_cli_command(&resolved, &args);
         cmd.current_dir(&req.repo_path)
             .stdout(Stdio::piped())
@@ -2392,5 +2407,28 @@ mod mcp_cli_tests {
         assert!(is_limit_error("HTTP 429: Too Many Requests"));
         assert!(is_limit_error("You have hit your usage limit until 5pm"));
         assert!(!is_limit_error("syntax error on line 12"));
+    }
+}
+
+/// CLIs without a system-prompt flag get an assistant's instructions at the top of the first
+/// prompt of a fresh session; on native resume the CLI already has them in its history.
+pub fn with_assistant_rules(rules: &str, prompt: &str) -> String {
+    format!(
+        "[Assistant instructions — follow them for this whole chat]\n{}\n[End of instructions]\n\n{}",
+        rules.trim(),
+        prompt
+    )
+}
+
+#[cfg(test)]
+mod assistant_rule_tests {
+    use super::with_assistant_rules;
+
+    #[test]
+    fn assistant_rules_wrap_the_prompt() {
+        let p = with_assistant_rules("  Be a coach. ", "hello");
+        assert!(p.starts_with("[Assistant instructions"));
+        assert!(p.contains("Be a coach.\n[End of instructions]"));
+        assert!(p.ends_with("\n\nhello"));
     }
 }

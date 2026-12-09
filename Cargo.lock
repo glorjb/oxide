@@ -3027,6 +3027,7 @@ dependencies = [
  "anyhow",
  "clap",
  "oxide-protocol",
+ "qrcode",
  "reqwest",
  "serde_json",
  "tokio",
@@ -3067,6 +3068,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "futures-util",
  "oxide-core",
  "oxide-protocol",
@@ -3081,10 +3083,12 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

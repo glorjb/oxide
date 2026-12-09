@@ -13,7 +13,13 @@ const store = {
   set size(v) { localStorage.setItem('oxide.size', v); },
 };
 
-const S = { sessions: [], current: null, stream: {}, ws: null, wsTry: 0, online: false, gates: new Map(), pairCode: '' };
+const S = {
+  sessions: [], current: null, stream: {}, ws: null, wsTry: 0, online: false, gates: new Map(), pairCode: '',
+  // Chat sync: which machine this phone talks to, whether the PC is linked, prompts held for it.
+  peer: { role: 'pc', configured: false, pc_online: false, queued: {} },
+  held: {}, // session id → texts the server holds until the PC is back
+};
+const HOME_LABEL = { server: 'SERVER', pc: 'PC' };
 const $ = (sel) => document.querySelector(sel);
 const view = $('#view');
 
@@ -162,8 +168,34 @@ function connect() {
   };
 }
 
+async function refreshPeer() {
+  try { S.peer = { ...S.peer, ...(await api('/api/peer/status')) }; }
+  catch (e) { if (e instanceof Unpaired) throw e; /* an older OXIDE without chat sync */ }
+  setPcDot();
+}
+
+function setPcDot() {
+  const d = $('#pc-dot');
+  d.hidden = S.peer.role !== 'server';
+  d.classList.toggle('on', !!S.peer.pc_online);
+  d.title = S.peer.pc_online ? 'Your PC is connected to the server' : 'Your PC is offline; PC chats wait for it';
+}
+
+/** Machine that runs a chat; chats from before sync run where they are stored. */
+function homeOf(s) { return s.home || (S.peer.role === 'server' ? 'server' : 'pc'); }
+const syncOn = () => S.peer.role === 'server' || S.peer.configured;
+
+function homePill(s) {
+  if (!syncOn()) return '';
+  const h = homeOf(s);
+  const n = S.peer.queued?.[s.id] || 0;
+  if (h === 'pc' && n > 0) return `<span class="pill home wait">WAITING FOR PC · ${n}</span>`;
+  return `<span class="pill home ${h}">${HOME_LABEL[h]}</span>`;
+}
+
 async function refresh() {
   try {
+    await refreshPeer();
     S.sessions = await api('/api/sessions');
     if (S.current) S.current = await api(`/api/sessions/${S.current.id}`);
     collectGates();
@@ -200,6 +232,8 @@ function onEvent(m) {
       if (S.current?.id === m.session_id) renderStream(); break;
     case 'timeline_appended':
       if (S.current?.id === m.session_id) {
+        // A synced copy of the chat may already hold this entry (chats that run on the PC).
+        if (m.entry.id && S.current.timeline.some(e => e.id === m.entry.id)) break;
         S.current.timeline.push(m.entry);
         if (m.entry.type === 'assistant_message') delete S.stream[m.session_id];
         renderChat(false);
@@ -219,6 +253,10 @@ function onEvent(m) {
       render(); break;
     case 'pc_control_halted':
       toast('PC control is off.'); break;
+    case 'peer_status':
+      S.peer = { ...S.peer, pc_online: m.pc_online, queued: m.queued || {} };
+      for (const id of Object.keys(S.held)) if (!S.peer.queued[id]) delete S.held[id];
+      setPcDot(); render(); break;
   }
 }
 
@@ -301,7 +339,7 @@ function sessionRows(list) {
         <div class="name">${s.pinned ? '◆ ' : ''}${esc(s.name)}</div>
         <div class="sub">${esc(DRIVER_NAME[s.driver] || s.driver)} · ${esc((s.repo_path || '').split(/[\\/]/).pop())} · ${ago(s.updated_at)}</div>
       </div>
-      ${statusPill(s)}
+      ${homePill(s)}${statusPill(s)}
     </button>`).join('');
 }
 
@@ -335,9 +373,23 @@ function entryHtml(t) {
   }
 }
 
+/** Timeline HTML with a divider wherever the chat moved to the other machine. */
+function timelineHtml(entries) {
+  let last = null;
+  return entries.map(t => {
+    let divider = '';
+    if (t.type === 'user_prompt' && t.origin) {
+      if (last && last !== t.origin) divider = `<div class="moved">CONTINUED ON ${HOME_LABEL[t.origin] || esc(t.origin)}</div>`;
+      last = t.origin;
+    }
+    return divider + entryHtml(t);
+  }).join('');
+}
+
 function renderChat(scroll = true) {
   const s = S.current; if (!s) return renderList();
   setHeader({ title: s.name, back: true, home: false });
+  const held = S.held[s.id] || [];
   const box = view.querySelector('.timeline');
   const atBottom = !box || view.scrollHeight - view.scrollTop - view.clientHeight < 80;
   const busy = BUSY.has(s.status);
@@ -345,9 +397,10 @@ function renderChat(scroll = true) {
   const keep = $('#prompt')?.value || '';
   view.innerHTML = `
     <div class="timeline">
-      ${(s.timeline || []).map(entryHtml).join('') || '<div class="empty">Say something to start.</div>'}
+      ${timelineHtml(s.timeline || []) || (held.length ? '' : '<div class="empty">Say something to start.</div>')}
+      ${held.map(t => `<div class="msg user held">${esc(t)}<div class="meta">queued · runs when your PC is back</div></div>`).join('')}
       <div id="stream"></div>
-      <div class="small muted mono" style="text-align:center;">${esc(DRIVER_NAME[s.driver] || s.driver)} · ${esc(s.autonomy.replace('_', ' '))} · ${statusPill(s)}</div>
+      <div class="small muted mono" style="text-align:center;">${homePill(s)} ${esc(DRIVER_NAME[s.driver] || s.driver)} · ${esc(s.autonomy.replace('_', ' '))} · ${statusPill(s)}</div>
     </div>`;
   let comp = $('#composer');
   if (!comp) {
@@ -383,7 +436,17 @@ async function sendPrompt() {
   const id = S.current.id;
   ta.value = ''; grow(ta);
   try {
-    S.current = await api(`/api/sessions/${id}/prompt`, { method: 'POST', body: JSON.stringify({ text, attachments: [] }) });
+    const r = await api(`/api/sessions/${id}/prompt`, { method: 'POST', body: JSON.stringify({ text, attachments: [] }) });
+    if (r.status === 'queued') {
+      // The server keeps it and hands it to the PC when it reconnects.
+      S.held[id] = [...(S.held[id] || []), text];
+      await refreshPeer(); // the server's own count (its live update may come before or after this)
+      toast('Your PC is offline. It runs when the PC is back.');
+    } else if (r.status === 'forwarded') {
+      S.current = r.session;
+    } else {
+      S.current = r;
+    }
     renderChat(true);
   } catch (e) {
     if (e instanceof Unpaired) return;
@@ -432,14 +495,35 @@ function sheet(html) {
 async function openNewChat() {
   let workspaces = [];
   try { workspaces = await api('/api/workspaces'); } catch (e) { if (e instanceof Unpaired) return; }
-  const known = new Set(workspaces.map(w => cleanPath(w.path).toLowerCase()));
-  const recent = [...new Set(S.sessions.map(s => s.repo_path).filter(p => p && !known.has(cleanPath(p).toLowerCase())))];
-  const folders = [...new Map([...workspaces.map(w => [w.path, w.name]), ...recent.map(p => [p, p.split(/[\\/]/).pop()])]).entries()];
+  const here = S.peer.role === 'server' ? 'server' : 'pc';
+  // Folders a chat on `target` can use: workspaces of this machine, folders of its chats.
+  const foldersFor = (target) => {
+    const ws = target === here ? workspaces : [];
+    const known = new Set(ws.map(w => cleanPath(w.path).toLowerCase()));
+    const recent = [...new Set(S.sessions.filter(s => !syncOn() || homeOf(s) === target).map(s => s.repo_path)
+      .filter(p => p && !known.has(cleanPath(p).toLowerCase())))];
+    const list = [...new Map([...ws.map(w => [w.path, w.name]), ...recent.map(p => [p, p.split(/[\\/]/).pop()])]).entries()];
+    // An empty path means the home folder of that machine.
+    return syncOn() ? [['', 'Home folder'], ...list] : list;
+  };
+  let target = syncOn() ? 'server' : here;
+  if (target === 'server' && S.peer.role !== 'server' && !S.peer.connected) target = here;
+  const folderOptions = () => {
+    const f = foldersFor(target);
+    return f.map(([p, n]) => `<option value="${esc(p)}">${esc(n)}${p ? ' — ' + esc(cleanPath(p)) : ''}</option>`).join('') || '<option value="">(add a workspace in OXIDE first)</option>';
+  };
+  const pcUp = S.peer.role === 'server' ? S.peer.pc_online : true;
+  const serverUp = S.peer.role === 'server' ? true : !!S.peer.connected;
   const bg = sheet(`
     <h2>NEW CHAT</h2>
     <form id="new-form">
-      <label class="field"><span>Folder on your PC</span>
-        <select id="nc-folder">${folders.map(([p, n]) => `<option value="${esc(p)}">${esc(n)} — ${esc(cleanPath(p))}</option>`).join('') || '<option value="">(add a workspace in OXIDE first)</option>'}</select></label>
+      ${syncOn() ? `<label class="field"><span>Run on</span>
+        <div class="seg" id="nc-on">
+          <button type="button" class="btn ${target === 'server' ? 'primary' : ''}" data-on="server" ${serverUp ? '' : 'disabled'}>SERVER</button>
+          <button type="button" class="btn ${target === 'pc' ? 'primary' : ''}" data-on="pc" ${pcUp ? '' : 'disabled'}>PC${pcUp ? '' : ' · OFFLINE'}</button>
+        </div></label>` : ''}
+      <label class="field"><span id="nc-folder-label">Folder on ${target === 'server' ? 'the server' : 'your PC'}</span>
+        <select id="nc-folder">${folderOptions()}</select></label>
       <label class="field"><span>Agent</span>
         <select id="nc-driver">${DRIVERS.map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label>
       <label class="field"><span>Permissions</span>
@@ -449,8 +533,15 @@ async function openNewChat() {
           <option value="full_auto">Do anything (careful)</option>
         </select></label>
       <label class="field"><span>Name (optional)</span><input id="nc-name" maxlength="80" placeholder="New chat"></label>
-      <button class="btn primary block" type="submit" ${folders.length ? '' : 'disabled'}>START</button>
+      <button class="btn primary block" id="nc-go" type="submit" ${foldersFor(target).length ? '' : 'disabled'}>START</button>
     </form>`);
+  bg.querySelectorAll('[data-on]').forEach(b => b.onclick = () => {
+    target = b.dataset.on;
+    bg.querySelectorAll('[data-on]').forEach(x => x.classList.toggle('primary', x === b));
+    bg.querySelector('#nc-folder').innerHTML = folderOptions();
+    bg.querySelector('#nc-folder-label').textContent = 'Folder on ' + (target === 'server' ? 'the server' : 'your PC');
+    bg.querySelector('#nc-go').disabled = !foldersFor(target).length;
+  });
   bg.querySelector('#new-form').onsubmit = async (e) => {
     e.preventDefault();
     try {
@@ -459,16 +550,34 @@ async function openNewChat() {
         repo_path: bg.querySelector('#nc-folder').value,
         driver: bg.querySelector('#nc-driver').value,
         autonomy: bg.querySelector('#nc-auto').value,
-        model: null, isolate_worktree: null,
+        model: null, isolate_worktree: syncOn() ? false : null,
+        ...(syncOn() ? { run_on: target } : {}),
       }) });
-      bg.remove(); upsertSession(s); openChat(s.id);
+      bg.remove();
+      if (s.status === 'forwarded') { toast('Starting on your ' + (target === 'pc' ? 'PC' : 'server') + '…'); return; }
+      upsertSession(s); openChat(s.id);
     } catch (err) { if (!(err instanceof Unpaired)) toast(err.message); }
   };
 }
 
+function chatMenuHtml(s) {
+  if (!s || !syncOn()) return '';
+  const h = homeOf(s);
+  const pcUp = S.peer.role === 'server' ? S.peer.pc_online : true;
+  const to = h === 'pc' ? 'server' : 'pc';
+  const off = to === 'pc' && !pcUp;
+  return `
+    <h2>THIS CHAT</h2>
+    <div class="muted small sheet-note">Runs on the ${h === 'pc' ? 'PC' : 'server'}.</div>
+    <button class="btn block" id="move-home" data-to="${to}" ${off ? 'disabled' : ''}>CONTINUE ON ${HOME_LABEL[to]}${off ? ' · PC OFFLINE' : ''}</button>
+    <div class="sheet-gap"></div>`;
+}
+
 function openMenu() {
   const d = store.device || {};
+  const chat = S.current;
   const bg = sheet(`
+    ${chatMenuHtml(chat)}
     <h2>THIS PHONE</h2>
     <div class="muted small" style="margin-bottom:14px;">${esc(d.name || 'Phone')} · ${d.scope === 'full' ? 'full access' : 'chat only'} · ${S.online ? 'connected' : 'offline'}</div>
     <label class="field"><span>Size</span>
@@ -479,6 +588,17 @@ function openMenu() {
     <div class="muted small" style="margin:14px 0;">To add this to your home screen, use your browser's menu → <b>Install app</b> or <b>Add to Home Screen</b>.</div>
     <button class="btn danger block" id="unpair">FORGET THIS PC</button>
     <div class="muted small" style="margin-top:8px;">To cut access completely, remove this phone in OXIDE → Settings → DEVICES on your PC.</div>`);
+  const mv = bg.querySelector('#move-home');
+  if (mv) mv.onclick = async () => {
+    mv.disabled = true;
+    try {
+      const s = await api(`/api/sessions/${chat.id}/home`, { method: 'POST', body: JSON.stringify({ to: mv.dataset.to }) });
+      bg.remove();
+      if (s && s.id) { upsertSession(s); if (S.current?.id === s.id) S.current = s; }
+      toast('Continuing on the ' + (mv.dataset.to === 'pc' ? 'PC' : 'server') + '.');
+      render();
+    } catch (e) { mv.disabled = false; if (!(e instanceof Unpaired)) toast(e.message); }
+  };
   bg.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
     store.size = b.dataset.size; applySize();
     bg.querySelectorAll('[data-size]').forEach(x => x.classList.toggle('primary', x === b));

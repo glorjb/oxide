@@ -5,9 +5,56 @@
     app.classList.toggle('mode-pro', state.uiMode === 'pro');
     app.classList.toggle('left-collapsed', !!state.leftCollapsed);
     app.classList.toggle('right-collapsed', state.uiMode === 'pro' && !!state.rightCollapsed);
+    app.classList.toggle('more-open', state.uiMode === 'simple' && !!state.moreOpen);
     document.querySelectorAll('#mode-seg > button').forEach(b => b.classList.toggle('on', b.dataset.mode === state.uiMode));
+    applyModeLabels();
+    placeComposerControls();
+    if (typeof requestBackdropFrame === 'function') requestBackdropFrame();
     positionSeg('mode-seg');
     setTimeout(() => positionSeg('inspector-tabs'), 320);
+    if (typeof placePreviewPane === 'function') placePreviewPane();
+  }
+
+  /* Simple mode keeps the same DOM as Pro: a few controls get short labels, and the
+     less-used composer controls move into the composer's ⋯ menu (and back for Pro). */
+  function applyModeLabels() {
+    const simple = state.uiMode === 'simple';
+    document.querySelectorAll('#driver-select option').forEach(o => {
+      if (!o.dataset.pro) o.dataset.pro = o.textContent;
+      o.textContent = simple && o.dataset.simple ? o.dataset.simple : o.dataset.pro;
+    });
+    const input = document.getElementById('prompt-input');
+    if (input) {
+      if (!input.dataset.pro) input.dataset.pro = input.placeholder;
+      input.placeholder = simple ? 'Ask anything…  (/ for commands, Ctrl+K for everything else)' : input.dataset.pro;
+    }
+  }
+  const COMPOSER_MOVABLE = ['model-select', 'autonomy-btn', 'race-btn', 'compact-btn', 'export-btn'];
+  const composerHomes = {};
+  function placeComposerControls() {
+    const menu = document.getElementById('composer-more');
+    if (!menu) return;
+    for (const id of COMPOSER_MOVABLE) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (!composerHomes[id]) composerHomes[id] = { parent: el.parentNode, next: el.nextSibling };
+      if (state.uiMode === 'simple') { if (el.parentNode !== menu) menu.appendChild(el); }
+      else if (el.parentNode !== composerHomes[id].parent) composerHomes[id].parent.insertBefore(el, composerHomes[id].next);
+    }
+    if (state.uiMode !== 'simple') closeComposerMore();
+  }
+  function toggleComposerMore(e) {
+    e?.stopPropagation();
+    const menu = document.getElementById('composer-more');
+    menu.classList.toggle('open');
+  }
+  function closeComposerMore() { document.getElementById('composer-more')?.classList.remove('open'); }
+  addEventListener('click', e => {
+    if (!e.target.closest?.('#composer-more, #composer-more-btn')) closeComposerMore();
+  });
+  function toggleMoreMenu() {
+    state.moreOpen = !state.moreOpen;
+    applyLayout();
   }
   function setUiMode(mode) {
     if (state.uiMode === mode) return;
@@ -82,6 +129,8 @@
   }
 
   async function previewFile(path) {
+    // Pages, images, PDFs and documents open in the preview panel when they're in the chat's folder.
+    if (previewKind(path) && await openPreview(path, { quiet: true })) return;
     try {
       const res = await api('/api/fs/read?path=' + encodeURIComponent(path));
       state.previewPath = res.path;
@@ -489,7 +538,7 @@
       pill.innerHTML = `<span class="mini-bars">${esc(driverLabel(q.driver))} ${esc(w.label)} ${barHtml(w)} ${w.percent_remaining != null ? Math.round(w.percent_remaining) + '%' : ''}${w.resets_at ? ` · <span class="cd" data-at="${esc(w.resets_at)}">${fmtCountdown(w.resets_at)}</span>` : ''}</span>`;
     } else {
       const totalUsd = state.quotas.reduce((acc, x) => acc + (x.usd_spent_today || 0), 0);
-      pill.textContent = `USAGE · $${totalUsd.toFixed(2)} today`;
+      pill.innerHTML = `<span class="cap">Usage</span> · $${totalUsd.toFixed(2)} <span class="cap">today</span>`;
     }
   }
 
@@ -684,15 +733,15 @@
           <strong style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.name)}"><span class="dot ${esc(s.status)}"></span>${esc(s.name)}</strong>
           <div class="s-actions" style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
             <button class="star ${s.pinned ? 'on' : ''}" onclick="togglePin('${s.id}', event)" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${s.pinned ? '★' : '☆'}</button>
-            <button onclick="openSplit('${s.id}', event)" title="Open side by side with the current chat" style="color:var(--muted); font-size:11px;">◫</button>
-            <button onclick="openGroupModal('${s.id}', event)" title="Move to a custom group" style="color:var(--muted); font-size:11px;">⌗</button>
+            <button class="pro-only" onclick="openSplit('${s.id}', event)" title="Open side by side with the current chat" style="color:var(--muted); font-size:11px;">◫</button>
+            <button class="pro-only" onclick="openGroupModal('${s.id}', event)" title="Move to a custom group" style="color:var(--muted); font-size:11px;">⌗</button>
             <button onclick="toggleArchiveSession('${s.id}', event)" title="${s.archived ? 'Restore from archive' : 'Archive chat'}" style="color:var(--muted); font-size:11px;">${s.archived ? '↩' : '◫'}</button>
             <button onclick="requestDeleteSession('${s.id}', event)" title="Delete chat" style="color:var(--muted); font-size:12px;">×</button>
           </div>
         </div>
         <div class="muted" style="font-size:10px; margin-top:4px; display:flex; justify-content:space-between; gap:6px;">
           <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.source && state.groupBy !== 'app' ? `<span class="src-badge" title="Imported from ${esc(appLabel(s.source.app))}">⇩ ${esc(appLabel(s.source.app))}</span> ` : s.source ? '⇩ ' : ''}${esc(driverLabel(s.driver))}${s.forked_from ? ' · ⑂' : ''}${s.group && state.groupBy !== 'custom' ? ' · ⌗' + esc(s.group) : ''}</span>
-          <span>${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' · $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
+          <span>${homePill(s)} ${relTime(s.updated_at)}${s.usage.estimated_usd > 0 ? ' · $' + s.usage.estimated_usd.toFixed(3) : ''}</span>
         </div>
         ${snip}
       </div>`;
@@ -702,20 +751,21 @@
     const rest = visible.filter(s => !s.pinned);
     const box = document.getElementById('fleet-list');
     renderGroupSeg();
+    const groupBy = effectiveGroupBy();
     const empty = `<div class="muted" style="font-size:11px; padding:8px;">${q ? 'No chats match “' + esc(q) + '”.' : `No ${state.showArchived ? 'archived' : 'active'} chats here.`}</div>`;
-    const pinnedHtml = pinned.length ? `<div class="fleet-label">★ PINNED</div>${pinned.map(item).join('')}` : '';
-    if (state.groupBy === 'recent') {
+    const pinnedHtml = pinned.length ? `<div class="fleet-label"><span class="pro-only">★ PINNED</span><span class="simple-only">Pinned</span></div>${pinned.map(item).join('')}` : '';
+    if (groupBy === 'recent') {
       box.innerHTML = (pinned.length ? pinnedHtml + '<div class="fleet-label">CHATS</div>' : '') + rest.map(item).join('') || empty;
     } else {
       const groups = new Map();
       for (const s of rest) {
-        const g = groupKeyOf(s);
+        const g = groupKeyOf(s, groupBy);
         if (!groups.has(g.key)) groups.set(g.key, { ...g, items: [] });
         groups.get(g.key).items.push(s);
       }
       // Real groups by most recent activity; the catch-all bucket goes last.
       const ordered = [...groups.values()].sort((a, b) => (a.last - b.last) || (new Date(b.items[0].updated_at) - new Date(a.items[0].updated_at)));
-      const gid = k => state.groupBy + ':' + k;
+      const gid = k => groupBy + ':' + k;
       box.innerHTML = pinnedHtml + ordered.map(g => {
         const closed = !q && state.collapsedGroups[gid(g.key)];
         return `<button class="fleet-group ${closed ? 'closed' : ''}" onclick="toggleGroup(${jsArg(gid(g.key))})" title="${esc(g.title)}">

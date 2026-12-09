@@ -1,3 +1,4 @@
+pub mod assistants;
 pub mod browser;
 pub mod drivers;
 pub mod engine;
@@ -10,6 +11,7 @@ pub mod ports;
 pub mod report;
 pub mod secrets;
 pub mod storage;
+pub mod sync;
 pub mod usage;
 pub mod voice;
 pub mod worktree;

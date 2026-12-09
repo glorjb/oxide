@@ -625,6 +625,24 @@ fn server_config(slot: Arc<CertSlot>) -> anyhow::Result<Arc<rustls::ServerConfig
     Ok(Arc::new(config))
 }
 
+/// This machine's name: `COMPUTERNAME` on Windows, `HOSTNAME` or `/etc/hostname` on Linux.
+pub fn machine_name() -> String {
+    machine_name_from(
+        std::env::var("COMPUTERNAME").ok(),
+        std::env::var("HOSTNAME").ok(),
+        std::fs::read_to_string("/etc/hostname").ok(),
+    )
+}
+
+fn machine_name_from(computername: Option<String>, hostname: Option<String>, etc_hostname: Option<String>) -> String {
+    [computername, hostname, etc_hostname]
+        .into_iter()
+        .flatten()
+        .map(|n| n.trim().to_string())
+        .find(|n| !n.is_empty())
+        .unwrap_or_else(|| "oxide".into())
+}
+
 /// Loads (or creates once) the self-signed certificate devices pin.
 fn self_signed(home: &Path) -> anyhow::Result<(rustls::sign::CertifiedKey, String)> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -632,7 +650,7 @@ fn self_signed(home: &Path) -> anyhow::Result<(rustls::sign::CertifiedKey, Strin
     let (cert_path, key_path) = (dir.join("cert.der"), dir.join("key.der"));
     if !cert_path.exists() || !key_path.exists() {
         std::fs::create_dir_all(&dir)?;
-        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "oxide".into());
+        let host = machine_name();
         let ck = rcgen::generate_simple_self_signed(vec![host.to_lowercase(), "localhost".into()])?;
         std::fs::write(&key_path, ck.signing_key.serialize_der())?;
         std::fs::write(&cert_path, ck.cert.der())?;
@@ -724,6 +742,15 @@ impl axum::serve::Listener for TlsIncoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_name_prefers_windows_then_linux_names() {
+        assert_eq!(machine_name_from(Some("DESKTOP-1".into()), Some("srv".into()), None), "DESKTOP-1");
+        assert_eq!(machine_name_from(None, Some("oxide-server".into()), Some("etc".into())), "oxide-server");
+        assert_eq!(machine_name_from(None, None, Some("vmi123
+".into())), "vmi123");
+        assert_eq!(machine_name_from(None, Some("  ".into()), None), "oxide");
+    }
 
     fn hub() -> (RemoteHub, PathBuf) {
         let dir = std::env::temp_dir().join(format!("oxide-remote-test-{}", Uuid::new_v4()));

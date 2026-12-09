@@ -118,3 +118,19 @@ html:not([data-size="normal"]) .msg { border-radius: 14px; }
 html:not([data-size="normal"]) .logo { border-width: 5px; }
 .seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .seg .btn { padding-left: 4px; padding-right: 4px; }
+
+/* chat sync: which machine runs a chat, the PC's status, moves between machines */
+.pc-dot { font: 700 9px/1 var(--mono); letter-spacing: .08em; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.pc-dot::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--err); }
+.pc-dot.on::before { background: var(--ok); }
+.pc-dot[hidden] { display: none; }
+.pill.home { margin-right: 6px; }
+.pill.home.server { color: var(--fg); }
+.pill.home.wait { color: var(--warn); border-color: var(--warn); }
+.moved { display: flex; align-items: center; gap: 10px; font: 600 10px/1 var(--mono); letter-spacing: .12em; color: var(--muted); margin: 14px 0; }
+.moved::before, .moved::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
+.msg.user.held { background: var(--card); color: var(--fg); border: 1px dashed var(--primary); }
+.msg.user.held .meta { font: 600 10px/1 var(--mono); letter-spacing: .06em; color: var(--warn); margin-top: 6px; text-transform: uppercase; }
+#nc-on { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sheet-note { margin-bottom: 10px; }
+.sheet-gap { height: 22px; }
