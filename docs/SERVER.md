@@ -78,6 +78,41 @@ On the PC: OXIDE → Settings → **07 / DEVICES** → **SYNC WITH SERVER**. Add
 `https://oxide-server.<tailnet>.ts.net:4100`, then the code, then **CONNECT**. Every chat now
 shows **SERVER** or **PC**, and **CONTINUE ON SERVER / PC** moves one.
 
+## Scheduled tasks
+
+Scheduled tasks (the phone's menu → **SCHEDULED TASKS**, or Settings → `06 / GENERAL` on the PC)
+are the same list on the PC and the server. Each one runs on one machine, shown as SERVER or PC:
+
+- New tasks run on the **server**, so they keep running while the PC is off. Pick **PC** for a
+  task that needs the PC's files or screen.
+- A PC task that comes due while the PC is off is skipped, not run late. Its next run is the
+  next time it comes due with the PC on.
+- **RUN NOW** starts the task on its machine; the result opens as a `[SCHED]` chat.
+- **Move to PC / server** changes where it runs. Both machines must be online, and the task
+  starts in the new machine's default folder until moved back.
+- While the PC is offline you can't change or delete its tasks from the phone; you can still
+  change server tasks.
+- Times such as `daily 09:00` are in the time zone of the device the task was made on (the
+  server's own Europe/Berlin clock doesn't matter).
+
+## Alerts
+
+Push alerts ("needs approval", "finished", "error") go through the free ntfy app. While the PC
+is linked, only the server sends them, so each alert arrives once. Set the topic on the server:
+
+```bash
+ssh -t root@oxide-server sudo -iu oxide nano .oxide/remote.json
+```
+
+Set `"ntfy_topic": "<a long random name>"`, save, then restart OXIDE:
+
+```bash
+ssh root@oxide-server systemctl restart oxide
+```
+
+In the ntfy app on the phone, subscribe to the same topic. Anyone who knows the topic can read
+the alert titles, so make it long and random.
+
 ## Updating
 
 Run `bash setup.sh` again. It pulls, rebuilds and restarts.

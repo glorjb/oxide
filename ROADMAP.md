@@ -111,6 +111,7 @@ Work ships one chunk at a time, each as its own commit set with tests. Status: â
 - Each chat has a home (SERVER / PC). Prompts, approvals, STOP and HALT go to the home; live replies stream back. While the PC is off the server queues its prompts; **Continue on server / PC** moves a chat.
 - Phone and desktop: SERVER / PC badges, PC status dot, WAITING FOR PC, run-on picker, SYNC WITH SERVER settings.
 - `deploy/server/setup.sh` + `oxide.service` and [`docs/SERVER.md`](docs/SERVER.md).
+- Scheduled tasks on the server: one list on both machines (newer edit wins, deletions kept), each task runs on its home (SERVER by default, or PC), time zone per task, **RUN NOW** forwarded to the home, **Move** between machines, a phone SCHEDULED TASKS screen. While linked only the server sends ntfy alerts.
 
 ---
 
