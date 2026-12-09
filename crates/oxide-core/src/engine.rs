@@ -40,6 +40,8 @@ pub struct OxideEngine {
     cancellations: RwLock<HashMap<Uuid, CancellationToken>>,
     pending_gates: RwLock<HashMap<Uuid, oneshot::Sender<ApprovalDecision>>>,
     events_tx: broadcast::Sender<OxideEvent>,
+    /// One writer at a time for the scheduled task list.
+    schedules_lock: std::sync::Mutex<()>,
     pc: Arc<crate::pc::PcControl>,
     /// Daemon URL and secret for the MCP endpoint the CLI drivers use (set by the daemon).
     mcp_endpoint: std::sync::RwLock<Option<(String, String)>>,
@@ -92,6 +94,7 @@ impl OxideEngine {
             events_tx,
             recovered_sessions,
             role: std::sync::RwLock::new(MachineRole::Pc),
+            schedules_lock: std::sync::Mutex::new(()),
         }))
     }
 
@@ -319,8 +322,13 @@ impl OxideEngine {
         self.store.search_sessions(query, limit)
     }
 
-    /// Lists all configured scheduled agents.
+    /// Lists the scheduled tasks (deleted ones left out).
     pub fn list_schedules(&self) -> Vec<ScheduledAgent> {
+        self.schedules_for_sync().into_iter().filter(|s| s.deleted_at.is_none()).collect()
+    }
+
+    /// Every task including deletions, as the other machine needs them.
+    pub fn schedules_for_sync(&self) -> Vec<ScheduledAgent> {
         self.store
             .load_kv_json("scheduled_agents")
             .ok()
@@ -334,80 +342,259 @@ impl OxideEngine {
         self.store.save_kv_json("scheduled_agents", &v)
     }
 
+    fn schedules_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.schedules_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Saves a task. A new one runs on the server unless it says otherwise. Its time zone is
+    /// set when it is created or its timing changes, never on other edits. Run results, home
+    /// and parked folder are kept from the stored copy (they change only by running or moving).
     pub fn upsert_schedule(&self, sched: ScheduledAgent) -> OxideResult<ScheduledAgent> {
         if sched.name.trim().is_empty() || sched.prompt.trim().is_empty() {
             return Err(OxideError::InvalidInput(
                 "schedule name and prompt are required".into(),
             ));
         }
-        let mut list = self.list_schedules();
-        if let Some(existing) = list.iter_mut().find(|s| s.id == sched.id) {
-            *existing = sched.clone();
-        } else {
-            list.push(sched.clone());
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let mut next = sched;
+        next.updated_at = Some(Utc::now());
+        match list.iter_mut().find(|s| s.id == next.id && s.deleted_at.is_none()) {
+            Some(existing) => {
+                if existing.schedule.trim() == next.schedule.trim() {
+                    next.tz = existing.tz.clone();
+                } else if next.tz.is_none() {
+                    next.tz = local_tz_name();
+                }
+                next.home = existing.home.or(next.home);
+                next.parked_repo_path = existing.parked_repo_path.clone();
+                next.running = existing.running;
+                next.last_run_at = existing.last_run_at;
+                next.last_summary = existing.last_summary.clone();
+                next.deleted_at = None;
+                *existing = next.clone();
+            }
+            None => {
+                next.home = Some(next.home.unwrap_or(ChatHome::Server));
+                if next.tz.is_none() {
+                    next.tz = local_tz_name();
+                }
+                next.running = false;
+                next.deleted_at = None;
+                list.retain(|s| s.id != next.id);
+                list.push(next.clone());
+            }
         }
         self.save_schedules(&list)?;
-        Ok(sched)
+        self.emit(OxideEvent::SchedulesChanged);
+        Ok(next)
     }
 
+    /// Deletes a task, keeping a marker so the other machine's older copy does not revive it.
     pub fn delete_schedule(&self, id: Uuid) -> OxideResult<()> {
-        let mut list = self.list_schedules();
-        list.retain(|s| s.id != id);
-        self.save_schedules(&list)
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let now = Utc::now();
+        if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+            s.deleted_at = Some(now);
+            s.updated_at = Some(now);
+        }
+        self.save_schedules(&list)?;
+        self.emit(OxideEvent::SchedulesChanged);
+        Ok(())
     }
 
-    /// Executes one scheduled agent immediately, updating `last_run_at` & `last_summary`,
-    /// and firing a Windows toast notification on completion (skipped in tests).
+    /// Gives tasks from before sync this machine as home and its time zone. Not an edit.
+    pub fn pin_schedule_homes(&self) {
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let mut changed = false;
+        for s in list.iter_mut() {
+            if s.home.is_none() {
+                s.home = Some(self.role_home());
+                changed = true;
+            }
+            if s.tz.is_none() {
+                s.tz = local_tz_name();
+                changed = s.tz.is_some() || changed;
+            }
+        }
+        if changed {
+            let _ = self.save_schedules(&list);
+        }
+    }
+
+    /// Nothing runs at start, so a task of this machine marked running was cut off by an exit.
+    pub fn clear_stale_runs(&self) {
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let here = self.role_home();
+        let mut changed = false;
+        for s in list.iter_mut().filter(|s| s.running && s.home == Some(here)) {
+            s.running = false;
+            changed = true;
+        }
+        if changed {
+            let _ = self.save_schedules(&list);
+        }
+    }
+
+    /// Moves a task to the other machine. Its folder is parked and the other machine's parked
+    /// folder (if any) comes back; with none, the receiving machine uses its default folder.
+    pub fn move_schedule(&self, id: Uuid, to: ChatHome) -> OxideResult<ScheduledAgent> {
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let s = list
+            .iter_mut()
+            .find(|s| s.id == id && s.deleted_at.is_none())
+            .ok_or_else(|| OxideError::InvalidInput(format!("schedule {id} not found")))?;
+        if s.home == Some(to) {
+            return Ok(s.clone());
+        }
+        if s.running {
+            return Err(OxideError::InvalidInput("this task is running; wait for it".into()));
+        }
+        let current = std::mem::take(&mut s.repo_path);
+        s.repo_path = s.parked_repo_path.take().unwrap_or_default();
+        s.parked_repo_path = (!current.is_empty()).then_some(current);
+        s.home = Some(to);
+        s.updated_at = Some(Utc::now());
+        let moved = s.clone();
+        self.save_schedules(&list)?;
+        self.emit(OxideEvent::SchedulesChanged);
+        Ok(moved)
+    }
+
+    /// Takes in the other machine's list. Per task the newer edit wins. For a task that runs
+    /// here, its run state stays ours (only the home writes it) and a folder `folder_ok`
+    /// refuses is not taken. Returns true when anything changed.
+    pub fn merge_schedules(&self, remote: Vec<ScheduledAgent>, folder_ok: impl Fn(&str) -> bool) -> bool {
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let here = self.role_home();
+        let mut changed = false;
+        for theirs in remote {
+            match list.iter_mut().find(|s| s.id == theirs.id) {
+                Some(ours) => {
+                    if theirs.updated_at <= ours.updated_at {
+                        continue;
+                    }
+                    let mut next = theirs;
+                    if ours.home == Some(here) && next.home == Some(here) {
+                        next.running = ours.running;
+                        next.last_run_at = ours.last_run_at;
+                        next.last_summary = ours.last_summary.clone();
+                    }
+                    if next.home == Some(here) && next.repo_path != ours.repo_path && !folder_ok(&next.repo_path) {
+                        next.repo_path = ours.repo_path.clone();
+                    }
+                    if serde_json::to_value(&next).ok() != serde_json::to_value(&*ours).ok() {
+                        *ours = next;
+                        changed = true;
+                    }
+                }
+                None => {
+                    let mut next = theirs;
+                    if next.home == Some(here) && !next.repo_path.is_empty() && !folder_ok(&next.repo_path) {
+                        next.repo_path = String::new();
+                    }
+                    list.push(next);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Err(e) = self.save_schedules(&list) {
+                tracing::warn!("schedules from the other machine not saved: {e}");
+                return false;
+            }
+            self.emit(OxideEvent::SchedulesChanged);
+        }
+        changed
+    }
+
+    /// Where a task with no folder runs here: its own folder under the work root on the
+    /// server, the user's home folder on the PC.
+    fn schedule_folder(&self, s: &ScheduledAgent) -> OxideResult<String> {
+        if !s.repo_path.trim().is_empty() {
+            return Ok(s.repo_path.clone());
+        }
+        match self.role() {
+            MachineRole::Server => self.work_folder(&format!("sched-{}", s.name), s.id),
+            MachineRole::Pc => Ok(user_home().map(|p| p.display().to_string()).unwrap_or_else(|| ".".into())),
+        }
+    }
+
+    /// Writes a task's run state (only its home does this).
+    fn set_run_state(&self, id: Uuid, f: impl FnOnce(&mut ScheduledAgent)) -> OxideResult<Option<ScheduledAgent>> {
+        let _g = self.schedules_guard();
+        let mut list = self.schedules_for_sync();
+        let Some(s) = list.iter_mut().find(|s| s.id == id) else { return Ok(None) };
+        f(s);
+        s.updated_at = Some(Utc::now());
+        let out = s.clone();
+        self.save_schedules(&list)?;
+        self.emit(OxideEvent::SchedulesChanged);
+        Ok(Some(out))
+    }
+
+    /// Executes one scheduled task now as a `[SCHED]` chat. `last_run_at` is stamped when the
+    /// run starts and `running` is set until it ends, so it is never started twice.
     pub async fn run_scheduled_agent(self: &Arc<Self>, id: Uuid) -> OxideResult<ScheduledAgent> {
         let sched = self
             .list_schedules()
             .into_iter()
             .find(|s| s.id == id)
             .ok_or_else(|| OxideError::InvalidInput(format!("schedule {id} not found")))?;
+        if sched.running {
+            return Err(OxideError::InvalidInput("this task is already running".into()));
+        }
+        let repo_path = self.schedule_folder(&sched)?;
+        self.set_run_state(id, |s| {
+            s.running = true;
+            s.last_run_at = Some(Utc::now());
+        })?;
 
-        let sess = self
-            .create_session(CreateSessionRequest {
-                name: Some(format!("[SCHED] {}", sched.name)),
-                repo_path: sched.repo_path.clone(),
-                driver: sched.driver.clone(),
-                model: None,
-                autonomy: Some(AutonomyMode::AutoEdit),
-                isolate_worktree: Some(false),
-            })
-            .await?;
-
-        let summary = match self
-            .send_prompt(
-                sess.id,
-                SendPromptRequest {
-                    text: sched.prompt.clone(),
-                    attachments: vec![],
-                },
-            )
-            .await
-        {
-            Ok(done) => done
-                .timeline
-                .iter()
-                .rev()
-                .find_map(|e| match e {
-                    TimelineEntry::AssistantMessage { text, .. } => {
-                        Some(text.chars().take(180).collect::<String>())
-                    }
-                    _ => None,
+        let outcome = async {
+            let sess = self
+                .create_session(CreateSessionRequest {
+                    name: Some(format!("[SCHED] {}", sched.name)),
+                    repo_path,
+                    driver: sched.driver.clone(),
+                    model: None,
+                    autonomy: Some(AutonomyMode::AutoEdit),
+                    isolate_worktree: Some(false),
                 })
-                .unwrap_or_else(|| "Completed".into()),
+                .await?;
+            let done = self
+                .send_prompt(sess.id, SendPromptRequest { text: sched.prompt.clone(), attachments: vec![] })
+                .await;
+            Ok::<_, OxideError>(match done {
+                Ok(done) => done
+                    .timeline
+                    .iter()
+                    .rev()
+                    .find_map(|e| match e {
+                        TimelineEntry::AssistantMessage { text, .. } => Some(text.chars().take(180).collect::<String>()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Completed".into()),
+                Err(e) => format!("Error: {e}"),
+            })
+        }
+        .await;
+
+        let summary = match &outcome {
+            Ok(s) => s.clone(),
             Err(e) => format!("Error: {e}"),
         };
-
-        let mut list = self.list_schedules();
-        let mut updated = sched.clone();
-        updated.last_run_at = Some(Utc::now());
-        updated.last_summary = Some(summary.clone());
-        if let Some(item) = list.iter_mut().find(|s| s.id == id) {
-            *item = updated.clone();
-        }
-        self.save_schedules(&list)?;
+        let updated = self
+            .set_run_state(id, |s| {
+                s.running = false;
+                s.last_summary = Some(summary.clone());
+            })?
+            .unwrap_or(sched);
+        outcome?;
 
         #[cfg(all(windows, not(test)))]
         send_windows_toast(&format!("OXIDE: {}", updated.name), &summary);
@@ -415,13 +602,19 @@ impl OxideEngine {
         Ok(updated)
     }
 
-    /// Checks all enabled schedules and runs any that are due at `Utc::now()`.
+    /// Checks this machine's enabled tasks and runs any that are due at `Utc::now()`.
     pub async fn tick_schedules(self: &Arc<Self>) {
         let now = Utc::now();
+        let here = self.role_home();
         let due: Vec<Uuid> = self
             .list_schedules()
             .into_iter()
-            .filter(|s| s.enabled && is_schedule_due(&s.schedule, s.tz.as_deref(), s.last_run_at, now))
+            .filter(|s| {
+                s.enabled
+                    && !s.running
+                    && s.home == Some(here)
+                    && is_schedule_due(&s.schedule, s.tz.as_deref(), s.last_run_at, now)
+            })
             .map(|s| s.id)
             .collect();
         for id in due {
@@ -3097,6 +3290,188 @@ mod tests {
         assert_eq!(back.repo_path, pc_repo);
         assert_eq!(back.home, Some(ChatHome::Pc));
         assert_eq!(back.parked_location.as_ref().map(|l| l.repo_path.clone()), Some(moved.repo_path.clone()));
+    }
+
+    fn task(name: &str, schedule: &str, repo: &str) -> ScheduledAgent {
+        ScheduledAgent {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            schedule: schedule.into(),
+            prompt: "do it".into(),
+            repo_path: repo.into(),
+            driver: DriverKind::Mock,
+            enabled: true,
+            last_run_at: None,
+            last_summary: None,
+            home: None,
+            tz: None,
+            updated_at: None,
+            running: false,
+            parked_repo_path: None,
+            deleted_at: None,
+        }
+    }
+
+    fn stored(engine: &OxideEngine, id: Uuid) -> ScheduledAgent {
+        engine.schedules_for_sync().into_iter().find(|s| s.id == id).expect("task")
+    }
+
+    #[test]
+    fn new_task_defaults_to_the_server_and_stamps_zone() {
+        let (pc, root) = sync_engine(MachineRole::Pc);
+        let mut t = task("a", "daily 09:00", &root.display().to_string());
+        t.tz = Some("America/Vancouver".into());
+        let saved = pc.upsert_schedule(t).expect("save");
+        assert_eq!(saved.home, Some(ChatHome::Server));
+        assert_eq!(saved.tz.as_deref(), Some("America/Vancouver"));
+        assert!(saved.updated_at.is_some());
+        let plain = pc.upsert_schedule(task("b", "daily 09:00", "/x")).expect("save");
+        assert_eq!(plain.tz, local_tz_name(), "no zone sent: this machine's");
+    }
+
+    #[test]
+    fn editing_without_new_timing_keeps_the_zone() {
+        let (pc, _) = sync_engine(MachineRole::Pc);
+        let mut t = task("a", "daily 09:00", "/x");
+        t.tz = Some("America/Vancouver".into());
+        let mut saved = pc.upsert_schedule(t).expect("save");
+        saved.enabled = false;
+        saved.tz = Some("Europe/Berlin".into());
+        assert_eq!(pc.upsert_schedule(saved.clone()).expect("edit").tz.as_deref(), Some("America/Vancouver"));
+        saved.schedule = "daily 10:00".into();
+        assert_eq!(pc.upsert_schedule(saved).expect("retime").tz.as_deref(), Some("Europe/Berlin"));
+    }
+
+    #[test]
+    fn pinning_old_tasks_gives_this_machine_and_zone() {
+        let (pc, _) = sync_engine(MachineRole::Pc);
+        let old = task("old", "daily 09:00", "/x");
+        pc.save_schedules(std::slice::from_ref(&old)).expect("seed");
+        pc.pin_schedule_homes();
+        let got = stored(&pc, old.id);
+        assert_eq!(got.home, Some(ChatHome::Pc));
+        assert_eq!(got.tz, local_tz_name());
+        assert_eq!(got.updated_at, None, "pinning is not an edit");
+    }
+
+    #[test]
+    fn deleted_task_stays_deleted_after_older_copy_arrives() {
+        let (pc, _) = sync_engine(MachineRole::Pc);
+        let saved = pc.upsert_schedule(task("a", "every 5m", "/x")).expect("save");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        pc.delete_schedule(saved.id).expect("delete");
+        pc.merge_schedules(vec![saved], |_| true);
+        assert!(pc.list_schedules().is_empty());
+        assert!(stored(&pc, pc.schedules_for_sync()[0].id).deleted_at.is_some());
+    }
+
+    #[test]
+    fn newer_copy_wins_both_ways() {
+        let (pc, _) = sync_engine(MachineRole::Pc);
+        let (server, _) = sync_engine(MachineRole::Server);
+        let saved = pc.upsert_schedule(task("a", "every 5m", "/x")).expect("save");
+        assert!(server.merge_schedules(pc.schedules_for_sync(), |_| true));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut edit = stored(&server, saved.id);
+        edit.name = "renamed".into();
+        server.upsert_schedule(edit).expect("edit");
+        assert!(pc.merge_schedules(server.schedules_for_sync(), |_| true));
+        assert_eq!(stored(&pc, saved.id).name, "renamed");
+        assert!(!server.merge_schedules(pc.schedules_for_sync(), |_| true), "already equal");
+        assert!(!pc.merge_schedules(server.schedules_for_sync(), |_| true));
+    }
+
+    #[test]
+    fn move_parks_and_restores_the_folder() {
+        let (server, _) = sync_engine(MachineRole::Server);
+        let mut t = task("a", "every 5m", "C:\\proj");
+        t.home = Some(ChatHome::Pc);
+        let saved = server.upsert_schedule(t).expect("save");
+        let moved = server.move_schedule(saved.id, ChatHome::Server).expect("to server");
+        assert_eq!(moved.home, Some(ChatHome::Server));
+        assert_eq!(moved.repo_path, "");
+        assert_eq!(moved.parked_repo_path.as_deref(), Some("C:\\proj"));
+        let back = server.move_schedule(saved.id, ChatHome::Pc).expect("to pc");
+        assert_eq!(back.repo_path, "C:\\proj");
+        assert_eq!(back.parked_repo_path, None, "nothing of the server's to park");
+    }
+
+    #[test]
+    fn move_refused_while_running() {
+        let (server, _) = sync_engine(MachineRole::Server);
+        let mut t = task("a", "every 5m", "/x");
+        t.home = Some(ChatHome::Server);
+        t.running = true;
+        server.save_schedules(std::slice::from_ref(&t)).expect("seed");
+        let err = server.move_schedule(t.id, ChatHome::Pc).expect_err("busy");
+        assert!(err.to_string().contains("this task is running"), "{err}");
+    }
+
+    #[test]
+    fn stale_run_mark_of_this_machine_is_cleared_at_start() {
+        let (server, _) = sync_engine(MachineRole::Server);
+        let mut mine = task("mine", "every 5m", "/x");
+        mine.home = Some(ChatHome::Server);
+        mine.running = true;
+        let mut theirs = task("theirs", "every 5m", "/x");
+        theirs.home = Some(ChatHome::Pc);
+        theirs.running = true;
+        server.save_schedules(&[mine.clone(), theirs.clone()]).expect("seed");
+        server.clear_stale_runs();
+        assert!(!stored(&server, mine.id).running);
+        assert!(stored(&server, theirs.id).running, "the PC's run is the PC's to end");
+    }
+
+    #[test]
+    fn merge_keeps_local_folder_when_incoming_one_is_refused() {
+        let (server, _) = sync_engine(MachineRole::Server);
+        let saved = server.upsert_schedule(task("a", "every 5m", "/ok/proj")).expect("save");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut theirs = saved.clone();
+        theirs.name = "renamed".into();
+        theirs.repo_path = "/etc".into();
+        theirs.updated_at = Some(Utc::now());
+        assert!(server.merge_schedules(vec![theirs], |p| p.starts_with("/ok")));
+        let got = stored(&server, saved.id);
+        assert_eq!(got.name, "renamed");
+        assert_eq!(got.repo_path, "/ok/proj");
+    }
+
+    #[tokio::test]
+    async fn tick_runs_only_tasks_homed_here() {
+        let (server, root) = sync_engine(MachineRole::Server);
+        let mut pc_task = task("pc job", "every 1m", "/x");
+        pc_task.home = Some(ChatHome::Pc);
+        let mut here = task("server job", "every 1m", "");
+        here.home = Some(ChatHome::Server);
+        server.save_schedules(&[pc_task, here]).expect("seed");
+        server.tick_schedules().await;
+        let mut names = vec![];
+        for _ in 0..50 {
+            names = server.list_sessions().await.into_iter().map(|s| s.name).collect::<Vec<_>>();
+            if !names.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(names, vec!["[SCHED] server job".to_string()]);
+        let s = server.list_sessions().await.remove(0);
+        assert!(s.repo_path.starts_with(&root.join("work").display().to_string()), "{}", s.repo_path);
+    }
+
+    #[tokio::test]
+    async fn run_stamps_start_and_clears_running() {
+        let (server, root) = sync_engine(MachineRole::Server);
+        let mut t = task("a", "every 5m", &root.display().to_string());
+        t.home = Some(ChatHome::Server);
+        let saved = server.upsert_schedule(t).expect("save");
+        let ran = server.run_scheduled_agent(saved.id).await.expect("run");
+        assert!(!ran.running);
+        let chat = server.list_sessions().await.remove(0);
+        let started = ran.last_run_at.expect("stamped");
+        assert!(started <= chat.created_at, "stamped when the run starts");
+        assert!(ran.last_summary.is_some());
+        assert!(ran.updated_at > saved.updated_at, "the result syncs");
     }
 
     fn at(s: &str) -> chrono::DateTime<Utc> {
