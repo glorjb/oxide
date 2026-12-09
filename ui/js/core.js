@@ -272,6 +272,12 @@
         state.sessions = state.sessions.filter(s => s.id !== msg.session_id);
         if (state.activeId === msg.session_id) state.activeId = state.sessions.find(s => !s.archived)?.id || state.sessions[0]?.id || null;
         renderAll();
+      } else if (msg.event === 'schedules_changed') {
+        // Saved, run or moved here, on the phone or on the other machine.
+        api('/api/schedules').then(list => {
+          state.schedules = list || [];
+          if (state.settingsOpen) renderSettings();
+        }).catch(() => {});
       } else if (msg.event === 'peer_status') {
         state.peer = { ...(state.peer || {}), pc_online: msg.pc_online, queued: msg.queued || {} };
         renderFleet();

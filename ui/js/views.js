@@ -599,6 +599,8 @@
     const driver = document.getElementById('sch-drv')?.value || 'auto';
     const prompt = document.getElementById('sch-prompt')?.value.trim();
     if (!name || !prompt) { toast('Name and prompt are required'); return; }
+    const home = syncOn() ? (document.getElementById('sch-home')?.value || 'server') : null;
+    const here = state.peer?.role === 'server' ? 'server' : 'pc';
     try {
       await api('/api/schedules', {
         method: 'POST',
@@ -607,9 +609,12 @@
           name,
           schedule,
           prompt,
-          repo_path: state.activeWorkspacePath || state.fsDir || '.',
+          // A task on the other machine starts in that machine's default folder.
+          repo_path: !home || home === here ? (state.activeWorkspacePath || state.fsDir || '.') : '',
           driver,
-          enabled: true
+          enabled: true,
+          tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          ...(home ? { home } : {})
         })
       });
       state.schedules = await api('/api/schedules');
@@ -628,13 +633,47 @@
   }
 
   async function runScheduleNow(id) {
-    toast('Running scheduled agent…');
     try {
-      await api('/api/schedules/' + id + '/run', { method: 'POST' });
+      const r = await api('/api/schedules/' + id + '/run', { method: 'POST' });
+      toast(r?.status === 'forwarded' ? 'Started on the other machine; the result opens as a [SCHED] chat' : 'Started; the result opens as a [SCHED] chat');
+    } catch (e) { toast('Run error: ' + e.message); }
+  }
+
+  async function moveSchedule(id, to) {
+    try {
+      await api('/api/schedules/' + id + '/home', { method: 'POST', body: JSON.stringify({ to }) });
       state.schedules = await api('/api/schedules');
       renderSettings();
-      toast('Scheduled agent finished');
-    } catch (e) { toast('Run error: ' + e.message); }
+      toast('Now runs on the ' + (to === 'pc' ? 'PC' : 'server'));
+    } catch (e) { toast('Move error: ' + e.message); }
+  }
+
+  /** Whether the machine `h` can be reached right now (this one always can). */
+  function machineUp(h) {
+    const here = state.peer?.role === 'server' ? 'server' : 'pc';
+    if (h === here) return true;
+    return here === 'server' ? !!state.peer?.pc_online : !!state.peer?.connected;
+  }
+
+  function scheduleRow(sc) {
+    const h = homeOf(sc);
+    const other = h === 'pc' ? 'server' : 'pc';
+    const otherName = other === 'pc' ? 'PC' : 'SERVER';
+    const last = sc.last_run_at ? 'ran ' + new Date(sc.last_run_at).toLocaleString() : 'not run yet';
+    return `
+            <div class="box" style="padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px;">
+              <div style="min-width:0;">
+                ${syncOn() ? homePill(sc) : ''}<strong>${esc(sc.name)}</strong> <span class="badge">${esc(sc.schedule)}</span> <span class="muted">${esc(driverLabel(sc.driver))}</span>
+                ${sc.running ? '<span class="badge">RUNNING</span>' : ''}
+                <div class="muted" style="font-size:10px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(sc.prompt)}</div>
+                <div class="muted" style="font-size:10px; margin-top:2px;">${esc(last)}${sc.tz ? ' · ' + esc(sc.tz) : ''}${sc.last_summary ? ' · ' + esc(sc.last_summary) : ''}</div>
+              </div>
+              <span class="row" style="gap:4px; flex-shrink:0;">
+                <button class="act" onclick="runScheduleNow('${sc.id}')" ${sc.running ? 'disabled' : ''}>▶ RUN</button>
+                ${syncOn() ? `<button class="act" onclick="moveSchedule('${sc.id}', '${other}')" ${machineUp(other) && !sc.running ? '' : 'disabled'} title="${machineUp(other) ? '' : otherName + ' is offline'}">→ ${otherName}</button>` : ''}
+                <button class="act" onclick="deleteSchedule('${sc.id}')">×</button>
+              </span>
+            </div>`;
   }
 
   async function refreshPcWindows() {
@@ -1318,24 +1357,16 @@
               <option value="auto">AUTO</option>
               ${RACE_DRIVERS.map(d => `<option value="${d}">${esc(driverLabel(d))}</option>`).join('')}
             </select>
+            ${syncOn() ? `<select id="sch-home" class="pill" style="font-size:10px;" title="Runs on">
+              <option value="server" ${machineUp('server') ? '' : 'disabled'}>RUNS ON SERVER</option>
+              <option value="pc" ${machineUp('pc') ? '' : 'disabled'}>RUNS ON PC</option>
+            </select>` : ''}
           </div>
           <div class="row" style="gap:6px;">
             <input id="sch-prompt" placeholder="Prompt to run (e.g. Run tests and summarize any failures)" style="flex:1; padding:5px 8px; font-size:11px;" />
             <button class="pill pill-primary" onclick="addSchedule()">+ ADD</button>
           </div>
-          ${(state.schedules || []).map(sc => `
-            <div class="box" style="padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px;">
-              <div style="min-width:0;">
-                <strong>${esc(sc.name)}</strong> <span class="badge">${esc(sc.schedule)}</span> <span class="muted">${esc(driverLabel(sc.driver))}</span>
-                <div class="muted" style="font-size:10px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(sc.prompt)}</div>
-                ${sc.last_summary ? `<div class="muted" style="font-size:10px; margin-top:2px;">Last: ${esc(sc.last_summary)}</div>` : ''}
-              </div>
-              <span class="row" style="gap:4px; flex-shrink:0;">
-                <button class="act" onclick="runScheduleNow('${sc.id}')">▶ RUN</button>
-                <button class="act" onclick="deleteSchedule('${sc.id}')">×</button>
-              </span>
-            </div>
-          `).join('') || '<div class="muted" style="font-size:11px;">No scheduled agents yet.</div>'}
+          ${(state.schedules || []).map(scheduleRow).join('') || '<div class="muted" style="font-size:11px;">No scheduled agents yet.</div>'}
         </div>`;
     }
   }
