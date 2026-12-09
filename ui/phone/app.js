@@ -18,6 +18,7 @@ const S = {
   // Chat sync: which machine this phone talks to, whether the PC is linked, prompts held for it.
   peer: { role: 'pc', configured: false, pc_online: false, queued: {} },
   held: {}, // session id → texts the server holds until the PC is back
+  schedules: [], schedOpen: false, // scheduled tasks screen
 };
 const HOME_LABEL = { server: 'SERVER', pc: 'PC' };
 const $ = (sel) => document.querySelector(sel);
@@ -253,6 +254,9 @@ function onEvent(m) {
       render(); break;
     case 'pc_control_halted':
       toast('PC control is off.'); break;
+    case 'schedules_changed':
+      if (S.schedOpen) loadSchedules().then(() => { if (S.schedOpen && !S.current) renderSchedules(); });
+      break;
     case 'peer_status':
       S.peer = { ...S.peer, pc_online: m.pc_online, queued: m.queued || {} };
       for (const id of Object.keys(S.held)) if (!S.peer.queued[id]) delete S.held[id];
@@ -282,7 +286,7 @@ async function flushOutbox() {
 /* ---------- rendering ---------- */
 function render() {
   if (!store.token) return renderPair();
-  if (S.current) renderChat(false); else renderList();
+  if (S.current) renderChat(false); else if (S.schedOpen) renderSchedules(); else renderList();
 }
 
 function statusPill(s) {
@@ -578,6 +582,8 @@ function openMenu() {
   const chat = S.current;
   const bg = sheet(`
     ${chatMenuHtml(chat)}
+    <button class="btn block" id="open-sched">SCHEDULED TASKS</button>
+    <div class="sheet-gap"></div>
     <h2>THIS PHONE</h2>
     <div class="muted small" style="margin-bottom:14px;">${esc(d.name || 'Phone')} · ${d.scope === 'full' ? 'full access' : 'chat only'} · ${S.online ? 'connected' : 'offline'}</div>
     <label class="field"><span>Size</span>
@@ -588,6 +594,7 @@ function openMenu() {
     <div class="muted small" style="margin:14px 0;">To add this to your home screen, use your browser's menu → <b>Install app</b> or <b>Add to Home Screen</b>.</div>
     <button class="btn danger block" id="unpair">FORGET THIS PC</button>
     <div class="muted small" style="margin-top:8px;">To cut access completely, remove this phone in OXIDE → Settings → DEVICES on your PC.</div>`);
+  bg.querySelector('#open-sched').onclick = () => { bg.remove(); openSchedules(); };
   const mv = bg.querySelector('#move-home');
   if (mv) mv.onclick = async () => {
     mv.disabled = true;
@@ -611,22 +618,180 @@ function openMenu() {
   };
 }
 
+/* ---------- scheduled tasks ---------- */
+// Tasks that start a chat on a timer. Each runs on one machine (its home); the list is the
+// same on the PC and the server.
+const TIMING_HINT = 'daily 09:00 · every 30m · 0 9 * * *';
+const here = () => (S.peer.role === 'server' ? 'server' : 'pc');
+const schedHome = (t) => t.home || here();
+const machineName = (h) => (h === 'pc' ? 'your PC' : 'the server');
+
+async function loadSchedules() {
+  try { S.schedules = await api('/api/schedules'); }
+  catch (e) { if (!(e instanceof Unpaired)) toast(e.message); }
+}
+
+async function openSchedules() {
+  S.current = null;
+  S.schedOpen = true;
+  history.pushState({ sched: true }, '');
+  renderSchedules();
+  await loadSchedules();
+  if (S.schedOpen) renderSchedules();
+}
+
+function closeSchedules() {
+  S.schedOpen = false;
+  renderList();
+}
+
+function schedPills(t) {
+  const h = schedHome(t);
+  const home = syncOn() ? `<span class="pill home ${h}">${HOME_LABEL[h]}</span>` : '';
+  const state = t.running ? '<span class="pill busy">RUNNING</span>' : t.enabled ? '' : '<span class="pill">OFF</span>';
+  return home + state;
+}
+
+function schedRows() {
+  const list = [...(S.schedules || [])].sort((a, b) => a.name.localeCompare(b.name));
+  if (!list.length) return '<div class="empty">No scheduled tasks yet. Tap + NEW.</div>';
+  return list.map(t => `
+    <button class="row" data-sched="${esc(t.id)}">
+      <div class="main">
+        <div class="name">${esc(t.name)}</div>
+        <div class="sub">${esc(t.schedule)} · ${esc(DRIVER_NAME[t.driver] || t.driver)} · ${t.last_run_at ? 'ran ' + ago(t.last_run_at) : 'not run yet'}</div>
+        ${t.last_summary ? `<div class="sub">${esc(t.last_summary)}</div>` : ''}
+      </div>
+      ${schedPills(t)}
+    </button>`).join('');
+}
+
+function renderSchedules() {
+  $('#composer')?.remove();
+  setHeader({ title: 'SCHEDULED', back: true, home: false });
+  view.innerHTML = `
+    <div class="fab-row">
+      <div class="muted small grow">Tasks that start a chat on a timer.</div>
+      <button class="btn primary" id="new-sched">+ NEW</button>
+    </div>
+    <div id="list">${schedRows()}</div>`;
+  $('#new-sched').onclick = () => openSchedule(null);
+}
+
+// Folders a task on `target` can use: that machine's default folder, folders of its chats.
+function schedFolders(target, current) {
+  const seen = new Set();
+  const out = [['', `Default folder on ${machineName(target)}`]];
+  for (const s of S.sessions) {
+    const p = s.repo_path;
+    if (!p || (syncOn() && homeOf(s) !== target) || seen.has(p)) continue;
+    seen.add(p);
+    out.push([p, p.split(/[\\/]/).pop() + ' — ' + cleanPath(p)]);
+  }
+  if (current && !seen.has(current)) out.push([current, cleanPath(current)]);
+  return out;
+}
+
+function openSchedule(t) {
+  const isNew = !t;
+  const task = t || { name: '', schedule: 'daily 09:00', prompt: '', repo_path: '', driver: 'claude_cli', enabled: true };
+  let target = isNew ? (syncOn() ? 'server' : here()) : schedHome(task);
+  const pcUp = S.peer.role === 'server' ? S.peer.pc_online : true;
+  const serverUp = S.peer.role === 'server' ? true : !!S.peer.connected;
+  const other = target === 'pc' ? 'server' : 'pc';
+  const otherUp = other === 'pc' ? pcUp : serverUp;
+  const folderOptions = () => schedFolders(target, isNew ? '' : task.repo_path)
+    .map(([p, n]) => `<option value="${esc(p)}" ${p === (isNew ? '' : task.repo_path) ? 'selected' : ''}>${esc(n)}</option>`).join('');
+  const bg = sheet(`
+    <h2>${isNew ? 'NEW SCHEDULED TASK' : 'SCHEDULED TASK'}</h2>
+    <form id="sched-form">
+      ${isNew && syncOn() ? `<label class="field"><span>Runs on</span>
+        <div class="seg two" id="st-on">
+          <button type="button" class="btn ${target === 'server' ? 'primary' : ''}" data-on="server" ${serverUp ? '' : 'disabled'}>SERVER</button>
+          <button type="button" class="btn ${target === 'pc' ? 'primary' : ''}" data-on="pc" ${pcUp ? '' : 'disabled'}>PC${pcUp ? '' : ' · OFFLINE'}</button>
+        </div></label>` : ''}
+      ${!isNew && syncOn() ? `<div class="muted small sheet-note">Runs on ${machineName(target)}.${task.running ? ' Running now.' : ''}</div>` : ''}
+      <label class="field"><span>Name</span><input id="st-name" maxlength="80" value="${esc(task.name)}" required></label>
+      <label class="field"><span>When</span><input id="st-when" value="${esc(task.schedule)}" placeholder="${TIMING_HINT}" required>
+        <span class="muted small">${TIMING_HINT}. Times are in your phone's time zone.</span></label>
+      <label class="field"><span>What to do</span><textarea id="st-prompt" rows="4" required>${esc(task.prompt)}</textarea></label>
+      <label class="field"><span id="st-folder-label">Folder on ${machineName(target)}</span>
+        <select id="st-folder">${folderOptions()}</select></label>
+      <label class="field"><span>Agent</span>
+        <select id="st-driver">${DRIVERS.map(([k, v]) => `<option value="${k}" ${k === task.driver ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
+      <label class="check"><input type="checkbox" id="st-on-off" ${task.enabled ? 'checked' : ''}> On</label>
+      <button class="btn primary block" type="submit">SAVE</button>
+      ${isNew ? '' : `
+        <div class="sheet-gap"></div>
+        <button type="button" class="btn block" id="st-run" ${task.running ? 'disabled' : ''}>RUN NOW</button>
+        ${syncOn() ? `<button type="button" class="btn block" id="st-move" ${otherUp && !task.running ? '' : 'disabled'}>MOVE TO ${HOME_LABEL[other]}${otherUp ? '' : ' · OFFLINE'}</button>` : ''}
+        <button type="button" class="btn danger block" id="st-delete">DELETE</button>`}
+    </form>`);
+  const q = (sel) => bg.querySelector(sel);
+  bg.querySelectorAll('[data-on]').forEach(b => b.onclick = () => {
+    target = b.dataset.on;
+    bg.querySelectorAll('[data-on]').forEach(x => x.classList.toggle('primary', x === b));
+    q('#st-folder').innerHTML = folderOptions();
+    q('#st-folder-label').textContent = 'Folder on ' + machineName(target);
+  });
+  const act = async (fn, done) => {
+    try { await fn(); bg.remove(); if (done) toast(done); await loadSchedules(); if (S.schedOpen) renderSchedules(); }
+    catch (e) { if (!(e instanceof Unpaired)) toast(e.message); }
+  };
+  q('#sched-form').onsubmit = (e) => {
+    e.preventDefault();
+    const body = {
+      ...(isNew ? {} : task),
+      id: isNew ? '00000000-0000-0000-0000-000000000000' : task.id,
+      name: q('#st-name').value.trim(),
+      schedule: q('#st-when').value.trim(),
+      prompt: q('#st-prompt').value.trim(),
+      repo_path: q('#st-folder').value,
+      driver: q('#st-driver').value,
+      enabled: q('#st-on-off').checked,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      ...(isNew && syncOn() ? { home: target } : {}),
+    };
+    act(() => api('/api/schedules', { method: 'POST', body: JSON.stringify(body) }), 'Saved.');
+  };
+  if (isNew) return;
+  q('#st-run').onclick = () => act(
+    () => api(`/api/schedules/${task.id}/run`, { method: 'POST' }),
+    `Starting on ${machineName(target)}. The result opens as a [SCHED] chat.`);
+  const mv = q('#st-move');
+  if (mv) mv.onclick = () => act(
+    () => api(`/api/schedules/${task.id}/home`, { method: 'POST', body: JSON.stringify({ to: other }) }),
+    `Now runs on ${machineName(other)}.`);
+  q('#st-delete').onclick = () => {
+    if (!confirm(`Delete “${task.name}”?`)) return;
+    act(() => api(`/api/schedules/${task.id}`, { method: 'DELETE' }), 'Deleted.');
+  };
+}
+
 /* ---------- global handlers ---------- */
 document.addEventListener('click', (e) => {
   const open = e.target.closest('[data-open]');
   if (open) { openChat(open.dataset.open); return; }
+  const sch = e.target.closest('[data-sched]');
+  if (sch) { const t = S.schedules.find(x => x.id === sch.dataset.sched); if (t) openSchedule(t); return; }
   const dec = e.target.closest('[data-decide]');
   if (dec) decide(dec.closest('[data-gate]').dataset.gate, dec.dataset.decide, dec);
 });
-$('#back-btn').onclick = () => (history.state?.chat ? history.back() : closeChat());
+$('#back-btn').onclick = () => {
+  if (history.state?.chat || history.state?.sched) return history.back();
+  if (S.current) closeChat(); else if (S.schedOpen) closeSchedules();
+};
 $('#menu-btn').onclick = openMenu;
 $('#halt-btn').onclick = async () => {
   try { await api('/api/pc-control/halt', { method: 'POST' }); toast('PC control stopped.'); }
   catch (e) { if (!(e instanceof Unpaired)) toast(e.message); }
 };
-window.addEventListener('popstate', () => { if (S.current) closeChat(); });
+window.addEventListener('popstate', () => {
+  if (S.current) { S.current = null; $('#composer')?.remove(); render(); }
+  else if (S.schedOpen) closeSchedules();
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden && store.token) { connect(); refresh(); } });
-setInterval(() => { if (!S.current && store.token) renderListTimesOnly(); }, 60000);
+setInterval(() => { if (!S.current && !S.schedOpen && store.token) renderListTimesOnly(); }, 60000);
 function renderListTimesOnly() { if (!document.querySelector('#find')?.value) render(); }
 
 function start() {
