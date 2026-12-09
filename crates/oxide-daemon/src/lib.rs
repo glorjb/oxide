@@ -255,6 +255,8 @@ pub async fn spawn_daemon_with_role(
     let store = OxideStore::open_file(&db_path)?;
     let engine = OxideEngine::new(store, Some(home.clone()))?;
     engine.set_role(role);
+    // A scheduled task of this machine still marked running was cut off by the last exit.
+    engine.clear_stale_runs();
 
     // Bind before touching the token file, so a second instance that fails to bind
     // can't overwrite the running daemon's token.
@@ -2124,6 +2126,72 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3, "stops once it works");
         let never = until_ok(|| async { false }, std::iter::repeat(std::time::Duration::from_millis(1)).take(2)).await;
         assert!(!never, "gives up after the last delay");
+    }
+
+    // ===== Scheduled tasks over the link =====
+
+    fn sched(name: &str, home: &str, repo: &str) -> oxide_protocol::ScheduledAgent {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": name, "schedule": "daily 09:00", "prompt": "do it",
+            "repo_path": repo, "driver": "mock", "home": home, "tz": "America/Vancouver"
+        }))
+        .expect("task")
+    }
+
+    fn task_on(n: &Node, id: Uuid) -> Option<oxide_protocol::ScheduledAgent> {
+        n.state.engine.list_schedules().into_iter().find(|s| s.id == id)
+    }
+
+    #[tokio::test]
+    async fn task_made_on_the_pc_appears_on_the_server() {
+        let (server, pc) = spawn_pair().await;
+        let t = pc.state.engine.upsert_schedule(sched("nightly", "pc", "")).expect("save");
+        assert!(eventually(5, || async { task_on(&server, t.id).is_some() }).await);
+        assert_eq!(task_on(&server, t.id).unwrap().home, Some(oxide_protocol::ChatHome::Pc));
+    }
+
+    #[tokio::test]
+    async fn task_edit_on_the_server_reaches_the_pc() {
+        let (server, pc) = spawn_pair().await;
+        let t = pc.state.engine.upsert_schedule(sched("nightly", "pc", "")).expect("save");
+        assert!(eventually(5, || async { task_on(&server, t.id).is_some() }).await);
+        let mut edit = task_on(&server, t.id).unwrap();
+        edit.name = "renamed".into();
+        server.state.engine.upsert_schedule(edit).expect("edit");
+        assert!(eventually(5, || async { task_on(&pc, t.id).is_some_and(|x| x.name == "renamed") }).await);
+    }
+
+    #[tokio::test]
+    async fn task_deleted_on_one_side_is_gone_on_both() {
+        let (server, pc) = spawn_pair().await;
+        let t = pc.state.engine.upsert_schedule(sched("nightly", "server", "")).expect("save");
+        assert!(eventually(5, || async { task_on(&server, t.id).is_some() }).await);
+        pc.state.engine.delete_schedule(t.id).expect("delete");
+        assert!(eventually(5, || async { task_on(&server, t.id).is_none() }).await);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(task_on(&pc, t.id).is_none(), "not revived by the server's copy");
+    }
+
+    #[tokio::test]
+    async fn pc_task_runs_on_the_pc_when_started_from_the_server() {
+        let (server, pc) = spawn_pair().await;
+        let dir = pc.home.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = pc.state.engine.upsert_schedule(sched("pc job", "pc", &dir.display().to_string())).expect("save");
+        assert!(eventually(5, || async { task_on(&server, t.id).is_some() }).await);
+        assert!(peer::forward_run_schedule(&server.state, t.id));
+        assert!(eventually(5, || async {
+            pc.state.engine.list_sessions().await.iter().any(|s| s.name == "[SCHED] pc job" && pc.state.engine.is_local_home(s))
+        }).await);
+        assert!(eventually(5, || async { task_on(&server, t.id).is_some_and(|x| x.last_run_at.is_some()) }).await, "the run reaches the server");
+    }
+
+    #[tokio::test]
+    async fn task_folder_from_the_link_outside_default_is_not_taken() {
+        let (server, pc) = spawn_pair().await;
+        let t = pc.state.engine.upsert_schedule(sched("escape", "server", "/etc")).expect("save");
+        assert!(eventually(5, || async { task_on(&server, t.id).is_some() }).await);
+        assert_eq!(task_on(&server, t.id).unwrap().repo_path, "", "the server picks its own folder");
     }
 
     // ===== Review fixes: link robustness =====

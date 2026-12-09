@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use oxide_core::storage::StoreChange;
 use oxide_core::OxideEngine;
-use oxide_protocol::{ApprovalDecision, AutonomyMode, ChatHome, CreateSessionRequest, MachineRole, OxideEvent, SendPromptRequest, Session};
+use oxide_protocol::{ApprovalDecision, AutonomyMode, ChatHome, CreateSessionRequest, MachineRole, OxideEvent, ScheduledAgent, SendPromptRequest, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,6 +70,10 @@ pub enum PeerFrame {
     MoveHome { session_id: Uuid, to: ChatHome },
     /// A live event of a chat the sender is home of (streaming text, tasks, gates).
     Live { event: Box<OxideEvent> },
+    /// The sender's whole list of scheduled tasks, deletions included.
+    Schedules { list: Vec<ScheduledAgent> },
+    /// Run a scheduled task the receiver is home of, now.
+    RunSchedule { id: Uuid },
 }
 
 /// A prompt the server holds for a PC chat while the PC is offline (kept in the database).
@@ -443,6 +447,21 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
                 tracing::warn!("move of chat {session_id} refused: {e}");
             }
         }
+        PeerFrame::Schedules { list } => {
+            let root = default_folder(&st.engine);
+            st.engine.merge_schedules(list, |p| inside(p, &root));
+        }
+        PeerFrame::RunSchedule { id } => {
+            let here = st.engine.role_home();
+            if st.engine.list_schedules().iter().any(|s| s.id == id && s.home == Some(here)) {
+                let engine = st.engine.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = engine.run_scheduled_agent(id).await {
+                        tracing::warn!("scheduled task {id} asked for by the other machine: {e}");
+                    }
+                });
+            }
+        }
         PeerFrame::Live { event } => {
             // Only the chat's home relays its live events; one that claims to be ours is dropped
             // so a disagreement about the home can never bounce events back and forth.
@@ -454,6 +473,11 @@ async fn handle_frame(st: &AppState, tx: &mpsc::UnboundedSender<Out>, frame: Pee
             st.engine.emit_external(*event);
         }
     }
+}
+
+/// Asks the other machine to run one of its scheduled tasks now. False when it is offline.
+pub fn forward_run_schedule(st: &AppState, id: Uuid) -> bool {
+    st.peer.send_frame(&PeerFrame::RunSchedule { id })
 }
 
 pub fn home_folder() -> String {
@@ -513,6 +537,12 @@ async fn relay_live(st: AppState, tx: mpsc::UnboundedSender<Out>) {
             }
             OxideEvent::SessionDeleted { session_id } => {
                 home_here.remove(session_id);
+                continue;
+            }
+            OxideEvent::SchedulesChanged => {
+                // Also after taking in the other side's list: it then gets our merged copy
+                // (one round, as an unchanged list changes nothing and sends nothing back).
+                send(&tx, &PeerFrame::Schedules { list: st.engine.schedules_for_sync() });
                 continue;
             }
             OxideEvent::PcControlHalted { .. } => {
@@ -707,6 +737,8 @@ async fn run_link(st: AppState, mut incoming: mpsc::UnboundedReceiver<String>, t
     }
     let tombstones = st.engine.tombstones().unwrap_or_default();
     send(&tx, &PeerFrame::Hello { manifest, tombstones });
+    st.engine.pin_schedule_homes();
+    send(&tx, &PeerFrame::Schedules { list: st.engine.schedules_for_sync() });
     let fwd = tokio::spawn(forward_changes(st.clone(), tx.clone(), changes));
     let live = tokio::spawn(relay_live(st.clone(), tx.clone()));
     flush_queue(&st, &tx).await;
