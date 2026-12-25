@@ -1,7 +1,7 @@
 //! Subscription usage probes.
 //!
-//! Reads what the CLIs themselves record on disk; never calls their servers and never
-//! touches credentials.
+//! Reads what the CLIs themselves record on disk or print; never calls their servers and
+//! never touches credentials.
 //!
 //! * **Codex CLI** writes `rate_limits` (used %, window length, `resets_at`) into every
 //!   `~/.codex/sessions/**/rollout-*.jsonl` token-count event: these are *live* numbers.
@@ -9,7 +9,8 @@
 //!   `~/.claude/projects/**/*.jsonl`. The 5-hour window starts at the first message after
 //!   the previous window ended, so the reset time and tokens-in-window are *estimated*
 //!   exactly from those logs. When a limit is hit it also records `rate_limit_info` with
-//!   `resetsAt`, which we treat as live. The remaining % is only known if you calibrate it.
+//!   `resetsAt`, which we treat as live. The remaining % comes from Claude Code's own `/usage`
+//!   command ([`ask_claude`]), which answers without sending a message.
 //! * **Gemini CLI** has a daily request quota that resets at midnight Pacific.
 //!
 //! User calibrations (manual % and weekly reset instants) are merged on top.
@@ -51,6 +52,7 @@ pub fn user_home() -> Option<PathBuf> {
 /// Builds the snapshot list shown in the UI.
 pub fn probe_all(
     home: Option<&Path>,
+    claude: Option<&ClaudeUsage>,
     today_usd: f64,
     manual: &[ManualLimit],
     api_keys: &ApiKeyPresence,
@@ -59,7 +61,7 @@ pub fn probe_all(
     let find = |p: &str| manual.iter().find(|m| m.provider == p);
 
     let mut out = vec![
-        claude_snapshot(home, find("Claude Code"), now),
+        claude_snapshot(home, claude, find("Claude Code"), now),
         codex_snapshot(home, find("Codex CLI"), now),
         gemini_snapshot(home, find("Gemini CLI"), now),
         plain_cli("Antigravity CLI", DriverKind::AntigravityCli, "agy"),
@@ -301,7 +303,78 @@ struct LimitHit {
     resets_at: DateTime<Utc>,
 }
 
-fn claude_snapshot(home: Option<&Path>, manual: Option<&ManualLimit>, now: DateTime<Utc>) -> QuotaSnapshot {
+/// What Claude Code's `/usage` said: per window, percent used and when it resets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeUsage {
+    pub asked_at: DateTime<Utc>,
+    pub session: Option<(f32, Option<DateTime<Utc>>)>,
+    pub week: Option<(f32, Option<DateTime<Utc>>)>,
+}
+
+/// The first Claude Code release known to answer `/usage` in print mode. An older one might
+/// take the text for a real message, which would use up some of the very limit we ask about.
+const USAGE_SINCE: [u32; 3] = [2, 1, 341];
+
+/// Asks the installed Claude Code for the plan's limits. It runs no model and costs nothing.
+/// `None` when it is missing, too old, signed in with an API key, or does not answer.
+pub async fn ask_claude(work_dir: &Path) -> Option<ClaudeUsage> {
+    let bin = resolve_cli_binary("claude")?;
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let mut cmd = crate::drivers::build_cli_command(&bin, &args);
+        cmd.current_dir(work_dir).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        async move {
+            let out = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await.ok()?.ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+    };
+    if parse_version(&run(&["--version"]).await?)? < USAGE_SINCE {
+        return None;
+    }
+    // Safe mode leaves out the user's hooks, plugins and MCP servers: faster, no side effects.
+    let raw = run(&["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--safe-mode"]).await?;
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    parse_claude_usage(v.get("result")?.as_str()?, Utc::now())
+}
+
+fn parse_version(s: &str) -> Option<[u32; 3]> {
+    let mut n = s.split_whitespace().next()?.split('.').map(|p| p.parse().ok());
+    Some([n.next()??, n.next()??, n.next()??])
+}
+
+/// Reads lines such as
+/// `Current session: 74% used · 2h 59m of 5h · resets Dec 25, 12:50am (America/Vancouver)`.
+fn parse_claude_usage(text: &str, now: DateTime<Utc>) -> Option<ClaudeUsage> {
+    let line = |start: &str| {
+        let l = text.lines().map(str::trim).find(|l| l.starts_with(start))?;
+        let used = l.split("% used").next()?.rsplit([' ', ':']).next()?.parse::<f32>().ok()?;
+        Some((used, l.split("resets ").nth(1).and_then(|r| parse_reset(r, now))))
+    };
+    let (session, week) = (line("Current session"), line("Current week (all models)").or_else(|| line("Current week")));
+    (session.is_some() || week.is_some()).then_some(ClaudeUsage { asked_at: now, session, week })
+}
+
+/// `Dec 25, 12:50am (America/Vancouver)`, `Dec 26, 2pm (UTC)` or just `3:15pm (…)`.
+fn parse_reset(s: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (when, zone) = s.split_once(" (")?;
+    let tz: chrono_tz::Tz = zone.split(')').next()?.parse().ok()?;
+    let today = now.with_timezone(&tz).date_naive();
+    let (date, clock) = when.trim().rsplit_once(", ").map_or((None, when.trim()), |(d, c)| (Some(d), c));
+    let pm = clock.ends_with("pm");
+    let (h, m) = clock.trim_end_matches("am").trim_end_matches("pm").split_once(':').unwrap_or((clock.trim_end_matches("am").trim_end_matches("pm"), "0"));
+    let time = chrono::NaiveTime::from_hms_opt(h.trim().parse::<u32>().ok()? % 12 + if pm { 12 } else { 0 }, m.parse().ok()?, 0)?;
+    let at = |d: NaiveDate| tz.from_local_datetime(&d.and_time(time)).earliest().map(|t| t.with_timezone(&Utc));
+    match date {
+        // The year is not printed: it is this one, or the next around New Year.
+        Some(d) => [today.year(), today.year() + 1]
+            .into_iter()
+            .filter_map(|y| at(NaiveDate::parse_from_str(&format!("{d} {y}"), "%b %d %Y").ok()?))
+            .find(|t| *t > now - Duration::days(1)),
+        None => [Some(today), today.succ_opt()].into_iter().flatten().filter_map(at).find(|t| *t > now),
+    }
+}
+
+fn claude_snapshot(home: Option<&Path>, told: Option<&ClaudeUsage>, manual: Option<&ManualLimit>, now: DateTime<Utc>) -> QuotaSnapshot {
     let mut s = base("Claude Code", DriverKind::ClaudeCli, Some("claude"));
     let Some(home) = home else { return s };
     let dir = home.join(".claude").join("projects");
@@ -360,6 +433,18 @@ fn claude_snapshot(home: Option<&Path>, manual: Option<&ManualLimit>, now: DateT
         };
     }
 
+    // Claude Code's own answer beats estimates and hand-entered numbers.
+    let told = told.filter(|t| t.asked_at > now - Duration::hours(5));
+    for (w, said) in [(&mut five, told.and_then(|t| t.session)), (&mut weekly, told.and_then(|t| t.week))] {
+        let Some((used, resets_at)) = said else { continue };
+        let over = resets_at.is_some_and(|t| t <= now);
+        w.percent_remaining = Some(if over { 100.0 } else { (100.0 - used).clamp(0.0, 100.0) });
+        w.resets_at = resets_at.filter(|_| !over);
+        w.source = QuotaSource::Live;
+        s.source = QuotaSource::Live;
+        s.observed_at = told.map(|t| t.asked_at);
+    }
+
     // Hard evidence from a rejected request overrides everything while it is in force.
     if let Some(hit) = hits.iter().filter(|h| h.resets_at > now).max_by_key(|h| h.at) {
         let target = if hit.kind.contains("five") { &mut five } else { &mut weekly };
@@ -374,6 +459,7 @@ fn claude_snapshot(home: Option<&Path>, manual: Option<&ManualLimit>, now: DateT
         Some(_) if five.percent_remaining.is_none() => {
             "Reset time is measured from your Claude Code logs; set % in Settings → Usage to track it.".into()
         }
+        Some(_) if five.source == QuotaSource::Live => "Reported by Claude Code.".into(),
         Some(_) => "Reset time measured from logs; % is your calibration.".into(),
     });
     s.windows = vec![five, weekly];
@@ -716,6 +802,26 @@ mod tests {
         assert_eq!(acts[0].tokens, 15);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].kind, "five_hour");
+    }
+
+    #[test]
+    fn claude_usage_text_becomes_live_windows() {
+        let said = "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 74% used · 2h 59m of 5h · resets Dec 25, 12:50am (America/Vancouver)\nCurrent week (all models): 77% used · day 6 of 7 · resets Jan 1, 2pm (America/Vancouver)\n\nLast 24h · 769 requests";
+        let now = t("2026-12-25T06:50:00Z");
+        let u = parse_claude_usage(said, now).expect("usage");
+        assert_eq!(u.session, Some((74.0, Some(t("2026-12-25T08:50:00Z")))));
+        assert_eq!(u.week, Some((77.0, Some(t("2027-01-01T22:00:00Z")))));
+        let s = claude_snapshot(Some(Path::new("/nowhere")), Some(&u), None, now);
+        assert_eq!(s.windows[0].percent_remaining, Some(26.0));
+        assert_eq!(s.windows[1].source, QuotaSource::Live);
+        // Once the window has reset, it is full again until Claude Code says otherwise.
+        let later = claude_snapshot(Some(Path::new("/nowhere")), Some(&u), None, t("2026-12-25T09:00:00Z"));
+        assert_eq!(later.windows[0].percent_remaining, Some(100.0));
+
+        assert_eq!(parse_reset("3:15pm (UTC)", now), Some(t("2026-12-25T15:15:00Z")));
+        assert_eq!(parse_claude_usage("Total cost: $0.00", now), None);
+        assert!(parse_version("2.1.341 (Claude Code)").unwrap() >= USAGE_SINCE);
+        assert!(parse_version("2.1.99").unwrap() < USAGE_SINCE);
     }
 
     #[test]

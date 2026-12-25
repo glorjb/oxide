@@ -1,3 +1,4 @@
+use crate::quiet::Quiet;
 use async_trait::async_trait;
 use oxide_protocol::{
     ApprovalDecision, AutonomyMode, DriverKind, GateKind, McpServerConfig, ProviderSettings,
@@ -49,7 +50,7 @@ pub fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
 
 fn resolve_cli_binary_uncached(name: &str) -> Option<PathBuf> {
     let finder = if cfg!(windows) { "where.exe" } else { "which" };
-    let out = std::process::Command::new(finder).arg(name).output().ok()?;
+    let out = std::process::Command::new(finder).quiet().arg(name).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -89,13 +90,13 @@ fn is_batch_file(resolved: &Path) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
-fn build_cli_command(resolved: &Path, args: &[String]) -> Command {
+pub(crate) fn build_cli_command(resolved: &Path, args: &[String]) -> Command {
     if is_batch_file(resolved) {
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = Command::new("cmd.exe").quiet();
         cmd.arg("/C").arg(resolved).args(args);
         cmd
     } else {
-        let mut cmd = Command::new(resolved);
+        let mut cmd = Command::new(resolved).quiet();
         cmd.args(args);
         cmd
     }
@@ -1543,11 +1544,11 @@ async fn execute_native_tool(repo_root: &Path, name: &str, args_json: &str) -> (
         "run_command" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let mut cmd = if cfg!(windows) {
-                let mut c = Command::new("powershell.exe");
+                let mut c = Command::new("powershell.exe").quiet();
                 c.args(["-NoProfile", "-Command", command]);
                 c
             } else {
-                let mut c = Command::new("sh");
+                let mut c = Command::new("sh").quiet();
                 c.args(["-c", command]);
                 c
             };

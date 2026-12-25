@@ -7,6 +7,7 @@
 //! Agents reach it through the `browser_*` tools (gated like shell commands); people see
 //! and steer it in the WEB tab through a JPEG screencast.
 
+use crate::quiet::Quiet;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -286,7 +287,7 @@ impl AgentBrowser {
         let port_file = self.profile_dir.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
 
-        let child = tokio::process::Command::new(&bin)
+        let child = tokio::process::Command::new(&bin).quiet()
             .args([
                 "--headless=new".to_string(),
                 "--remote-debugging-port=0".to_string(),

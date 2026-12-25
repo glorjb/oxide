@@ -1,3 +1,4 @@
+use crate::quiet::Quiet;
 use chrono::Utc;
 use oxide_protocol::{
     ApprovalDecision, ApprovalRequest, AutonomyMode, CreateSessionRequest, DetectedPort,
@@ -19,7 +20,7 @@ use crate::drivers::{
     MockAgentDriver, OpenAiCompatDriver, discover_codex_models, generate_session_title,
     is_limit_error, pick_auto_candidates,
 };
-use crate::usage::{ApiKeyPresence, ManualLimit, probe_all, user_home};
+use crate::usage::{ApiKeyPresence, ClaudeUsage, ManualLimit, ask_claude, probe_all, user_home};
 use crate::error::{OxideError, OxideResult};
 use crate::extensions::{default_oxide_home, load_extensions};
 use crate::ports::scan_local_dev_ports;
@@ -40,6 +41,10 @@ pub struct OxideEngine {
     cancellations: RwLock<HashMap<Uuid, CancellationToken>>,
     pending_gates: RwLock<HashMap<Uuid, oneshot::Sender<ApprovalDecision>>>,
     events_tx: broadcast::Sender<OxideEvent>,
+    /// What Claude Code last said about its limits.
+    claude_usage: std::sync::Mutex<Option<ClaudeUsage>>,
+    /// When it was last asked; `None` until the first time.
+    claude_asked: std::sync::Mutex<Option<std::time::Instant>>,
     /// One writer at a time for the scheduled task list.
     schedules_lock: std::sync::Mutex<()>,
     pc: Arc<crate::pc::PcControl>,
@@ -100,6 +105,8 @@ impl OxideEngine {
             events_tx,
             recovered_sessions,
             role: std::sync::RwLock::new(MachineRole::Pc),
+            claude_usage: std::sync::Mutex::new(None),
+            claude_asked: std::sync::Mutex::new(None),
             schedules_lock: std::sync::Mutex::new(()),
         }))
     }
@@ -1292,7 +1299,7 @@ impl OxideEngine {
         let cp_ref = crate::worktree::checkpoint_ref(&session_id, checkpoint_id);
         let dir = std::path::PathBuf::from(&repo);
         let has_snapshot = crate::worktree::is_git_repo(&dir).await
-            && tokio::process::Command::new("git")
+            && tokio::process::Command::new("git").quiet()
                 .args(["rev-parse", "--verify", "-q", &cp_ref])
                 .current_dir(&dir)
                 .output()
@@ -2132,9 +2139,29 @@ impl OxideEngine {
         };
         let home = user_home();
         // Log scanning is blocking file IO.
-        tokio::task::spawn_blocking(move || probe_all(home.as_deref(), today_usd, &manual, &keys, Utc::now()))
+        let claude = self.claude_usage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tokio::task::spawn_blocking(move || probe_all(home.as_deref(), claude.as_ref(), today_usd, &manual, &keys, Utc::now()))
             .await
             .unwrap_or_default()
+    }
+
+    /// Asks Claude Code for its limits in the background and announces the answer. Asked at
+    /// most every three minutes.
+    pub fn refresh_claude_usage(self: &Arc<Self>) {
+        let min = std::time::Duration::from_secs(180);
+        {
+            let mut asked = self.claude_asked.lock().unwrap_or_else(|e| e.into_inner());
+            if asked.is_some_and(|t| t.elapsed() < min) {
+                return;
+            }
+            *asked = Some(std::time::Instant::now());
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let Some(usage) = ask_claude(&engine.oxide_home).await else { return };
+            *engine.claude_usage.lock().unwrap_or_else(|e| e.into_inner()) = Some(usage);
+            engine.emit(OxideEvent::QuotaUpdated { snapshots: engine.get_quotas().await });
+        });
     }
 
     /// Saves user calibrations. Entries that carry a % are stamped with `calibrated_at`
@@ -3067,7 +3094,7 @@ fn send_windows_toast(title: &str, body: &str) {
          $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
          [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OXIDE').Show($toast)"
     );
-    let _ = std::process::Command::new("powershell.exe")
+    let _ = std::process::Command::new("powershell.exe").quiet()
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
         .spawn();
 }
@@ -4149,7 +4176,7 @@ mod tests {
             vec!["config", "user.email", "t@t"],
             vec!["config", "user.name", "t"],
         ] {
-            assert!(tokio::process::Command::new("git")
+            assert!(tokio::process::Command::new("git").quiet()
                 .args(&args)
                 .current_dir(&repo)
                 .output()
@@ -4160,7 +4187,7 @@ mod tests {
         }
         std::fs::write(repo.join("README.md"), "# test\n").unwrap();
         for args in [vec!["add", "-A"], vec!["commit", "-qm", "init"]] {
-            assert!(tokio::process::Command::new("git")
+            assert!(tokio::process::Command::new("git").quiet()
                 .args(&args)
                 .current_dir(&repo)
                 .output()

@@ -1,3 +1,4 @@
+use oxide_core::quiet::Quiet;
 use axum::{
     Json, Router,
     extract::{
@@ -762,6 +763,7 @@ async fn resolve_gate(
 }
 
 async fn get_quotas(State(st): State<AppState>) -> impl IntoResponse {
+    st.engine.refresh_claude_usage();
     Json(st.engine.get_quotas().await)
 }
 
@@ -1075,7 +1077,7 @@ async fn git_diff(Query(q): Query<PathQuery>) -> impl IntoResponse {
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| ".".into());
 
-    let status_out = tokio::process::Command::new("git")
+    let status_out = tokio::process::Command::new("git").quiet()
         .args(["status", "--short", "--branch"])
         .current_dir(&dir)
         .output()
@@ -1088,7 +1090,7 @@ async fn git_diff(Query(q): Query<PathQuery>) -> impl IntoResponse {
         return Json(serde_json::json!({ "is_git": false, "status": "", "changed_files": [], "diff": "" }));
     }
 
-    let diff_out = tokio::process::Command::new("git")
+    let diff_out = tokio::process::Command::new("git").quiet()
         .args(["diff"])
         .current_dir(&dir)
         .output()
@@ -1337,7 +1339,7 @@ async fn voice_tts(
 fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
-        std::process::Command::new("reg.exe")
+        std::process::Command::new("reg.exe").quiet()
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -1361,7 +1363,7 @@ fn apply_autostart(enabled: bool) -> Result<(), ApiError> {
             let exe = std::env::current_exe()
                 .map_err(|e| ApiError(OxideError::InvalidInput(e.to_string())))?;
             let val = format!("\"{}\"", exe.display());
-            let out = std::process::Command::new("reg.exe")
+            let out = std::process::Command::new("reg.exe").quiet()
                 .args([
                     "add",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -1381,7 +1383,7 @@ fn apply_autostart(enabled: bool) -> Result<(), ApiError> {
                 )));
             }
         } else {
-            let _ = std::process::Command::new("reg.exe")
+            let _ = std::process::Command::new("reg.exe").quiet()
                 .args([
                     "delete",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -1412,11 +1414,11 @@ async fn shell_run(Json(req): Json<ShellRunRequest>) -> Result<impl IntoResponse
         .unwrap_or_else(|| ".".into());
 
     let mut cmd = if cfg!(windows) {
-        let mut c = tokio::process::Command::new("powershell.exe");
+        let mut c = tokio::process::Command::new("powershell.exe").quiet();
         c.args(["-NoProfile", "-Command", command]);
         c
     } else {
-        let mut c = tokio::process::Command::new("sh");
+        let mut c = tokio::process::Command::new("sh").quiet();
         c.args(["-c", command]);
         c
     };

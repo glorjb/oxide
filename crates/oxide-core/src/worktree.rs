@@ -1,3 +1,4 @@
+use crate::quiet::Quiet;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -5,7 +6,7 @@ use crate::error::{OxideError, OxideResult};
 
 /// Returns true if `dir` is inside a git work tree.
 pub async fn is_git_repo(dir: &Path) -> bool {
-    Command::new("git")
+    Command::new("git").quiet()
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(dir)
         .output()
@@ -16,7 +17,7 @@ pub async fn is_git_repo(dir: &Path) -> bool {
 
 /// Captures the current HEAD commit hash (short) if `dir` is a git repo.
 pub async fn current_head_short(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = Command::new("git").quiet()
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(dir)
         .output()
@@ -43,7 +44,7 @@ pub async fn commit_all(dir: &Path, message: &str) -> OxideResult<String> {
         )));
     }
 
-    let add = Command::new("git")
+    let add = Command::new("git").quiet()
         .args(["add", "-A"])
         .current_dir(dir)
         .output()
@@ -54,7 +55,7 @@ pub async fn commit_all(dir: &Path, message: &str) -> OxideResult<String> {
         ));
     }
 
-    let commit = Command::new("git")
+    let commit = Command::new("git").quiet()
         .args(["commit", "-m", message.trim()])
         .current_dir(dir)
         .output()
@@ -82,7 +83,7 @@ pub async fn merge_branch_ff(dir: &Path, branch: &str) -> OxideResult<String> {
             dir.display()
         )));
     }
-    let check = Command::new("git")
+    let check = Command::new("git").quiet()
         .args(["rev-parse", "--verify", branch])
         .current_dir(dir)
         .output()
@@ -93,7 +94,7 @@ pub async fn merge_branch_ff(dir: &Path, branch: &str) -> OxideResult<String> {
         ));
     }
 
-    let merge = Command::new("git")
+    let merge = Command::new("git").quiet()
         .args(["merge", "--ff-only", branch])
         .current_dir(dir)
         .output()
@@ -123,7 +124,7 @@ pub async fn merge_branch_ff(dir: &Path, branch: &str) -> OxideResult<String> {
  */
 
 async fn git_out(dir: &Path, args: &[&str], index: Option<&Path>) -> OxideResult<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new("git").quiet();
     cmd.args(args).current_dir(dir);
     if let Some(ix) = index {
         cmd.env("GIT_INDEX_FILE", ix);
@@ -245,7 +246,7 @@ pub async fn create_worktree(
 
     let wt_str = wt_dir.to_string_lossy().to_string();
     // If branch already exists, attach it; otherwise create `-b <branch> HEAD`.
-    let branch_exists = Command::new("git")
+    let branch_exists = Command::new("git").quiet()
         .args(["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")])
         .current_dir(&root)
         .output()
@@ -269,18 +270,18 @@ pub async fn remove_worktree(
 ) -> OxideResult<()> {
     if is_git_repo(repo_dir).await {
         let wt_str = wt_dir.to_string_lossy().to_string();
-        let _ = Command::new("git")
+        let _ = Command::new("git").quiet()
             .args(["worktree", "remove", "--force", &wt_str])
             .current_dir(repo_dir)
             .output()
             .await;
-        let _ = Command::new("git")
+        let _ = Command::new("git").quiet()
             .args(["worktree", "prune"])
             .current_dir(repo_dir)
             .output()
             .await;
         if let Some(br) = delete_branch {
-            let _ = Command::new("git")
+            let _ = Command::new("git").quiet()
                 .args(["branch", "-D", br])
                 .current_dir(repo_dir)
                 .output()
@@ -354,13 +355,13 @@ pub async fn merge_worktree_branch(
         .await
         .unwrap_or_default();
 
-    let merge = Command::new("git")
+    let merge = Command::new("git").quiet()
         .args(["merge", "--no-ff", "-m", commit_msg, branch])
         .current_dir(main_repo)
         .output()
         .await?;
     if !merge.status.success() {
-        let _ = Command::new("git")
+        let _ = Command::new("git").quiet()
             .args(["merge", "--abort"])
             .current_dir(main_repo)
             .output()
@@ -456,7 +457,7 @@ pub async fn apply_hunk(dir: &Path, patch: &str, accept: bool) -> OxideResult<()
     if patch.trim().is_empty() {
         return Err(OxideError::InvalidInput("empty hunk patch".into()));
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new("git").quiet();
     cmd.current_dir(dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -487,7 +488,7 @@ mod snapshot_tests {
     use super::*;
 
     async fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git").args(args).current_dir(dir).output().await.expect("git").status.success();
+        let ok = Command::new("git").quiet().args(args).current_dir(dir).output().await.expect("git").status.success();
         assert!(ok, "git {args:?}");
     }
 
@@ -523,7 +524,7 @@ mod snapshot_tests {
         assert_eq!((rep.restored, rep.deleted), (2, 1));
 
         // The user's own index was not touched: nothing staged.
-        let staged = Command::new("git").args(["diff", "--cached", "--name-only"]).current_dir(&dir).output().await.unwrap();
+        let staged = Command::new("git").quiet().args(["diff", "--cached", "--name-only"]).current_dir(&dir).output().await.unwrap();
         assert!(String::from_utf8_lossy(&staged.stdout).trim().is_empty());
 
         // And the rewind itself can be undone.

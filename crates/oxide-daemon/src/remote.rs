@@ -18,6 +18,7 @@
 //!
 //! The protocol is described in `docs/REMOTE.md`.
 
+use oxide_core::quiet::Quiet;
 use crate::auth::{AuthConfig, Devices, Scope, now_ms};
 use oxide_protocol::{OxideEvent, SessionStatus};
 use serde::{Deserialize, Serialize};
@@ -597,13 +598,13 @@ fn tailscale_bin() -> anyhow::Result<PathBuf> {
 /// Tailscale IPv4 and MagicDNS name, from the `tailscale` CLI.
 async fn tailscale_identity() -> anyhow::Result<(Ipv4Addr, Option<String>)> {
     let bin = tailscale_bin()?;
-    let out = tokio::process::Command::new(&bin).args(["ip", "-4"]).output().await?;
+    let out = tokio::process::Command::new(&bin).quiet().args(["ip", "-4"]).output().await?;
     let ip: Ipv4Addr = String::from_utf8_lossy(&out.stdout)
         .lines()
         .next()
         .and_then(|l| l.trim().parse().ok())
         .ok_or_else(|| anyhow::anyhow!("Tailscale is not connected (no 100.x address). Sign in to Tailscale first."))?;
-    let name = tokio::process::Command::new(&bin)
+    let name = tokio::process::Command::new(&bin).quiet()
         .args(["status", "--json"])
         .output()
         .await
@@ -692,7 +693,7 @@ async fn tailscale_cert(home: &Path, name: &str) -> anyhow::Result<(rustls::sign
     let dir = home.join("remote").join("tailscale");
     std::fs::create_dir_all(&dir)?;
     let (crt, key) = (dir.join("cert.pem"), dir.join("key.pem"));
-    let run = tokio::process::Command::new(&bin)
+    let run = tokio::process::Command::new(&bin).quiet()
         .arg("cert")
         .arg("--cert-file")
         .arg(&crt)

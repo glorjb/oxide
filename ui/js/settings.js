@@ -63,7 +63,7 @@ const DRAW = {
       ${select('order.add', '', [['', 'Add an agent'], ...Object.entries(AGENTS).filter(([k]) => !['auto', 'mock', ...(p.auto_fallback_order || [])].includes(k)).map(([k, a]) => [k, a.name])], 'Add an agent to the order')}`;
   },
 
-  usage: () => html`<h2>Usage</h2><p class="hint">Codex reports what is left. Claude Code and Gemini do not, so Oxide works out their reset times from local logs. Correct a number here and it counts from there.</p>
+  usage: () => html`<h2>Usage</h2><p class="hint">Oxide asks Claude Code and Codex what is left on your plan and keeps it up to date. Gemini does not say, so only its reset time is known; enter a number if you want to track it.</p>
     ${S.quotas.filter(q => q.connected && q.driver !== 'mock' && (q.windows?.length || q.usd_spent_today)).map(q => html`<section class="usage-card"><header><h3>${agentName(q.driver)}</h3>${q.plan ? html`<span class="tag">${q.plan}</span>` : ''}</header>
       ${(q.windows || []).map(w => html`<div class="limit"><span>${{ '5h': '5 hours', weekly: 'Week', daily: 'Day' }[w.label] || w.label}</span>${meter(w)}<b class="num">${w.percent_remaining == null ? 'unknown' : Math.round(w.percent_remaining) + '% left'}</b><small>${w.resets_at ? 'resets in ' + countdown(w.resets_at) : ''}</small></div>`)}
       <div class="row usage-edit">${(q.windows || []).some(w => w.source !== 'live') ? html`<label>5-hour % left <input type="number" min="0" max="100" data-q="${q.provider}" data-f="five_hour_percent_remaining" value="${q.five_hour_percent_remaining ?? ''}"></label><label>Week % left <input type="number" min="0" max="100" data-q="${q.provider}" data-f="weekly_percent_remaining" value="${q.weekly_percent_remaining ?? ''}"></label>` : ''}

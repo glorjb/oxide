@@ -9,6 +9,7 @@
 //! access back to OXIDE; the UI page itself refuses to be framed, so a preview can't reach the
 //! token by navigating its own frame.
 
+use oxide_core::quiet::Quiet;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -262,7 +263,7 @@ pub async fn convert(Json(b): Json<ConvertBody>) -> Response {
     // A private LibreOffice profile, so a running LibreOffice window doesn't block conversion.
     let profile = grant.cache.join("lo-profile");
     let profile_url = format!("file:///{}", profile.display().to_string().replace('\\', "/").trim_start_matches('/'));
-    let run = tokio::process::Command::new(&soffice)
+    let run = tokio::process::Command::new(&soffice).quiet()
         .arg(format!("-env:UserInstallation={profile_url}"))
         .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])
         .arg(&work)
@@ -382,7 +383,7 @@ pub async fn capabilities() -> Response {
     let mut libs = serde_json::Map::new();
     if let Some(py) = &python {
         let script = "import importlib.util as u, sys\nprint(sys.version.split()[0])\nfor m in ['docx','pptx','openpyxl','reportlab']: print(m, u.find_spec(m) is not None)";
-        let run = tokio::process::Command::new(py).args(["-c", script]).kill_on_drop(true).output();
+        let run = tokio::process::Command::new(py).quiet().args(["-c", script]).kill_on_drop(true).output();
         if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), run).await {
             let text = String::from_utf8_lossy(&out.stdout).to_string();
             let mut lines = text.lines();

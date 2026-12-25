@@ -2,17 +2,17 @@
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdirSync } from 'node:fs';
 
-const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const EDGE = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 
-export async function launch({ port = 9333, width = 1920, height = 1080, scale = 2, profile = 'C:/oxide-demo/edge-profile' } = {}) {
+export async function launch({ port = 9333, width = 1920, height = 1080, scale = 2, profile } = {}) {
   mkdirSync(profile, { recursive: true });
   const proc = spawn(EDGE, [
     '--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--hide-scrollbars', '--mute-audio',
-    '--force-color-profile=srgb', '--disable-features=Translate', `--window-size=${width},${height}`, 'about:blank',
+    '--force-color-profile=srgb', `--force-device-scale-factor=${scale}`, '--disable-features=Translate', `--window-size=${width},${height}`, 'about:blank',
   ], { stdio: 'ignore' });
   let targets;
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 200; i++) {
     try { targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); if (targets.some(t => t.type === 'page')) break; } catch {}
     await sleep(200);
   }
@@ -27,7 +27,10 @@ export async function launch({ port = 9333, width = 1920, height = 1080, scale =
   };
   const send = (method, params = {}) => new Promise((r, j) => { const i = ++id; pending.set(i, { r, j }); ws.send(JSON.stringify({ id: i, method, params })); });
   await send('Page.enable'); await send('Runtime.enable');
-  await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: false });
+  // The real scale comes from the switch above: emulating it draws sandboxed frames at half size.
+  const { windowId } = await send('Browser.getWindowForTarget');
+  const inner = JSON.parse((await send('Runtime.evaluate', { expression: 'JSON.stringify([outerWidth - innerWidth, outerHeight - innerHeight])', returnByValue: true })).result.value);
+  await send('Browser.setWindowBounds', { windowId, bounds: { width: width + inner[0], height: height + inner[1] } });
   const api = {
     send,
     async goto(url) {

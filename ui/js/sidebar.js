@@ -71,8 +71,9 @@ function drawUsage() {
   const subs = S.quotas.filter(q => q.connected && q.windows?.length && ['claude_cli', 'codex_cli', 'gemini_cli'].includes(q.driver));
   put($('#usage'), subs.length ? html`<button class="usage" data-act="settings.open" data-tab="usage" title="Usage and limits">${subs.map(q => {
     const w = tightestWindow(q);
-    return html`<span>${q.driver === 'claude_cli' ? 'Claude' : q.driver === 'codex_cli' ? 'Codex' : 'Gemini'}</span>${meter(w)}<span class="num">${
-      w?.percent_remaining != null ? Math.round(w.percent_remaining) + '%' : w?.resets_at ? countdown(w.resets_at) : 'no data'}</span>`;
+    const name = q.driver === 'claude_cli' ? 'Claude' : q.driver === 'codex_cli' ? 'Codex' : 'Gemini';
+    if (w?.percent_remaining == null) return html`<span>${name}</span><span class="num wide">${w?.resets_at ? `resets in ${countdown(w.resets_at)}` : 'not known yet'}</span>`;
+    return html`<span>${name}</span>${meter(w)}<span class="num">${Math.round(w.percent_remaining)}%</span>`;
   })}</button>` : '');
 }
 

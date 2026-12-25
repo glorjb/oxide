@@ -6,6 +6,7 @@
 //! and the chat id. The token is checked by recomputing it, so nothing is stored, and the
 //! endpoint refuses calls unless that chat has a turn running right now.
 
+use crate::quiet::Quiet;
 use oxide_protocol::{McpServerConfig, McpTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -247,7 +248,7 @@ async fn stdio_rpc(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let mut cmd = Command::new(command);
+    let mut cmd = Command::new(command).quiet();
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -8,6 +8,7 @@ pub mod import;
 pub mod mcp;
 pub mod pc;
 pub mod ports;
+pub mod quiet;
 pub mod report;
 pub mod secrets;
 pub mod storage;

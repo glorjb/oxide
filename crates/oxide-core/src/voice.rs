@@ -1,3 +1,4 @@
+use crate::quiet::Quiet;
 use async_trait::async_trait;
 use oxide_protocol::{VoiceBackendKind, VoiceConfig};
 use serde::Serialize;
@@ -184,7 +185,7 @@ impl SttProvider for WhisperCppStt {
         let _guard = TempFileGuard(wav_path.clone());
 
         let args = Self::build_args(&model_path, &wav_path);
-        let out = Command::new(&bin)
+        let out = Command::new(&bin).quiet()
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -265,7 +266,7 @@ impl TtsProvider for PiperTts {
         let _guard = TempFileGuard(wav_path.clone());
 
         let args = Self::build_args(&model_path, &wav_path);
-        let mut child = Command::new(&bin)
+        let mut child = Command::new(&bin).quiet()
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
