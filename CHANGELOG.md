@@ -21,6 +21,7 @@ The first release meant for everyone.
 - Agents may work for as long as they need. They used to be cut off after three minutes.
 - Stop also ends programs that an agent started.
 - When an agent fails, you see its own explanation.
+- Oxide opens about two seconds sooner.
 - Stopping a chat now also closes the question it was waiting on.
 - A chat that was waiting for approval when Oxide closed no longer stays stuck.
 - Allowing one step no longer marks the whole chat as finished.

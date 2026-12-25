@@ -28,7 +28,14 @@ pub struct Running {
 
 fn client() -> Option<reqwest::Client> {
     // The daemon is on loopback; a system proxy must not see the request.
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().ok()
+    // Windows keeps knocking on a closed port for two seconds, and `daemon.url` outlives the
+    // engine it names, so without the short limit every start would wait that long.
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(250))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()
 }
 
 /// Looks for a running Oxide on `home`. Leftover files of one that crashed find nothing.
