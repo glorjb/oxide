@@ -1,0 +1,21 @@
+# Pushing a tag like v1.0.0 builds the download files and puts them on a draft release.
+# Nothing is public until you review the draft and press Publish.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: dotnet tool install --global wix --version 5.0.2
+      - run: ./packaging/build.ps1
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create $env:TAG --draft --title "Oxide $env:TAG" --notes-file CHANGELOG.md (Get-ChildItem dist -File).FullName

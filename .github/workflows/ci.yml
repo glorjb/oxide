@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # Tests never touch a real profile or the credential store.
+  OXIDE_NO_KEYCHAIN: 1
+  OXIDE_PORT: 4097
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Interface tests
+        run: node --test "ui/test/*.test.js"
+      - name: Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Engine tests
+        run: |
+          $env:OXIDE_HOME = Join-Path $env:RUNNER_TEMP 'oxide-home'
+          cargo test --workspace --locked
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: The always-on server builds without a screen
+        run: cargo build --locked -p oxide-daemon --no-default-features
