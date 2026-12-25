@@ -411,7 +411,8 @@ fn claude_snapshot(home: Option<&Path>, told: Option<&ClaudeUsage>, manual: Opti
         // A calibration made before the current window began is stale: the window is fresh.
         let fresh = match (m.calibrated_at, window_start) {
             (Some(cal), Some(start)) => cal >= start,
-            (Some(_), None) => false,
+            // Nothing in the logs, so it was used elsewhere: believe the number for one window.
+            (Some(cal), None) => cal > now - Duration::hours(5),
             (None, _) => true,
         };
         five.percent_remaining = match m.five_hour_percent_remaining {
@@ -822,6 +823,19 @@ mod tests {
         assert_eq!(parse_claude_usage("Total cost: $0.00", now), None);
         assert!(parse_version("2.1.341 (Claude Code)").unwrap() >= USAGE_SINCE);
         assert!(parse_version("2.1.99").unwrap() < USAGE_SINCE);
+    }
+
+    #[test]
+    fn a_number_typed_in_counts_without_local_activity() {
+        let typed = ManualLimit {
+            provider: "Claude Code".into(),
+            five_hour_percent_remaining: Some(62.0),
+            calibrated_at: Some(t("2026-12-25T06:00:00Z")),
+            ..Default::default()
+        };
+        let left = |now| claude_snapshot(Some(Path::new("/nowhere")), None, Some(&typed), t(now)).windows[0].percent_remaining;
+        assert_eq!(left("2026-12-25T06:01:00Z"), Some(62.0));
+        assert_eq!(left("2026-12-25T11:30:00Z"), Some(100.0), "that window is over");
     }
 
     #[test]
