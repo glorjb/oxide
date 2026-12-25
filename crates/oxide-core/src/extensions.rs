@@ -32,6 +32,14 @@ struct RawAgentFile {
     model: String,
     #[serde(default)]
     system_prompt: String,
+    #[serde(default)]
+    specialty: String,
+    #[serde(default)]
+    tagline: String,
+    #[serde(default)]
+    avatar: String,
+    #[serde(default)]
+    starters: Vec<String>,
 }
 
 fn default_driver() -> DriverKind {
@@ -122,7 +130,7 @@ fn load_skills(dir: &Path) -> Vec<ExternalSkill> {
     out
 }
 
-fn load_agents(dir: &Path) -> Vec<ExternalAgentProfile> {
+pub(crate) fn load_agents(dir: &Path) -> Vec<ExternalAgentProfile> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -142,6 +150,11 @@ fn load_agents(dir: &Path) -> Vec<ExternalAgentProfile> {
                 driver: a.driver,
                 model: a.model,
                 system_prompt: a.system_prompt,
+                specialty: a.specialty,
+                tagline: a.tagline,
+                avatar: a.avatar,
+                starters: a.starters,
+                builtin: false,
             }),
             Err(e) => warn!("skipping invalid external agent {}: {e}", path.display()),
         }

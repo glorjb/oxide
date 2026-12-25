@@ -1,3 +1,4 @@
+pub mod assistants;
 pub mod browser;
 pub mod drivers;
 pub mod engine;

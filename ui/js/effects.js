@@ -78,6 +78,12 @@
       const idx = ++codeBlockSeq;
       COPY_STORE.set('code:' + idx, code);
       const shellish = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1?|cmd|bat)$/i.test(lang);
+      // A finished ```mermaid block is drawn (still-streaming ones stay code until the fence closes).
+      if (/^mermaid$/i.test(lang) && m[0].lastIndexOf('```') > 0 && typeof mermaidBlock === 'function') {
+        html += mermaidBlock(idx);
+        last = m.index + m[0].length;
+        continue;
+      }
       html += `<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><span class="row" style="gap:4px;">${shellish ? `<button class="act" onclick="runCodeInTerm(${idx})" title="Paste into the terminal (you press Enter)">▶ TERM</button>` : ''}<button class="act" onclick="copyCode(${idx}, this)">COPY</button></span></div><pre>${highlight(code, lang)}</pre></div>`;
       last = m.index + m[0].length;
       if (m[0].length === 0) break;
@@ -154,7 +160,14 @@
   const ripples = [];
   const BAYER = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
   const STARS = Array.from({ length: 70 }, () => ({ x: Math.random(), y: Math.random(), z: Math.random() * 0.8 + 0.2 }));
-  function resize() { const d = Math.min(devicePixelRatio || 1, 2); cvs.width = innerWidth * d; cvs.height = innerHeight * d; ctx.setTransform(d, 0, 0, d, 0, 0); }
+  /* Simple mode (and reduced-motion systems) get a still backdrop: one frame, redrawn
+     only on resize, theme or mode change. "Motion in Simple" in Settings turns it back on. */
+  let backdropDirty = true;
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  function requestBackdropFrame() { backdropDirty = true; }
+  function backdropStill() { return (state.uiMode === 'simple' && !state.simpleMotion) || reduceMotion.matches; }
+  reduceMotion.addEventListener?.('change', requestBackdropFrame);
+  function resize() { backdropDirty = true; const d = Math.min(devicePixelRatio || 1, 2); cvs.width = innerWidth * d; cvs.height = innerHeight * d; ctx.setTransform(d, 0, 0, d, 0, 0); }
   addEventListener('resize', resize);
   addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
   addEventListener('mousedown', e => { ripples.push({ x: e.clientX, y: e.clientY, r: 4, a: 0.35 }); if (ripples.length > 6) ripples.shift(); });
@@ -181,6 +194,11 @@
   function tok(n) { return getComputedStyle(document.getElementById('app')).getPropertyValue(n).trim() || '#888'; }
 
   function loop() {
+    if (backdropStill()) {
+      if (!backdropDirty) { requestAnimationFrame(loop); return; }
+      backdropDirty = false;
+      mx = -999; ripples.length = 0;
+    }
     const w = innerWidth, h = innerHeight;
     ctx.clearRect(0, 0, w, h);
     let mode = state.backdropMode;
