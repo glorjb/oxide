@@ -1538,7 +1538,7 @@ impl OxideEngine {
             let picked = pick_auto_candidates(&provider_cfg.auto_fallback_order, &quotas);
             if picked.is_empty() {
                 return Err(OxideError::Driver {
-                    driver: "Auto (Quota-Aware)".into(),
+                    driver: "Auto".into(),
                     message: "no connected drivers with remaining quota in auto_fallback_order"
                         .into(),
                 });
@@ -1640,7 +1640,7 @@ impl OxideEngine {
         let mut used_driver = candidates[0].clone();
         let mut effective_model_label = resolve_model_for(&used_driver);
         let mut exec_res = Err(OxideError::Driver {
-            driver: "Auto (Quota-Aware)".into(),
+            driver: "Auto".into(),
             message: "no candidates attempted".into(),
         });
 

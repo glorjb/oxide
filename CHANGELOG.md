@@ -15,6 +15,12 @@ The first release meant for everyone.
 
 **Fixed**
 
+- "Ask first" now works with Claude Code: its questions appear in the chat to allow or deny. Before, it silently refused.
+- "Ask first" now holds OpenCode back; it used to run everything. Gemini follows the chosen permission too, and your own agent settings can no longer loosen it.
+- "Allow for this chat" is remembered. It used to count only once.
+- Agents may work for as long as they need. They used to be cut off after three minutes.
+- Stop also ends programs that an agent started.
+- When an agent fails, you see its own explanation.
 - Stopping a chat now also closes the question it was waiting on.
 - A chat that was waiting for approval when Oxide closed no longer stays stuck.
 - Allowing one step no longer marks the whole chat as finished.

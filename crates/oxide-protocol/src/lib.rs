@@ -22,16 +22,16 @@ pub enum DriverKind {
 impl DriverKind {
     pub fn display_name(&self) -> &'static str {
         match self {
-            Self::Auto => "Auto (Quota-Aware)",
-            Self::ClaudeCli => "Claude Code (5h / Weekly)",
-            Self::CodexCli => "Codex CLI (5h / Weekly)",
-            Self::GeminiCli => "Gemini CLI (Rolling)",
-            Self::AntigravityCli => "Antigravity CLI (agy)",
-            Self::OpenCodeCli => "OpenCode CLI",
-            Self::GroqApi => "Groq API",
-            Self::OpenAiCompatible => "OpenAI-Compatible API",
-            Self::LocalServer => "Local GPU Server",
-            Self::Mock => "OXIDE Sim Driver",
+            Self::Auto => "Auto",
+            Self::ClaudeCli => "Claude Code",
+            Self::CodexCli => "Codex",
+            Self::GeminiCli => "Gemini CLI",
+            Self::AntigravityCli => "Antigravity",
+            Self::OpenCodeCli => "OpenCode",
+            Self::GroqApi => "Groq",
+            Self::OpenAiCompatible => "OpenAI-compatible API",
+            Self::LocalServer => "Local model",
+            Self::Mock => "Simulator",
         }
     }
 

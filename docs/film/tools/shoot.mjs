@@ -39,7 +39,7 @@ async function open() {
     const S = st.S, soon = h => new Date(Date.now() + h * 3600e3).toISOString();
     const quota = (driver, provider, pct, label, h) => ({ driver, provider, connected: true, five_hour_percent_remaining: pct, five_hour_resets_at: soon(h), usd_spent_today: 0, windows: [{ label, window_minutes: 300, percent_remaining: pct, resets_at: soon(h), source: 'live' }] });
     Object.assign(F, { ui, st, S, api: api.api, look, run: ui.run, HANDLE: main.HANDLE, redraw: st.redraw,
-      quotas() { S.quotas = [quota('claude_cli', 'Claude', 72, '5h', 3.2), quota('codex_cli', 'Codex', 91, '5h', 4.4), quota('gemini_cli', 'Gemini', 64, 'daily', 9), { driver: 'local_server', provider: 'Local', connected: true, usd_spent_today: 0, windows: [] }]; S.signIn = { claude_cli: true, codex_cli: true, gemini_cli: true }; },
+      quotas() { S.quotas = [quota('claude_cli', 'Claude', 72, '5h', 3.2), quota('codex_cli', 'Codex', 91, '5h', 4.4), quota('gemini_cli', 'Gemini', null, 'daily', 9), { driver: 'local_server', provider: 'Local', connected: true, usd_spent_today: 0, windows: [] }]; S.signIn = { claude_cli: true, codex_cli: true, gemini_cli: true }; },
       type(sel, text) { const e = document.querySelector(sel); e.value = text; e.dispatchEvent(new Event('input', { bubbles: true })); },
       chat: name => S.chats.find(c => c.name === name) });
     document.body.classList.add('in-app');

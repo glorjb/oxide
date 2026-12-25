@@ -1,4 +1,22 @@
-# OXIDE Roadmap
+# Oxide roadmap
+
+## ✅ 1.0 — One calm window
+- New interface in `ui/`: plain ES modules, one layout instead of Simple and Pro, a side panel for changes, files, preview, terminal, browser and plan, Ctrl+K for everything, eight themes, three sizes. It is compiled into `oxide.exe`.
+- Approvals work for Claude Code through `--permission-prompt-tool`; every agent is given its permission mode explicitly.
+- Claude Code's limits are read with its own `/usage` command (2.1.341 or newer), which runs no model.
+- No time limit on turns, readable agent errors, Stop ends the whole process tree, no console windows.
+- MIT licence, per-user installer (WiX), portable zip, CI and a release workflow that makes a draft.
+- The film in `docs/film/` is rendered from the real interface with made-up chats.
+
+**Next**
+- Sign the program, so Windows does not warn about it.
+- Updates from inside the app.
+- Split `engine.rs` (over 4,000 lines) into turns, approvals, comparing and planning.
+- Approvals for Codex, Gemini CLI and OpenCode once they can ask without a terminal.
+- macOS and Linux windows. The engine already runs on Linux.
+
+The chunks below are the history before 1.0. Names such as Simple, Pro or `06 / GENERAL` in them belong to the old interface.
+
 
 Work ships one chunk at a time, each as its own commit set with tests. Status: ✅ done · 🚧 in progress · ⏳ planned.
 
@@ -136,20 +154,6 @@ The subscription CLIs (Claude Code, Codex, Gemini CLI) run **on the PC**, so "PC
 
 ## More ideas worth considering
 
-**Multi-agent (the core promise, not built yet)**
-- **Council / race:** send one prompt to 2–4 drivers in parallel, show answers side by side, pick one or let a judge model merge them.
-- **Planner → workers:** one agent writes a task list, each task runs on a cheaper driver in its own worktree, results merge back.
-- **Quota-aware router:** "Auto" driver picks by remaining 5h/weekly quota and task type; falls back Claude → Codex → Gemini → Groq when one is exhausted.
-
-**Make existing features real**
-- Real MCP client (stdio + HTTP) so the MCP list actually gives agents tools.
-- Voice: local Whisper (whisper.cpp) STT and Piper TTS behind the existing traits.
-- CLI drivers in streaming JSON mode (`claude -p --output-format stream-json`, `codex exec --json`) so tool calls and tokens stream live instead of one blob.
-
-**Everyday QoL**
-- Per-hunk accept/reject in the DIFF tab.
-- Scheduled agents ("every morning, run tests and summarise failures").
-- Session search across all chats (full-text, SQLite FTS5).
-- Export a chat as a shareable HTML page.
-- Auto-update + crash recovery (reopen running sessions after a restart).
-- Push notifications to the phone for gates even before the APK exists (ntfy.sh topic).
+- Export a chat as a web page to share.
+- Wake the PC from the phone.
+- An encrypted mailbox for messages while the PC is off and there is no server.

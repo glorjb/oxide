@@ -36,7 +36,7 @@ phone ───── the same API, over TLS               ui/phone
 1. The page posts a prompt. The engine saves it and picks the agent.
 2. The driver starts the CLI (or calls the API) and turns its output into events. A prompt never goes on a command line when the agent can read it from standard input.
 3. Events go to every open client over the WebSocket. Clients that reconnect ask for what they missed.
-4. When a step needs approval, the turn waits on that question until someone answers, stops the chat, or closes Oxide.
+4. Claude Code sends its permission questions to Oxide over MCP (`ask_permission`); API agents and Oxide's own tools use the same gate. Agents that cannot ask are started read-only instead. When a step needs approval, the turn waits on that question until someone answers, stops the chat, or closes Oxide.
 5. After the turn, the folder is saved to a private git ref, so it can be rewound without touching your branches or staging area.
 
 ## Security

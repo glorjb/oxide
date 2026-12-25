@@ -7,7 +7,7 @@
 </p>
 <p align="center"><a href="docs/oxide-film.mp4">Watch the film with sound (42 seconds)</a></p>
 
-Oxide puts Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, API models and models on your own PC in one place. It uses the subscriptions you already have, works in your project folders, and asks before anything runs. It is written in Rust, is a single program file, and keeps your chats on your computer.
+Oxide puts Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, API models and models on your own PC in one place. It uses the subscriptions you already have, works in your project folders, and does not act without your permission. It is written in Rust, is a single program file, and keeps your chats on your computer.
 
 ## What it does
 
@@ -15,7 +15,7 @@ Oxide puts Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, API models and
 
 **Bring your chats with you.** Import from Claude Code, Codex, Gemini CLI, Antigravity and OpenCode in one go. The originals are only read. You can carry on an imported chat with any agent and search across all of them.
 
-**Stay in charge.** Ask first, allow edits, plan only, or let a chat work on its own. Each chat can work in its own copy of a git project, and your files change only when you merge. Every reply can be rewound, on disk too.
+**Stay in charge.** Choose per chat: ask first, edit freely, or full access. With Claude Code, API models and local models, every command and file change waits for your yes; agents that cannot stop and ask are held to looking only. Each chat can work in its own copy of a git project, and your files change only when you merge. Every reply can be rewound, on disk too.
 
 **See what you get.** Web pages, documents, spreadsheets, PDFs, images and diagrams open beside the chat. So do the changes, line by line, a real terminal, and the browser that agents use.
 

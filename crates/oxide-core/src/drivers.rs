@@ -271,6 +271,34 @@ struct CliStreamState {
     input_tokens: u64,
     output_tokens: u64,
     saw_json: bool,
+    /// The last error the agent reported in its stream.
+    error: Option<String>,
+}
+
+/// A safety net for runs nobody is watching. Real work, and approvals, may take hours.
+const TURN_LIMIT: Duration = Duration::from_secs(12 * 3600);
+
+/// Ends a CLI and everything it started. npm installs agents as `.cmd` files, so on Windows
+/// the process we hold is only the shell around the real one.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    if cfg!(windows)
+        && let Some(pid) = child.id()
+    {
+        let _ = Command::new("taskkill.exe").quiet().args(["/PID", &pid.to_string(), "/T", "/F"]).output().await;
+    }
+    let _ = child.kill().await;
+}
+
+/// The readable part of an error event. Codex puts the API's JSON answer inside a string.
+fn error_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(inner @ Value::Object(_)) => error_text(&inner).or_else(|| Some(s.clone())),
+            _ => Some(s.clone()).filter(|s| !s.trim().is_empty()),
+        },
+        Value::Object(o) => o.get("error").and_then(error_text).or_else(|| o.get("message").and_then(error_text)),
+        _ => None,
+    }
 }
 
 /// One `agy --output-format stream-json` event: `init`, `step_update` (text deltas and tool
@@ -402,6 +430,12 @@ fn parse_cli_stream_line(
     }
 
     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(ev_type, "error" | "turn.failed")
+        && let Some(e) = error_text(&val)
+    {
+        state.error = Some(e);
+        return;
+    }
     match ev_type {
         // Claude Code / Anthropic stream-json partial deltas
         "stream_event" => {
@@ -935,10 +969,10 @@ impl AgentDriver for CliAgentDriver {
 
         let status = tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
+                kill_tree(&mut child).await;
                 return Err(OxideError::Cancelled);
             }
-            res = tokio::time::timeout(Duration::from_secs(180), child.wait()) => {
+            res = tokio::time::timeout(TURN_LIMIT, child.wait()) => {
                 match res {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
@@ -948,10 +982,10 @@ impl AgentDriver for CliAgentDriver {
                         });
                     }
                     Err(_) => {
-                        let _ = child.kill().await;
+                        kill_tree(&mut child).await;
                         return Err(OxideError::Driver {
                             driver: self.kind.display_name().into(),
-                            message: "CLI execution timed out after 180s".into(),
+                            message: "stopped after running for 12 hours".into(),
                         });
                     }
                 }
@@ -968,11 +1002,17 @@ impl AgentDriver for CliAgentDriver {
         };
 
         if !status.success() {
-            let detail = if stderr.is_empty() { &reply_raw } else { &stderr };
-            return Err(OxideError::Driver {
-                driver: self.kind.display_name().into(),
-                message: format!("exit {:?}: {detail}", status.code()),
-            });
+            // What the agent itself reported says more than its log output.
+            let detail = [parsed_stream.error.as_deref().unwrap_or(""), &stderr, &reply_raw]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .map_or_else(|| format!("it stopped with code {}", status.code().unwrap_or(-1)), str::to_string);
+            return Err(OxideError::Driver { driver: self.kind.display_name().into(), message: detail });
+        }
+        if reply_raw.is_empty()
+            && let Some(message) = parsed_stream.error
+        {
+            return Err(OxideError::Driver { driver: self.kind.display_name().into(), message });
         }
 
         let output_tokens = if parsed_stream.output_tokens > 0 {
@@ -1588,7 +1628,7 @@ async fn execute_native_tool(repo_root: &Path, name: &str, args_json: &str) -> (
                 c
             };
             cmd.current_dir(repo_root).kill_on_drop(true);
-            match tokio::time::timeout(Duration::from_secs(45), cmd.output()).await {
+            match tokio::time::timeout(Duration::from_secs(600), cmd.output()).await {
                 Ok(Ok(out)) => {
                     let combined = format!(
                         "{}{}",
@@ -1603,7 +1643,7 @@ async fn execute_native_tool(repo_root: &Path, name: &str, args_json: &str) -> (
                     )
                 }
                 Ok(Err(e)) => (format!("$ {command}"), e.to_string(), false),
-                Err(_) => (format!("$ {command}"), "timed out after 45s".into(), false),
+                Err(_) => (format!("$ {command}"), "stopped after 10 minutes".into(), false),
             }
         }
         other => (format!("unknown tool {other}"), "unsupported tool".into(), false),
@@ -1798,8 +1838,10 @@ impl AgentDriver for OpenAiCompatDriver {
                             Err(e) => (format!("mcp:{}:{}", srv.name, raw_tool), e, false),
                         }
                     } else {
-                        execute_native_tool(&repo_root, &call.function.name, &call.function.arguments)
-                            .await
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(OxideError::Cancelled),
+                            r = execute_native_tool(&repo_root, &call.function.name, &call.function.arguments) => r,
+                        }
                     };
                     let dur = t0.elapsed().as_millis() as u64;
                     if let Some(tx) = &stream_tx {
@@ -2228,6 +2270,17 @@ mod mcp_cli_tests {
         assert!(args.windows(2).any(|w| w == ["--session", "oc-99"]));
         assert!(args.contains(&"--standalone".to_string()));
         assert!(args.contains(&"--auto".to_string()));
+    }
+
+    #[test]
+    fn an_agents_own_error_is_readable() {
+        let mut st = CliStreamState::default();
+        let line = r#"{"type":"turn.failed","error":{"message":"{\"type\":\"error\",\"status\":400,\"error\":{\"message\":\"The model is not supported.\"}}"}}"#;
+        parse_cli_stream_line(line, &mut st, None);
+        assert_eq!(st.error.as_deref(), Some("The model is not supported."));
+        parse_cli_stream_line(r#"{"type":"error","error":{"type":"unknown","message":"Transport: closed"}}"#, &mut st, None);
+        assert_eq!(st.error.as_deref(), Some("Transport: closed"));
+        assert!(st.streamed_text.is_empty());
     }
 
     #[test]
