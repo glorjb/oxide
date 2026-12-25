@@ -1,11 +1,11 @@
 // The open chat: its header and messages. Each message is its own keyed element and is only
 // rebuilt when it changes, so long chats stay fast while a reply streams in.
 import { api } from './api.js';
-import { html, baseName, cleanPath, duration, errorSummary, filePathsIn, previewKind } from './util.js';
+import { html, baseName, cleanPath, duration, errorSummary, filePathsIn, plural, previewKind } from './util.js';
 import { markdown } from './markdown.js';
 import { $, $$, put, on, toast, confirmBox, copyText } from './ui.js';
 import { icon, avatar } from './icons.js';
-import { S, prefs, view, redraw, active, isBusy, chatTitle, agentName, appName, assistantOf, upsertChat, chatById, chatDir } from './state.js';
+import { S, prefs, view, redraw, active, isBusy, chatTitle, agentName, appName, assistantOf, upsertChat, chatById, chatDir, failedInChat } from './state.js';
 import { homeBadge, openChat, loadTimeline } from './sidebar.js';
 import { drawHome } from './home.js';
 import { drawDiagrams } from './diagram.js';
@@ -71,9 +71,11 @@ export function toBlocks(c, { stream = '', busy = false } = {}) {
   return out;
 }
 
+/** Steps the engine itself adds. */
+const OWN_STEPS = { crash_recovery: 'Interrupted', race_winner: 'Answer kept', council_merge: 'Answers merged', planner_workers: 'Plan finished', auto_router: 'Switched agent' };
 const stepLabel = e => e.type === 'thinking' ? 'Thought it through'
   : e.type === 'gate' ? (e.request.resolved === 'deny' ? 'You denied' : 'You approved')
-    : (e.tool_name || 'Tool').replace(/^mcp__/, '').replace(/^oxide:/, '').replace(/_+/g, ' ');
+    : OWN_STEPS[e.tool_name] || (e.tool_name || 'Tool').replace(/^mcp__/, '').replace(/^oxide:/, '').replace(/_+/g, ' ');
 const stepNote = e => e.type === 'thinking' ? '' : e.type === 'gate' ? e.request.summary : e.detail;
 
 function step(e) {
@@ -84,6 +86,15 @@ function step(e) {
 }
 
 const fileChips = files => files.length ? html`<div class="files">${files.map(p => html`<button class="chip" data-act="preview.open" data-path="${p}" title="${p}">${icon(previewKind(p) === 'image' ? 'eye' : 'file', 14)}${baseName(p)}</button>`)}</div>` : '';
+
+/** What an approval is about, as plain lines: tool arguments arrive as JSON. */
+function gateText(g) {
+  let args = null;
+  try { args = JSON.parse(g.detail); } catch { /* a command or a diff */ }
+  if (!args || typeof args !== 'object') return g.summary + (g.detail && g.detail !== g.summary ? '\n\n' + g.detail : '');
+  const tool = (/^([\w.:-]+)\s*:/.exec(g.summary) || [])[1];
+  return [tool && tool.replace(/^mcp__/, '').replace(/_+/g, ' '), ...Object.entries(args).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)].filter(Boolean).join('\n');
+}
 
 const DRAW = {
   user: ({ entry: e }, c, busy) => S.editing === e.id ? html`<div class="msg user editing">
@@ -123,7 +134,7 @@ const DRAW = {
 
   gate: ({ gate: g }) => html`<div class="gate" role="group" aria-label="Approval needed">
       <strong>${{ shell_command: 'Run this command?', file_write: 'Change this file?', pc_control: 'Control your mouse or keyboard?', browser_action: 'Do this in the agent browser?', mcp_tool: 'Use this tool?' }[g.kind] || 'Allow this?'}</strong>
-      <pre>${g.summary}${g.detail && g.detail !== g.summary ? '\n\n' + g.detail : ''}</pre>
+      <pre>${gateText(g)}</pre>
       <div class="row"><button class="btn primary" data-act="gate" data-id="${g.gate_id}" data-answer="approve_once">Allow once <kbd>Y</kbd></button>
         <button class="btn" data-act="gate" data-id="${g.gate_id}" data-answer="approve_session">Allow for this chat <kbd>A</kbd></button>
         <button class="btn danger" data-act="gate" data-id="${g.gate_id}" data-answer="deny">Deny <kbd>N</kbd></button></div></div>`,
@@ -233,9 +244,9 @@ async function retry(c, turn, text) {
   const kept = text ?? c.timeline[pos]?.text;
   if (pos >= 0) { c.timeline = [...c.timeline.slice(0, pos), { ...c.timeline[pos], id: 'pending', text: kept }]; c.status = 'thinking'; }
   S.startedAt[c.id] = Date.now();
-  redraw('chat', 'panel');
+  redraw('chat', 'sidebar', 'panel');
   try { upsertChat(await api(`/sessions/${c.id}/retry`, { body: { turn, text: text ?? null } })); }
-  catch (e) { upsertChat(await api(`/sessions/${c.id}`)); throw e; }
+  catch (e) { if (!failedInChat(upsertChat(await api(`/sessions/${c.id}`)))) throw e; }
   finally { redraw('chat', 'sidebar', 'panel'); }
 }
 
@@ -254,7 +265,7 @@ on({
     if (!await confirmBox({ title: 'Go back to this point?', text: 'Later messages are removed. In a git folder, files return to how they were after this reply, and files created since are removed. Your current files are saved in git first, so this can be undone.', ok: 'Go back' })) return;
     const { rewind_files: f, ...chat } = await api(`/sessions/${c.id}/rewind/${d.cp}`, { method: 'POST' });
     upsertChat(chat);
-    toast(f ? `Back to that point. ${f.restored} files restored, ${f.deleted} removed. The previous state is kept in git at ${f.undo_ref}` : 'Back to that point. There was no file snapshot for this reply');
+    toast(f ? `Back to that point. ${plural(f.restored, 'file')} restored, ${f.deleted} removed. The state before is kept in git` : 'Back to that point. There was no file snapshot for this reply');
     redraw();
   },
   gate: async d => {

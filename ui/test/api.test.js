@@ -30,3 +30,15 @@ test('every action used in the page has a handler', () => {
   const missing = [...new Set(used)].filter(a => !new RegExp(`(^|[\\s{,])(['"]?)${a.replace(/[.\-]/g, '\\$&')}\\2\\s*[:,(}]`, 'm').test(all.replace(/data-(?:act|change|input)="[^"]*"/g, '')));
   assert.deepEqual(missing, []);
 });
+
+test('every event the page handles is one the engine sends', () => {
+  const rust = read('crates/oxide-protocol/src/lib.rs');
+  const at = rust.indexOf('pub enum OxideEvent');
+  assert.match(rust.slice(at - 200, at), /tag = "event", rename_all = "snake_case"/, 'the page reads the name from `event`');
+  assert.match(read('ui/js/main.js'), /HANDLE\[m\.event\]/);
+  const sent = [...rust.slice(at, rust.indexOf('\n}\n', at)).matchAll(/^    ([A-Z]\w+)/gm)].map(m => m[1].replace(/(?!^)([A-Z])/g, '_$1').toLowerCase());
+  const main = read('ui/js/main.js');
+  const handled = [...main.slice(main.indexOf('const HANDLE = {'), main.indexOf('\n};', main.indexOf('const HANDLE = {'))).matchAll(/^  (\w+):/gm)].map(m => m[1]);
+  assert.ok(handled.length > 10);
+  assert.deepEqual(handled.filter(h => !sent.includes(h)), []);
+});

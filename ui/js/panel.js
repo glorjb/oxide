@@ -33,7 +33,7 @@ function layoutPanel() {
 export function drawPanel() {
   if (!layoutPanel()) { if (mounted) { tabs[mounted].unmount?.(); mounted = null; put($('#panel-body'), ''); } return; }
   const id = tabs[prefs.panelTab] ? prefs.panelTab : 'changes';
-  put($('#panel-tabs'), html`${ORDER.filter(t => tabs[t] && (t !== 'side' || S.sideId)).map(t => html`<button role="tab" aria-selected="${String(!!(t === id))}" data-act="panel.tab" data-tab="${t}" title="${tabs[t].label}">${icon(tabs[t].icon)}<span>${tabs[t].label}</span></button>`)}`);
+  put($('#panel-tabs'), html`${ORDER.filter(t => tabs[t] && (t !== 'side' || S.sideId)).map(t => html`<button role="tab" aria-selected="${String(!!(t === id))}" data-act="panel.tab" data-tab="${t}" title="${tabs[t].label}">${icon(tabs[t].icon)}<span>${tabs[t].label}</span></button>`)}<button class="panel-x" data-act="panel.toggle" title="Close panel (Ctrl+J)" aria-label="Close panel">${icon('panel')}</button>`);
   const body = $('#panel-body');
   if (mounted !== id) {
     if (mounted) tabs[mounted].unmount?.();
@@ -52,6 +52,7 @@ export async function loadChanges() {
   G.dir = dir;
   if (!dir) { G.data = null; drawChanges(); return; }
   G.busy = true;
+  if (!G.data) drawChanges();
   try {
     const d = await api('/git/diff?path=' + encodeURIComponent(dir));
     if (G.dir === dir) G.data = d;

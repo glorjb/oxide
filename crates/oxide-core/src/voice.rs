@@ -323,8 +323,7 @@ mod tests {
 
     #[test]
     fn rejects_custom_voice_without_endpoint() {
-        let mut cfg = VoiceConfig::default();
-        cfg.stt_backend = VoiceBackendKind::CustomOpenAiCompatible;
+        let mut cfg = VoiceConfig { stt_backend: VoiceBackendKind::CustomOpenAiCompatible, ..Default::default() };
         assert!(validate_voice_config(&cfg).is_err());
 
         cfg.stt_endpoint = Some("http://127.0.0.1:8080/v1/audio/transcriptions".into());

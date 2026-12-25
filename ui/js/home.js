@@ -27,9 +27,17 @@ function setupNote() {
     <button class="btn quiet" data-act="settings.open" data-tab="agents">Add an API key</button></div>`;
 }
 
+let showAll = false;
+/** Assistants in the order they are likely to be wanted: last used, then the rest. */
+function assistantsByUse() {
+  const last = {};
+  for (const c of S.chats) { const id = S.links[c.id]; if (id && !(last[id] > c.updated_at)) last[id] = c.updated_at; }
+  return [...S.assistants].sort((a, b) => String(last[b.id] || '').localeCompare(String(last[a.id] || '')));
+}
+
 export function drawHome(host) {
   const d = S.draft, a = assistantOf(d);
-  const key = JSON.stringify([d.repo_path, d.assistant, S.assistants.length, S.chats.length > 0, S.quotas.map(q => q.connected), S.signIn]);
+  const key = JSON.stringify([showAll, d.repo_path, d.assistant, S.assistants.length, S.chats.length > 0, S.quotas.map(q => q.connected), S.signIn]);
   if (host.firstElementChild?.dataset.key === key) return;
   const folder = html`<button class="link folder" data-act="folder.menu" aria-haspopup="menu">${icon('folder', 15)}${d.repo_path ? baseName(d.repo_path) : 'your home folder'}${icon('chevron', 14)}</button>`;
   put(host, a ? html`<div class="home" data-key="${key}">
@@ -42,7 +50,8 @@ export function drawHome(host) {
       <p class="home-where">In ${folder}</p>
       ${setupNote()}
       <div class="home-list"><div class="home-list-head"><h3>Start with an assistant</h3><button class="btn sm quiet" data-act="assistant.edit" data-id="">${icon('plus', 14)}New assistant</button></div>
-        <div class="assistants">${S.assistants.map(x => html`<button data-act="assistant.pick" data-id="${x.id}" title="${x.tagline || ''}">${avatar(x.avatar, 32)}<span><strong>${x.name}</strong><small>${x.specialty || 'Assistant'}</small></span></button>`)}</div></div></div>`);
+        <div class="assistants">${assistantsByUse().slice(0, showAll ? undefined : 6).map(x => html`<button data-act="assistant.pick" data-id="${x.id}" title="${x.tagline || ''}">${avatar(x.avatar, 32)}<span><strong>${x.name}</strong><small>${x.specialty || 'Assistant'}</small></span></button>`)}</div>
+        ${S.assistants.length > 6 ? html`<button class="link" data-act="home.all">${showAll ? 'Show fewer' : `Show all ${S.assistants.length}`}</button>` : ''}</div></div>`);
 }
 
 /** Changes the folder of the open chat, or of the one being written. */
@@ -56,6 +65,7 @@ export async function setFolder(path) {
 }
 
 on({
+  'home.all': () => { showAll = !showAll; redraw('chat'); },
   'folder.menu': (d, el) => {
     const now = chatDir(current());
     menu(el, [

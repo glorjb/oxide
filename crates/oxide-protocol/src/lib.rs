@@ -696,7 +696,7 @@ pub struct ExternalAgentProfile {
     pub specialty: String,
     #[serde(default)]
     pub tagline: String,
-    /// A built-in avatar id (see `ui/js/assistants.js`).
+    /// A built-in avatar id (see `ui/js/icons.js`).
     #[serde(default)]
     pub avatar: String,
     #[serde(default)]

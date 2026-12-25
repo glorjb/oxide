@@ -1774,13 +1774,16 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     let mut rx = state.engine.subscribe();
 
     let send_task = tokio::spawn(async move {
+        // A client that fell too far behind has missed events for good. Closing the socket
+        // makes it reconnect and load the current state instead of going quiet.
         while let Ok(evt) = rx.recv().await {
             if let Ok(json) = serde_json::to_string(&evt)
                 && sender.send(Message::Text(json.into())).await.is_err()
             {
-                break;
+                return;
             }
         }
+        let _ = sender.close().await;
     });
 
     while let Some(Ok(msg)) = receiver.next().await {
@@ -2255,11 +2258,11 @@ mod tests {
                 let c = c.clone();
                 async move { c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 }
             },
-            std::iter::repeat(std::time::Duration::from_millis(1)).take(5),
+            std::iter::repeat_n(std::time::Duration::from_millis(1), 5),
         ).await;
         assert!(started);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3, "stops once it works");
-        let never = until_ok(|| async { false }, std::iter::repeat(std::time::Duration::from_millis(1)).take(2)).await;
+        let never = until_ok(|| async { false }, std::iter::repeat_n(std::time::Duration::from_millis(1), 2)).await;
         assert!(!never, "gives up after the last delay");
     }
 

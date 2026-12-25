@@ -95,6 +95,9 @@ export function upsertChat(chat) {
   return chat;
 }
 
+/** Did the last turn end with an error the chat already shows? Then no second message is needed. */
+export const failedInChat = c => { const e = c?.timeline?.at(-1); return e?.type === 'tool_call' && e.tool_name === 'driver_error'; };
+
 /** Folders worth offering: saved ones first, then those of recent chats. */
 export function knownFolders(max = 8) {
   const list = [];

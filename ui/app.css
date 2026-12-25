@@ -129,9 +129,10 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; backg
 #chat-head h1 { font: 600 14px var(--ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #chat-head .btn span { overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
 .where { color: var(--muted); display: inline-flex; }
-.win { display: none; margin: 0 -10px 0 4px; align-self: stretch; }
+/* The window's own buttons stay in its corner, over whichever column is there. */
+.win { display: none; position: fixed; top: 0; right: 0; height: 38px; z-index: 30; }
 .in-app .win { display: flex; }
-.in-app #halt-btn { margin-right: 4px; }
+.in-app:not(.panel-open) #titlebar, .in-app #panel-tabs { padding-right: 140px; }
 .win button { width: 44px; display: grid; place-items: center; color: var(--muted); }
 .win button:hover { background: var(--hover); color: var(--fg); } .win .win-x:hover { background: #c42b1c; color: #fff; }
 #chat-view { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
@@ -145,11 +146,11 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; backg
 /* Messages */
 .block { margin-bottom: 14px; }
 .msg { position: relative; font-size: var(--text, 14px); }
-.msg.user { display: flex; flex-direction: column; align-items: flex-end; margin-top: 22px; }
+.msg.user { display: flex; flex-direction: column; align-items: flex-end; margin: 22px 0 18px; }
 .bubble { max-width: 85%; padding: 9px 14px; border-radius: var(--r-lg) var(--r-lg) 4px var(--r-lg); background: var(--card); white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg.editing { align-items: stretch; gap: 8px; } .msg.editing small { color: var(--muted); }
 .msg-acts { display: flex; align-items: center; gap: 1px; height: 28px; margin-left: -7px; opacity: 0; transition: opacity .12s; }
-.msg.user .msg-acts { margin: 0 -4px 0 0; height: 24px; }
+.msg.user .msg-acts { position: absolute; right: -4px; top: 100%; height: 26px; margin: -1px 0 0; z-index: 1; }
 .msg:hover .msg-acts, .msg-acts:focus-within, .block:last-child .msg.reply .msg-acts { opacity: 1; }
 .msg-acts .icon-btn { width: 28px; height: 26px; }
 /* A message with more work after it: its actions float over the gap instead of adding one. */
@@ -232,7 +233,7 @@ summary { cursor: pointer; list-style: none; border-radius: 6px; } summary::-web
 .panel-open #panel { display: flex; }
 #panel-tabs { display: flex; gap: 2px; height: 46px; align-items: center; padding: 0 10px; flex: none; overflow-x: auto; scrollbar-width: none; container-type: inline-size; }
 #panel-tabs button { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 9px; border-radius: var(--r); color: var(--muted); }
-#panel-tabs button:hover { background: var(--hover); } #panel-tabs button[aria-selected="true"] { background: var(--press); color: var(--fg); }
+#panel-tabs .panel-x { margin-left: auto; display: none; } #panel-tabs button:hover { background: var(--hover); } #panel-tabs button[aria-selected="true"] { background: var(--press); color: var(--fg); }
 @container (max-width: 640px) { #panel-tabs button:not([aria-selected="true"]) span { display: none; } }
 .panel-body { flex: 1; min-height: 0; overflow: auto; padding: 4px 14px 16px; display: flex; flex-direction: column; }
 .panel-body > * { flex-shrink: 0; }
@@ -297,6 +298,7 @@ summary { cursor: pointer; list-style: none; border-radius: 6px; } summary::-web
 
 /* Narrow windows */
 @media (max-width: 900px) {
+  #panel-tabs .panel-x { display: flex; }
   body.panel-open, body.no-side.panel-open { grid-template-columns: 0 minmax(0, 1fr); } .panel-open #sidebar { visibility: hidden; } #panel { position: fixed; inset: 0 0 0 auto; width: min(var(--panel-w), 92vw); z-index: 20; box-shadow: -20px 0 60px #0007; }
   .limit { grid-template-columns: 60px 1fr 80px; } .limit small { grid-column: 2 / 4; }
 }

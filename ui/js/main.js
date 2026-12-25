@@ -115,7 +115,8 @@ function take(chat) {
   }
 }
 const shown = id => id === S.activeId || id === S.sideId;
-const HANDLE = {
+/** One entry per event the engine sends, by its `event` name. */
+export const HANDLE = {
   session_created: m => { take(m.session); noteCreated(m.session); redraw('sidebar'); },
   session_updated: m => { take(m.session); redraw('sidebar', ...(shown(m.session.id) ? ['chat', 'panel'] : [])); },
   session_deleted: m => forget(m.session_id),
@@ -164,7 +165,7 @@ function listen() {
   ws.onmessage = e => {
     let m;
     try { m = JSON.parse(e.data); } catch { return; }
-    Promise.resolve(HANDLE[m.type]?.(m)).catch(err => console.error(m.type, err));
+    Promise.resolve(HANDLE[m.event]?.(m)).catch(err => console.error(m.event, err));
   };
   ws.onclose = () => {
     S.online = false; redraw('frame');
@@ -191,8 +192,10 @@ async function start() {
   applyLook();
   redraw();
   // Drag the window by its title bar.
-  $('#titlebar').addEventListener('mousedown', ev => { if (ev.button === 0 && !ev.target.closest('button, input')) native('win:drag'); });
-  $('#titlebar').addEventListener('dblclick', ev => { if (!ev.target.closest('button, input')) native('win:max'); });
+  for (const bar of [$('#titlebar'), $('#panel-tabs')]) {
+    bar.addEventListener('mousedown', ev => { if (ev.button === 0 && !ev.target.closest('button, input')) native('win:drag'); });
+    bar.addEventListener('dblclick', ev => { if (!ev.target.closest('button, input')) native('win:max'); });
+  }
   $('#side-top').addEventListener('mousedown', ev => { if (ev.target.closest('.brand')) native('win:drag'); });
   addEventListener('resize', () => { drawBackdrop(); grow(); });
   document.addEventListener('visibilitychange', drawBackdrop);

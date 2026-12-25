@@ -3,7 +3,7 @@ import { api } from './api.js';
 import { html, baseName, encodeWav, fillPrompt, parseSlash, plural, tightestWindow, titleFrom, countdown } from './util.js';
 import { $, put, on, menu, toast, run, confirmBox } from './ui.js';
 import { icon } from './icons.js';
-import { S, AGENTS, PERMISSIONS, prefs, setPref, view, redraw, active, current, isBusy, upsertChat, agentName, quotaOf, syncOn, here, chatDir, chatById } from './state.js';
+import { S, AGENTS, PERMISSIONS, prefs, setPref, view, redraw, active, current, isBusy, upsertChat, agentName, quotaOf, syncOn, here, chatDir, chatById, failedInChat } from './state.js';
 import { agentState } from './home.js';
 import { changeCount } from './panel.js';
 import { newChat } from './sidebar.js';
@@ -21,7 +21,7 @@ view('composer', () => {
   const n = changeCount();
   const open = (c?.tasks || []).filter(x => !['done', 'skipped'].includes(x.status));
   put($('#composer-top'), html`
-    ${c?.tasks?.length && open.length ? html`<button class="chip" data-act="panel.tab" data-tab="plan">${icon('plan', 14)}${c.tasks.length - open.length} of ${c.tasks.length} done: ${(open.find(x => x.status === 'in_progress') || open[0]).title}</button>` : ''}
+    ${c?.tasks?.length && open.length && isBusy(c) ? html`<button class="chip" data-act="panel.tab" data-tab="plan">${icon('plan', 14)}${c.tasks.length - open.length} of ${c.tasks.length} done: ${(open.find(x => x.status === 'in_progress') || open[0]).title}</button>` : ''}
     ${n && !prefs.panel ? html`<button class="chip" data-act="panel.tab" data-tab="changes">${icon('diff', 14)}${plural(n, 'changed file')}</button>` : ''}`);
   put($('#attached'), html`${S.attachments.map((p, i) => html`<span class="chip">${icon('attach', 14)}<span title="${p}">${baseName(p)}</span><button class="x" data-act="attach.drop" data-i="${i}" aria-label="Remove ${baseName(p)}">${icon('close', 12)}</button></span>`)}`);
   const p = PERMISSIONS[t.autonomy] || PERMISSIONS.ask;
@@ -85,8 +85,8 @@ export async function sendText(c, text, attachments = []) {
     upsertChat(r.session || r);
     if (r.status === 'forwarded') toast('Sent. It runs when the other machine is reachable');
   } catch (e) {
-    upsertChat(await api(`/sessions/${c.id}`).catch(() => ({ ...c, status: 'error' })));
-    throw e;
+    const now = upsertChat(await api(`/sessions/${c.id}`).catch(() => ({ ...c, status: 'error' })));
+    if (!failedInChat(now)) throw e;
   } finally { redraw('chat', 'sidebar', 'panel'); }
 }
 

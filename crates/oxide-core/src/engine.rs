@@ -60,14 +60,20 @@ impl OxideEngine {
         let mut map = HashMap::new();
         let mut recovered_sessions = Vec::new();
         for mut s in loaded {
-            if matches!(s.status, SessionStatus::Thinking | SessionStatus::Running) {
+            // Nobody is left to act on an approval that was still open when OXIDE closed.
+            for e in &mut s.timeline {
+                if let TimelineEntry::Gate { request } = e {
+                    request.resolved.get_or_insert(ApprovalDecision::Deny);
+                }
+            }
+            if matches!(s.status, SessionStatus::Thinking | SessionStatus::Running | SessionStatus::NeedsApproval) {
                 recovered_sessions.push(s.id);
                 s.status = SessionStatus::Idle;
                 s.thinking_text = None;
                 s.timeline.push(TimelineEntry::ToolCall {
                     id: Uuid::new_v4(),
                     tool_name: "crash_recovery".into(),
-                    detail: "Session was interrupted when OXIDE closed — ready to resume".into(),
+                    detail: "Oxide closed while this was running. Send a message to carry on".into(),
                     output: String::new(),
                     duration_ms: 0,
                     ok: true,
@@ -1237,9 +1243,27 @@ impl OxideEngine {
             .ok_or(OxideError::SessionNotFound(session_id))?;
         sess.status = SessionStatus::Idle;
         sess.thinking_text = None;
+        // A question from a stopped turn has nobody waiting for the answer.
+        let mut closed = Vec::new();
+        for e in &mut sess.timeline {
+            if let TimelineEntry::Gate { request } = e
+                && request.resolved.is_none()
+            {
+                request.resolved = Some(ApprovalDecision::Deny);
+                closed.push(request.gate_id);
+            }
+        }
         sess.updated_at = Utc::now();
         let updated = sess.clone();
         drop(sessions);
+        {
+            let mut gates = self.pending_gates.write().await;
+            for gate_id in closed {
+                if let Some(tx) = gates.remove(&gate_id) {
+                    let _ = tx.send(ApprovalDecision::Deny);
+                }
+            }
+        }
 
         self.store.save_session(&updated)?;
         self.emit(OxideEvent::SessionUpdated {
@@ -1379,24 +1403,9 @@ impl OxideEngine {
             };
             sess.timeline.push(user_entry.clone());
             sess.status = SessionStatus::Thinking;
-            sess.thinking_text = Some("Analyzing prompt, repo context, and project memory...".into());
-            sess.tasks = vec![
-                TaskStep {
-                    id: "step-1".into(),
-                    title: "Load cross-driver project memory & repo context".into(),
-                    status: TaskStatus::Done,
-                },
-                TaskStep {
-                    id: "step-2".into(),
-                    title: format!("Run {} driver", sess.driver.display_name()),
-                    status: TaskStatus::InProgress,
-                },
-                TaskStep {
-                    id: "step-3".into(),
-                    title: "Save checkpoint & prepare review".into(),
-                    status: TaskStatus::Pending,
-                },
-            ];
+            sess.thinking_text = None;
+            // Steps belong to a plan (`run_planner_workers`); an ordinary message starts clean.
+            sess.tasks.clear();
             sess.updated_at = Utc::now();
 
             self.store.save_session(sess)?;
@@ -1407,10 +1416,6 @@ impl OxideEngine {
             self.emit(OxideEvent::TasksUpdated {
                 session_id,
                 tasks: sess.tasks.clone(),
-            });
-            self.emit(OxideEvent::ThinkingDelta {
-                session_id,
-                text: sess.thinking_text.clone().unwrap_or_default(),
             });
             self.emit(OxideEvent::SessionUpdated {
                 session: sess.clone(),
@@ -1859,6 +1864,7 @@ impl OxideEngine {
 
         let _ = tx.send(decision);
 
+        let running: Vec<Uuid> = self.cancellations.read().await.keys().copied().collect();
         let mut sessions = self.sessions.write().await;
         for sess in sessions.values_mut() {
             let mut touched = false;
@@ -1871,7 +1877,8 @@ impl OxideEngine {
                 }
             }
             if touched {
-                sess.status = SessionStatus::ReadyToReview;
+                // The turn goes on after the answer; it sets its own status when it ends.
+                sess.status = if running.contains(&sess.id) { SessionStatus::Running } else { SessionStatus::ReadyToReview };
                 sess.updated_at = Utc::now();
                 let updated = sess.clone();
                 let _ = self.store.save_session(&updated);
@@ -1961,7 +1968,7 @@ impl OxideEngine {
         let repo_dir = std::path::Path::new(&sess.repo_path);
         let msg = if let Some(wt) = sess.worktree_path.as_deref() {
             let wt_dir = std::path::Path::new(wt);
-            let (merged, diff) = merge_worktree_branch(
+            let (merged, _) = merge_worktree_branch(
                 repo_dir,
                 wt_dir,
                 &sess.branch,
@@ -1970,9 +1977,9 @@ impl OxideEngine {
             .await?;
             let _ = remove_worktree(repo_dir, wt_dir, Some(&sess.branch)).await;
             if merged {
-                format!("Merged worktree `{}` ({} bytes diff).", sess.branch, diff.len())
+                "Merged into your folder".to_string()
             } else {
-                format!("Worktree `{}` had no changes to merge; cleaned up.", sess.branch)
+                "There was nothing to merge, so the copy was removed".to_string()
             }
         } else {
             merge_branch_ff(repo_dir, &sess.branch).await?
@@ -3819,8 +3826,7 @@ mod tests {
             .await
             .expect("turn 1");
         assert_eq!(after_turn1.status, SessionStatus::ReadyToReview);
-        assert_eq!(after_turn1.tasks.len(), 3);
-        assert!(after_turn1.tasks.iter().all(|t| t.status == TaskStatus::Done));
+        assert!(after_turn1.tasks.is_empty(), "only plans have steps");
 
         let cp1 = after_turn1
             .timeline
@@ -3899,6 +3905,16 @@ mod tests {
             .await
             .expect("resolve");
         assert_eq!(rx.await.expect("decision"), ApprovalDecision::ApproveOnce);
+
+        // Stopping a chat answers what it was still asking, so nothing is left to click.
+        let rx = engine
+            .request_approval(sess.id, GateKind::ShellCommand, "ls".into(), String::new())
+            .await
+            .expect("second gate");
+        let stopped = engine.stop_session(sess.id).await.expect("stop");
+        assert_eq!(stopped.status, SessionStatus::Idle);
+        assert!(!stopped.timeline.iter().any(|e| matches!(e, TimelineEntry::Gate { request } if request.resolved.is_none())));
+        assert_eq!(rx.await.expect("closed"), ApprovalDecision::Deny);
     }
 
     #[tokio::test]
@@ -4213,7 +4229,7 @@ mod tests {
             driver: DriverKind::Mock,
             model: "oxide-sim-v1".into(),
             autonomy: AutonomyMode::Ask,
-            status: SessionStatus::Running,
+            status: SessionStatus::NeedsApproval,
             archived: false,
             pinned: false,
             forked_from: None,
@@ -4223,7 +4239,17 @@ mod tests {
             cli_session_id: None,
             thinking_text: Some("working...".into()),
             tasks: vec![],
-            timeline: vec![],
+            timeline: vec![TimelineEntry::Gate {
+                request: ApprovalRequest {
+                    gate_id: Uuid::new_v4(),
+                    session_id: sid,
+                    kind: GateKind::ShellCommand,
+                    summary: "ls".into(),
+                    detail: String::new(),
+                    created_at: Utc::now(),
+                    resolved: None,
+                },
+            }],
             usage: SessionUsage::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -4240,6 +4266,7 @@ mod tests {
         assert_eq!(engine.recovered_sessions(), vec![sid]);
         let recovered = engine.get_session(sid).await.expect("recovered session");
         assert_eq!(recovered.status, SessionStatus::Idle);
+        assert!(!recovered.timeline.iter().any(|e| matches!(e, TimelineEntry::Gate { request } if request.resolved.is_none())));
         assert!(recovered.timeline.iter().any(|e| matches!(
             e,
             TimelineEntry::ToolCall { tool_name, .. } if tool_name == "crash_recovery"
