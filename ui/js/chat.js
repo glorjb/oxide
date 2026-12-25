@@ -92,6 +92,13 @@ function gateText(g) {
   let args = null;
   try { args = JSON.parse(g.detail); } catch { /* a command or a diff */ }
   if (!args || typeof args !== 'object') return g.summary + (g.detail && g.detail !== g.summary ? '\n\n' + g.detail : '');
+  if (typeof args.command === 'string') return args.command;
+  const file = args.file_path || args.path || args.notebook_path;
+  if (file) {
+    const mark = (text, sign) => String(text ?? '').split('\n').map(l => sign + l).join('\n');
+    const edits = args.edits || [args];
+    return [file, ...edits.flatMap(e => [e.old_string && mark(e.old_string, '- '), (e.new_string ?? e.content ?? e.new_source) != null && mark(e.new_string ?? e.content ?? e.new_source, '+ ')])].filter(Boolean).join('\n');
+  }
   const tool = (/^([\w.:-]+)\s*:/.exec(g.summary) || [])[1];
   return [tool && tool.replace(/^mcp__/, '').replace(/_+/g, ' '), ...Object.entries(args).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)].filter(Boolean).join('\n');
 }
@@ -136,7 +143,7 @@ const DRAW = {
       <strong>${{ shell_command: 'Run this command?', file_write: 'Change this file?', pc_control: 'Control your mouse or keyboard?', browser_action: 'Do this in the agent browser?', mcp_tool: 'Use this tool?' }[g.kind] || 'Allow this?'}</strong>
       <pre>${gateText(g)}</pre>
       <div class="row"><button class="btn primary" data-act="gate" data-id="${g.gate_id}" data-answer="approve_once">Allow once <kbd>Y</kbd></button>
-        <button class="btn" data-act="gate" data-id="${g.gate_id}" data-answer="approve_session">Allow for this chat <kbd>A</kbd></button>
+        <button class="btn" data-act="gate" data-id="${g.gate_id}" data-answer="approve_session">${{ shell_command: 'Allow commands in this chat', file_write: 'Allow edits in this chat', mcp_tool: 'Allow this tool in this chat' }[g.kind] || 'Allow these in this chat'} <kbd>A</kbd></button>
         <button class="btn danger" data-act="gate" data-id="${g.gate_id}" data-answer="deny">Deny <kbd>N</kbd></button></div></div>`,
 
   moved: ({ to }) => html`<div class="divider"><span>Continued on ${to === 'pc' ? 'the PC' : 'the server'}</span></div>`,

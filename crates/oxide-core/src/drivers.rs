@@ -176,6 +176,9 @@ pub trait AgentDriver: Send + Sync {
 
 const MCP_PROMPT_NOTE: &str = "\n\n(OXIDE note: the `oxide` MCP server gives you a browser the user can watch (browser_open, browser_read, browser_click, browser_type), a terminal the user can see (terminal_run, terminal_read: use it for dev servers and long-running commands), and, when the user has turned it on, their screen, mouse and keyboard (pc_*). Some of these ask the user for approval first.)";
 
+/// The MCP tool through which Claude Code asks the user for permission.
+pub const PERMISSION_TOOL: &str = "ask_permission";
+
 /// `--mcp-config` for Claude Code. The token is read from the environment, not the command line.
 fn claude_mcp_args(mcp: &McpAccess) -> Vec<String> {
     let cfg = json!({
@@ -183,12 +186,22 @@ fn claude_mcp_args(mcp: &McpAccess) -> Vec<String> {
             "oxide": {
                 "type": "http",
                 "url": mcp.url,
-                "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") }
+                "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") },
+                // An approval may wait for hours; the default gives up after five minutes.
+                "timeout": 86_400_000
             }
         }
     });
     // OXIDE's own gate asks the user, so Claude Code may call these without asking again.
-    vec!["--mcp-config".into(), cfg.to_string(), "--allowedTools".into(), "mcp__oxide".into()]
+    // Everything else it would ask about in a terminal goes to the same gate.
+    vec![
+        "--mcp-config".into(),
+        cfg.to_string(),
+        "--allowedTools".into(),
+        "mcp__oxide".into(),
+        "--permission-prompt-tool".into(),
+        format!("mcp__oxide__{PERMISSION_TOOL}"),
+    ]
 }
 
 /// `-c mcp_servers.oxide.*` for Codex (streamable HTTP with a bearer token from the env).
@@ -226,17 +239,27 @@ fn gemini_mcp_settings_json(mcp: &McpAccess) -> String {
 
 /// Inline JSON config for OpenCode (`OPENCODE_CONFIG_CONTENT`).
 /// Expands `{env:OXIDE_MCP_TOKEN}` at load time so the token never appears in argv or on disk.
-fn opencode_mcp_config_json(mcp: &McpAccess) -> String {
-    json!({
-        "mcp": {
+/// OpenCode cannot ask without a terminal, so what a mode would ask about is denied; its
+/// commands can still go through Oxide's terminal, which does ask.
+fn opencode_config_json(mcp: Option<&McpAccess>, autonomy: AutonomyMode) -> String {
+    let denied: &[&str] = match autonomy {
+        AutonomyMode::Ask => &["edit", "shell"],
+        AutonomyMode::AutoEdit => &["shell", "external_directory"],
+        AutonomyMode::FullAuto => &[],
+    };
+    let rules: Vec<Value> =
+        denied.iter().map(|a| json!({ "action": a, "resource": "*", "effect": "deny" })).collect();
+    let mut cfg = json!({ "permissions": rules });
+    if let Some(mcp) = mcp {
+        cfg["mcp"] = json!({
             "oxide": {
                 "type": "remote",
                 "url": mcp.url,
                 "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}") }
             }
-        }
-    })
-    .to_string()
+        });
+    }
+    cfg.to_string()
 }
 
 /// Accumulates streaming NDJSON events emitted by Claude, Codex, Antigravity, Gemini, and OpenCode.
@@ -660,9 +683,11 @@ impl CliAgentDriver {
                     args.push("--model".into());
                     args.push(m.clone());
                 }
-                // Headless Claude can't ask, so without this it refuses every edit.
+                // Always said out loud: the user's own Claude settings may default to more.
                 match autonomy {
-                    AutonomyMode::Ask => {}
+                    AutonomyMode::Ask => {
+                        args.extend(["--permission-mode".into(), "default".into()])
+                    }
                     AutonomyMode::AutoEdit => {
                         args.extend(["--permission-mode".into(), "acceptEdits".into()])
                     }
@@ -686,10 +711,13 @@ impl CliAgentDriver {
                     args.push("-m".into());
                     args.push(m.clone());
                 }
-                // `codex exec` defaults to a read-only sandbox. `-c` works for both `exec` and
-                // `exec resume` (`resume` has no `-s` flag).
+                // Said out loud in every mode, because the user's config.toml may allow more.
+                // `-c` works for both `exec` and `exec resume` (`resume` has no `-s` flag).
                 match autonomy {
-                    AutonomyMode::Ask => {}
+                    AutonomyMode::Ask => args.extend([
+                        "-c".into(),
+                        format!("sandbox_mode={}", toml_string("read-only")),
+                    ]),
                     AutonomyMode::AutoEdit => args.extend([
                         "-c".into(),
                         format!("sandbox_mode={}", toml_string("workspace-write")),
@@ -718,6 +746,13 @@ impl CliAgentDriver {
                     args.push("-m".into());
                     args.push(m.clone());
                 }
+                // Without a terminal, Gemini refuses whatever its mode would ask about.
+                let mode = match autonomy {
+                    AutonomyMode::Ask => "default",
+                    AutonomyMode::AutoEdit => "auto_edit",
+                    AutonomyMode::FullAuto => "yolo",
+                };
+                args.extend(["--approval-mode".into(), mode.into()]);
                 if mcp.is_some() {
                     args.push("--allowed-mcp-server-names".into());
                     args.push("oxide".into());
@@ -761,10 +796,11 @@ impl CliAgentDriver {
                     args.push("--session".into());
                     args.push(id.to_string());
                 }
-                if mcp.is_some() {
-                    args.push("--standalone".into());
-                    args.push("--auto".into());
-                }
+                // `--auto` never overrides a deny; what this mode denies is in the config that
+                // goes with it (see `opencode_config_json`). The shared background service would
+                // not see that config, hence `--standalone`.
+                args.push("--standalone".into());
+                args.push("--auto".into());
                 if let Some(m) = &self.model_override
                     && m != "opencode-default"
                 {
@@ -834,6 +870,9 @@ impl AgentDriver for CliAgentDriver {
                 cmd.env(k, v);
             }
         }
+        if self.kind == DriverKind::OpenCodeCli {
+            cmd.env("OPENCODE_CONFIG_CONTENT", opencode_config_json(mcp, req.autonomy));
+        }
         let _temp_guard: Option<TempFileGuard> = if let Some(mcp) = mcp {
             cmd.env(MCP_TOKEN_ENV, &mcp.token);
             match self.kind {
@@ -841,10 +880,6 @@ impl AgentDriver for CliAgentDriver {
                     let guard = write_gemini_mcp_temp_file(mcp)?;
                     cmd.env("GEMINI_CLI_SYSTEM_SETTINGS_PATH", &guard.0);
                     Some(guard)
-                }
-                DriverKind::OpenCodeCli => {
-                    cmd.env("OPENCODE_CONFIG_CONTENT", opencode_mcp_config_json(mcp));
-                    None
                 }
                 _ => None,
             }
@@ -2156,12 +2191,13 @@ mod mcp_cli_tests {
         assert!(args.windows(2).any(|w| w == ["-r", "gem-sess-1"]));
         assert!(args.windows(2).any(|w| w == ["--allowed-mcp-server-names", "oxide"]));
         assert!(args.windows(2).any(|w| w == ["-p", ""]));
+        assert!(args.windows(2).any(|w| w == ["--approval-mode", "auto_edit"]));
     }
 
     #[test]
     fn opencode_mcp_config_and_args_keep_token_out_of_argv_and_config() {
         let mcp = sample_mcp();
-        let json_str = opencode_mcp_config_json(&mcp);
+        let json_str = opencode_config_json(Some(&mcp), AutonomyMode::AutoEdit);
         assert!(
             !json_str.contains(&mcp.token),
             "MCP token must never be embedded in OPENCODE_CONFIG_CONTENT"
@@ -2173,6 +2209,14 @@ mod mcp_cli_tests {
             parsed["mcp"]["oxide"]["headers"]["Authorization"],
             format!("Bearer {{env:{MCP_TOKEN_ENV}}}")
         );
+        let denied = |mode| {
+            let v: Value = serde_json::from_str(&opencode_config_json(None, mode)).unwrap();
+            let rules = v["permissions"].as_array().unwrap().clone();
+            rules.iter().map(|r| r["action"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(denied(AutonomyMode::Ask), ["edit", "shell"]);
+        assert_eq!(denied(AutonomyMode::AutoEdit), ["shell", "external_directory"]);
+        assert!(denied(AutonomyMode::FullAuto).is_empty());
 
         let drv = CliAgentDriver::new(DriverKind::OpenCodeCli, None, vec![]);
         let (bin, args, pipe_stdin) = drv.binary_and_args("multi\nline prompt", Some(&mcp), Some("oc-99"), AutonomyMode::AutoEdit);
@@ -2286,7 +2330,9 @@ mod mcp_cli_tests {
                 .any(|w| w == ["--permission-mode", "acceptEdits"])
         );
         let (_, c_ask, _) = claude.binary_and_args("hi", None, None, AutonomyMode::Ask);
-        assert!(!c_ask.contains(&"--permission-mode".to_string()));
+        assert!(c_ask.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        let (_, c_asks, _) = claude.binary_and_args("hi", Some(&sample_mcp()), None, AutonomyMode::Ask);
+        assert!(c_asks.windows(2).any(|w| w == ["--permission-prompt-tool", "mcp__oxide__ask_permission"]));
         let (_, c_full, _) = claude.binary_and_args("hi", None, None, AutonomyMode::FullAuto);
         assert!(
             c_full
@@ -2303,7 +2349,7 @@ mod mcp_cli_tests {
                 .any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""])
         );
         let (_, x_ask, _) = codex.binary_and_args("hi", None, None, AutonomyMode::Ask);
-        assert!(!x_ask.iter().any(|a| a.starts_with("sandbox_mode")));
+        assert!(x_ask.contains(&"sandbox_mode=\"read-only\"".to_string()));
         assert_eq!(x_args[0], "exec");
         assert_eq!(x_args[1], "resume");
         assert!(x_args.contains(&"--json".to_string()));

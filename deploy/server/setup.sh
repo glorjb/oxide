@@ -112,7 +112,7 @@ Next steps:
        sudo -iu $APP_USER codex
   2. Pair your phone:   sudo -iu $APP_USER ox pair --scope chat   (scan the QR code)
   3. Connect your PC:   sudo -iu $APP_USER ox pair --scope peer
-     then on the PC: OXIDE → Settings → 07 / DEVICES → SYNC WITH SERVER,
+     then on the PC: OXIDE → Settings → Phone and server → Always-on server,
      address https://oxide-server.<your-tailnet>.ts.net:4100 and the code.
 
 Update later: run this script again (OXIDE_BRANCH=<branch> to pick a branch).

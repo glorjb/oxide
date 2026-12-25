@@ -7,7 +7,7 @@ reuse them directly (Rust/Kotlin via JSON).
 
 ## 1. Reaching the PC
 
-Settings → **07 / DEVICES & REMOTE** picks one mode:
+Settings → **Phone and server** picks one mode:
 
 | Mode | Binds | Who can connect |
 |---|---|---|

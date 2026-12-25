@@ -324,7 +324,7 @@ pub async fn ask_claude(work_dir: &Path) -> Option<ClaudeUsage> {
         let mut cmd = crate::drivers::build_cli_command(&bin, &args);
         cmd.current_dir(work_dir).stdin(std::process::Stdio::null()).kill_on_drop(true);
         async move {
-            let out = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await.ok()?.ok()?;
+            let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output()).await.ok()?.ok()?;
             Some(String::from_utf8_lossy(&out.stdout).into_owned())
         }
     };

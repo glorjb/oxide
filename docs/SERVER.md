@@ -74,13 +74,13 @@ Scan the QR code with the phone camera. The phone app now talks to the server.
 sudo -iu oxide ox pair --scope peer
 ```
 
-On the PC: OXIDE → Settings → **07 / DEVICES** → **SYNC WITH SERVER**. Address
-`https://oxide-server.<tailnet>.ts.net:4100`, then the code, then **CONNECT**. Every chat now
+On the PC: OXIDE → Settings → **Phone and server** → **Always-on server**. Address
+`https://oxide-server.<tailnet>.ts.net:4100`, then the code, then **Connect**. Every chat now
 shows **SERVER** or **PC**, and **CONTINUE ON SERVER / PC** moves one.
 
 ## Scheduled tasks
 
-Scheduled tasks (the phone's menu → **SCHEDULED TASKS**, or Settings → `06 / GENERAL` on the PC)
+Scheduled tasks (the phone's menu → **SCHEDULED TASKS**, or Settings → **Automations** on the PC)
 are the same list on the PC and the server. Each one runs on one machine, shown as SERVER or PC:
 
 - New tasks run on the **server**, so they keep running while the PC is off. Pick **PC** for a
@@ -98,7 +98,7 @@ are the same list on the PC and the server. Each one runs on one machine, shown 
 ## Alerts
 
 Push alerts ("needs approval", "finished", "error") go through the free ntfy app. Set the same
-topic on the server and on the PC (Settings → `07 / DEVICES & REMOTE` → PHONE NOTIFICATIONS). While they are linked only the
+topic on the server and on the PC (Settings → **Phone and server** → **Push topic**). While they are linked only the
 server sends alerts, so each one arrives once; when the server can't be reached, the PC sends its
 own. On the server:
 

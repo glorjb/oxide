@@ -2920,6 +2920,44 @@ mod tests {
             }
             other => panic!("expected a timeline tool call, got {other:?}"),
         }
+        // Claude Code's permission question becomes an approval card. "Allow for this chat"
+        // covers the next command too, but not an edit; picking a mode again takes it back.
+        engine.set_autonomy(sid, oxide_protocol::AutonomyMode::Ask).await.expect("ask mode");
+        let ask = |tool: &str, input: serde_json::Value| serde_json::json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "ask_permission", "arguments": { "tool_name": tool, "input": input, "tool_use_id": "t1" } } });
+        let answer = |r: serde_json::Value| serde_json::from_str::<serde_json::Value>(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let open_gate = || async {
+            for _ in 0..200 {
+                let s = engine.get_session(sid).await.unwrap();
+                if let Some(oxide_protocol::TimelineEntry::Gate { request }) = s.timeline.last()
+                    && request.resolved.is_none()
+                {
+                    return request.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("no approval card");
+        };
+        let npm = ask("Bash", serde_json::json!({ "command": "npm test" }));
+        let waiting = tokio::spawn(rpc(npm.clone(), token.clone()));
+        let gate = open_gate().await;
+        assert_eq!(gate.kind, oxide_protocol::GateKind::ShellCommand);
+        engine.resolve_approval(gate.gate_id, oxide_protocol::ApprovalDecision::ApproveSession).await.unwrap();
+        let a = answer(waiting.await.unwrap().unwrap().json().await.unwrap());
+        assert_eq!((a["behavior"].as_str(), a["updatedInput"]["command"].as_str()), (Some("allow"), Some("npm test")));
+        let again = answer(rpc(npm.clone(), token.clone()).await.unwrap().json().await.unwrap());
+        assert_eq!(again["behavior"], "allow", "allowed for the whole chat");
+        let waiting = tokio::spawn(rpc(ask("Write", serde_json::json!({ "file_path": "a.txt", "content": "x" })), token.clone()));
+        let gate = open_gate().await;
+        assert_eq!(gate.kind, oxide_protocol::GateKind::FileWrite);
+        engine.resolve_approval(gate.gate_id, oxide_protocol::ApprovalDecision::Deny).await.unwrap();
+        assert_eq!(answer(waiting.await.unwrap().unwrap().json().await.unwrap())["behavior"], "deny");
+        engine.set_autonomy(sid, oxide_protocol::AutonomyMode::Ask).await.unwrap();
+        let waiting = tokio::spawn(rpc(npm, token.clone()));
+        let gate = open_gate().await;
+        engine.resolve_approval(gate.gate_id, oxide_protocol::ApprovalDecision::Deny).await.unwrap();
+        assert_eq!(answer(waiting.await.unwrap().unwrap().json().await.unwrap())["behavior"], "deny");
+
         engine.mcp_end_turn(sid).await;
         let unknown: serde_json::Value = rpc(serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "nope" }), token)
             .await.unwrap().json().await.unwrap();

@@ -8,7 +8,7 @@ use oxide_protocol::{
     RaceResponse, ScheduledAgent, SearchHit, SendPromptRequest, Session, SessionStatus,
     SessionUsage, TaskStatus, TaskStep, TimelineEntry, VoiceConfig, WorkerTaskReport, Workspace,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
@@ -32,6 +32,14 @@ use crate::worktree::{
     remove_worktree,
 };
 
+/// What "Allow for this chat" covers: all commands, all edits, or one MCP tool.
+fn grant_key(kind: &GateKind, summary: &str) -> String {
+    match kind {
+        GateKind::McpTool => format!("{kind:?} {}", summary.split(':').next().unwrap_or("").trim()),
+        _ => format!("{kind:?}"),
+    }
+}
+
 /// Central Rust orchestrator for OXIDE.
 /// Powers Desktop UI, `ox` CLI, and future Android Remote clients over one unified event bus.
 pub struct OxideEngine {
@@ -41,6 +49,8 @@ pub struct OxideEngine {
     cancellations: RwLock<HashMap<Uuid, CancellationToken>>,
     pending_gates: RwLock<HashMap<Uuid, oneshot::Sender<ApprovalDecision>>>,
     events_tx: broadcast::Sender<OxideEvent>,
+    /// What the user allowed for a whole chat, until Oxide closes: (chat, `grant_key`).
+    granted: std::sync::Mutex<HashSet<(Uuid, String)>>,
     /// What Claude Code last said about its limits.
     claude_usage: std::sync::Mutex<Option<ClaudeUsage>>,
     /// When it was last asked; `None` until the first time.
@@ -105,6 +115,7 @@ impl OxideEngine {
             events_tx,
             recovered_sessions,
             role: std::sync::RwLock::new(MachineRole::Pc),
+            granted: std::sync::Mutex::default(),
             claude_usage: std::sync::Mutex::new(None),
             claude_asked: std::sync::Mutex::new(None),
             schedules_lock: std::sync::Mutex::new(()),
@@ -718,6 +729,22 @@ impl OxideEngine {
         Ok(approved)
     }
 
+    /// Claude Code asks here before it does something its permission mode does not cover.
+    pub async fn ask_permission(&self, session_id: Uuid, tool: &str, input: &serde_json::Value) -> OxideResult<bool> {
+        if self.get_session(session_id).await?.autonomy == AutonomyMode::FullAuto {
+            return Ok(true);
+        }
+        let kind = match tool {
+            "Bash" | "PowerShell" => GateKind::ShellCommand,
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => GateKind::FileWrite,
+            _ => GateKind::McpTool,
+        };
+        let detail = input.to_string();
+        let short = crate::import::truncate_chars(&detail, 400);
+        let rx = self.request_approval(session_id, kind, format!("{tool}: {short}"), detail).await?;
+        Ok(rx.await.map_err(|_| OxideError::Cancelled)? != ApprovalDecision::Deny)
+    }
+
     /// Shows a tool call in the running turn's timeline. False if no turn is running.
     pub async fn mcp_record(&self, session_id: Uuid, tool: &str, detail: &str, output: &str, duration_ms: u64, ok: bool) -> bool {
         let Some(tx) = self.active_turns.read().await.get(&session_id).cloned() else { return false };
@@ -1204,6 +1231,8 @@ impl OxideEngine {
         sess.updated_at = Utc::now();
         let updated = sess.clone();
         drop(sessions);
+        // Choosing a mode starts it from scratch.
+        self.granted.lock().unwrap_or_else(|e| e.into_inner()).retain(|(chat, _)| *chat != session_id);
 
         self.store.save_session(&updated)?;
         self.emit(OxideEvent::SessionUpdated {
@@ -1826,6 +1855,12 @@ impl OxideEngine {
         summary: String,
         detail: String,
     ) -> OxideResult<oneshot::Receiver<ApprovalDecision>> {
+        let (tx, rx) = oneshot::channel();
+        let key = (session_id, grant_key(&kind, &summary));
+        if self.granted.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            let _ = tx.send(ApprovalDecision::ApproveSession);
+            return Ok(rx);
+        }
         let gate_id = Uuid::new_v4();
         let req = ApprovalRequest {
             gate_id,
@@ -1836,7 +1871,6 @@ impl OxideEngine {
             created_at: Utc::now(),
             resolved: None,
         };
-        let (tx, rx) = oneshot::channel();
         self.pending_gates.write().await.insert(gate_id, tx);
 
         let mut sessions = self.sessions.write().await;
@@ -1869,8 +1903,6 @@ impl OxideEngine {
             .remove(&gate_id)
             .ok_or(OxideError::GateNotFound(gate_id))?;
 
-        let _ = tx.send(decision);
-
         let running: Vec<Uuid> = self.cancellations.read().await.keys().copied().collect();
         let mut sessions = self.sessions.write().await;
         for sess in sessions.values_mut() {
@@ -1881,6 +1913,12 @@ impl OxideEngine {
                 {
                     request.resolved = Some(decision);
                     touched = true;
+                    if decision == ApprovalDecision::ApproveSession {
+                        self.granted
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert((request.session_id, grant_key(&request.kind, &request.summary)));
+                    }
                 }
             }
             if touched {
@@ -1898,6 +1936,9 @@ impl OxideEngine {
                 break;
             }
         }
+        drop(sessions);
+        // Last, so the turn that goes on finds the answer (and what it allows) already saved.
+        let _ = tx.send(decision);
         Ok(())
     }
 

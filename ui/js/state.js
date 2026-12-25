@@ -19,6 +19,15 @@ export const PERMISSIONS = {
   auto_edit: { name: 'Edit freely', about: 'File edits go ahead; commands still ask' },
   full_auto: { name: 'Full access', about: 'Nothing asks. Use it in folders you can lose' },
 };
+/** Agents that cannot stop and ask: what each mode means for them instead. */
+const LOOK_ONLY = 'It can look around, but not change files';
+const FIXED = {
+  codex_cli: { ask: LOOK_ONLY, auto_edit: 'It can change files and run commands, in this folder only' },
+  gemini_cli: { ask: LOOK_ONLY, auto_edit: 'File edits go ahead; other actions still need Oxide to ask you' },
+  open_code_cli: { ask: LOOK_ONLY, auto_edit: 'File edits go ahead; commands still ask' },
+  antigravity_cli: { ask: LOOK_ONLY, auto_edit: 'File edits go ahead; commands do not run' },
+};
+export const permissionAbout = (mode, driver) => FIXED[driver]?.[mode] || PERMISSIONS[mode].about;
 export const agentName = d => AGENTS[d]?.name || String(d || '?');
 export const appName = a => APPS[a] || a || 'Oxide';
 

@@ -110,7 +110,7 @@ const DRAW = {
     ${S.schedules.length ? '' : html`<p class="empty">Nothing scheduled. Try a daily summary of what changed in a project.</p>`}
     <button class="btn primary" data-act="auto.edit" data-id="">${icon('plus')}New automation</button>`,
 
-  pc: () => html`<h2>PC control</h2><p class="hint">Lets agents see your screen and use the mouse and keyboard. Every action asks you first, and anything you do in a banking or password window is off limits. Moving the mouse hard into a corner, or the button at the top of the window, stops it.</p>
+  pc: () => html`<h2>PC control</h2><p class="hint">Lets agents see your screen and use the mouse and keyboard. Each click and key asks you first, unless the chat is set to work on its own. Do not leave anything private open. Push the mouse into the top left corner, or use the button at the top of the window, to stop it at once.</p>
     ${row('Allow PC control', toggle('pc.arm', S.pc.armed, 'Allow PC control'), S.pc.armed ? 'On until you turn it off or close Oxide.' : 'Off.')}
     ${S.pc.armed ? html`${row('Only in this app', select('pc.lock', S.pc.lock || '', [['', 'Any app'], ...[...new Set((S.pc.windows || []).map(w => w.app))].map(a => [a, a])], 'Only in this app'), 'Agents cannot touch other windows.')}
       <button class="btn" data-act="pc.look">Take a test screenshot</button><div id="pc-shot"></div>` : ''}`,

@@ -3,7 +3,7 @@ import { api } from './api.js';
 import { html, baseName, encodeWav, fillPrompt, parseSlash, plural, tightestWindow, titleFrom, countdown } from './util.js';
 import { $, put, on, menu, toast, run, confirmBox } from './ui.js';
 import { icon } from './icons.js';
-import { S, AGENTS, PERMISSIONS, prefs, setPref, view, redraw, active, current, isBusy, upsertChat, agentName, quotaOf, syncOn, here, chatDir, chatById, failedInChat } from './state.js';
+import { S, AGENTS, PERMISSIONS, permissionAbout, prefs, setPref, view, redraw, active, current, isBusy, upsertChat, agentName, quotaOf, syncOn, here, chatDir, chatById, failedInChat } from './state.js';
 import { agentState } from './home.js';
 import { changeCount } from './panel.js';
 import { newChat } from './sidebar.js';
@@ -239,7 +239,7 @@ on({
   },
   'agent.set': d => setAgent(d.driver, prefs.model[d.driver]),
   'model.set': d => setAgent(current().driver, d.model),
-  'permission.menu': (d, el) => menu(el, Object.entries(PERMISSIONS).map(([k, p]) => ({ label: p.name, note: p.about, on: current().autonomy === k, act: 'permission.set', data: { mode: k } }))),
+  'permission.menu': (d, el) => menu(el, Object.entries(PERMISSIONS).map(([k, p]) => ({ label: p.name, note: permissionAbout(k, current().driver), on: current().autonomy === k, act: 'permission.set', data: { mode: k } }))),
   'permission.set': async d => {
     const c = active();
     if (d.mode === 'full_auto' && !await confirmBox({ title: 'Give full access?', text: 'The agent runs commands and changes files without asking. Use this in a separate copy, or in a folder you can afford to lose.', ok: 'Give full access', danger: true })) return;

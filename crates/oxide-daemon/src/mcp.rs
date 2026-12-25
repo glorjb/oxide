@@ -19,6 +19,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use oxide_core::drivers::PERMISSION_TOOL;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -130,7 +131,37 @@ fn tool_list(st: &AppState) -> Vec<Value> {
         "description": "Read the recent output of this chat's terminal (for example a dev server started with terminal_run).",
         "inputSchema": { "type": "object", "properties": {} }
     }));
+    tools.push(json!({
+        "name": PERMISSION_TOOL,
+        "description": "Claude Code itself calls this to ask the user for permission. Never call it directly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool_name": { "type": "string" },
+                "input": { "type": "object" },
+                "tool_use_id": { "type": "string" }
+            },
+            "required": ["tool_name", "input"]
+        }
+    }));
     tools
+}
+
+/// Answers Claude Code's `--permission-prompt-tool` in the shape it expects.
+async fn ask_permission(st: &AppState, chat: Uuid, args: &Value) -> Result<Value, String> {
+    let tool = args.get("tool_name").and_then(|t| t.as_str()).unwrap_or("");
+    let input = args.get("input").cloned().unwrap_or_else(|| json!({}));
+    let deny = |why: &str| json!({ "behavior": "deny", "message": why });
+    let answer = if matches!(tool, "AskUserQuestion" | "ExitPlanMode") {
+        // These draw their own dialog in a terminal; in a chat the question is just text.
+        deny("Write this in your reply instead and stop there; the user will answer in the chat.")
+    } else if st.engine.ask_permission(chat, tool, &input).await.map_err(|e| e.to_string())? {
+        // Older versions want the input back; very long answers are cut, so leave it out there.
+        if input.to_string().len() < 30_000 { json!({ "behavior": "allow", "updatedInput": input }) } else { json!({ "behavior": "allow" }) }
+    } else {
+        deny("The user said no to this. Do not try it another way; ask what they want instead.")
+    };
+    Ok(tool_text(&answer.to_string(), true))
 }
 
 async fn call_tool(st: &AppState, chat: Uuid, name: &str, args: &Value) -> Result<Value, String> {
@@ -140,6 +171,7 @@ async fn call_tool(st: &AppState, chat: Uuid, name: &str, args: &Value) -> Resul
     }
     let args_json = args.to_string();
     match name {
+        PERMISSION_TOOL => ask_permission(st, chat, args).await,
         "terminal_run" => terminal_run(st, chat, args, &args_json).await,
         "terminal_read" => {
             let Some(id) = st.terms.chat_terminal(chat) else {
