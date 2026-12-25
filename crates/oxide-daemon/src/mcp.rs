@@ -177,7 +177,10 @@ async fn terminal_run(st: &AppState, chat: Uuid, args: &Value, args_json: &str) 
     if !st.terms.write(id, format!("{command}\r").as_bytes()) {
         return Ok(tool_text("Could not write to the terminal.", false));
     }
-    // Wait for output to settle (1.5 s quiet), or the full `wait_seconds`.
+    // Wait for output to settle (1.5 s quiet), or the full `wait_seconds`. A new shell prints
+    // its banner and then loads for a while, so quiet only counts once the command shows up.
+    let typed: String = squash(&command).chars().take(24).collect();
+    let mut echoed = false;
     let deadline = Duration::from_secs(wait);
     let (mut last_len, mut last_change) = (0u64, Instant::now());
     while t0.elapsed() < deadline {
@@ -185,7 +188,8 @@ async fn terminal_run(st: &AppState, chat: Uuid, args: &Value, args_json: &str) 
         let now = st.terms.output_mark(id);
         if now != last_len {
             (last_len, last_change) = (now, Instant::now());
-        } else if t0.elapsed() > Duration::from_secs(1) && last_change.elapsed() > Duration::from_millis(1500) {
+            echoed = echoed || squash(&strip_ansi(&st.terms.output_since(id, mark))).contains(&typed);
+        } else if echoed && t0.elapsed() > Duration::from_secs(1) && last_change.elapsed() > Duration::from_millis(1500) {
             break;
         }
     }
@@ -198,6 +202,11 @@ async fn terminal_run(st: &AppState, chat: Uuid, args: &Value, args_json: &str) 
         if out.trim().is_empty() { "(no output yet)" } else { out.trim_end() }
     );
     Ok(tool_text(&text, true))
+}
+
+/// Text without whitespace: a narrow terminal wraps the command it echoes.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn tail(s: &str, max_chars: usize) -> String {

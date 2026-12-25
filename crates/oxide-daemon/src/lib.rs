@@ -18,15 +18,16 @@ use oxide_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
-use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 pub mod auth;
+pub mod instance;
 pub mod mcp;
 pub mod peer;
 mod preview;
 pub mod remote;
 pub mod term;
+pub mod ui;
 pub use auth::AuthConfig;
 
 #[derive(Clone)]
@@ -34,7 +35,8 @@ pub struct AppState {
     pub engine: Arc<OxideEngine>,
     pub started_at: Instant,
     pub auth: AuthConfig,
-    pub ui_dir: PathBuf,
+    /// Serve the UI from this folder instead of the built-in copy.
+    pub ui_dir: Option<PathBuf>,
     pub terms: Arc<term::TermManager>,
     pub remote: Arc<remote::RemoteHub>,
     pub peer: Arc<peer::PeerHub>,
@@ -69,6 +71,8 @@ struct HealthResponse {
     version: &'static str,
     uptime_ms: u64,
     pc_control_armed: bool,
+    /// Whether an app window belongs to this engine (a headless daemon has none).
+    has_window: bool,
     cwd: String,
 }
 
@@ -107,7 +111,6 @@ struct FsEntry {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let ui_dir = state.ui_dir.clone();
     let auth = state.auth.clone();
     let api = Router::new()
         .route("/health", get(health))
@@ -117,6 +120,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/archive", post(toggle_archive))
         .route("/sessions/{id}/pin", post(toggle_pin))
         .route("/sessions/{id}/group", post(set_group))
+        .route("/sessions/{id}/rename", post(rename_session))
+        .route("/window/show", post(show_window))
         .route("/import/scan", get(import_scan))
         .route("/browser", get(browser_state))
         .route("/browser/navigate", post(browser_navigate))
@@ -203,14 +208,12 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api", api)
         .route("/ws", get(ws_handler))
         .route("/mcp/{session}", post(mcp::post).get(mcp::get))
-        .route("/", get(serve_index))
-        .route("/index.html", get(serve_index))
+        .route("/", get(ui::index))
+        .route("/index.html", get(ui::index))
         .route("/preview/f/{token}/{*path}", get(preview::file))
         .route("/preview/c/{token}/{name}", get(preview::cached))
         .route("/preview/mermaid", get(preview::mermaid_host))
-        // The phone web app. Its own folder, so `/phone/...` can never reach the desktop UI.
-        .nest_service("/phone", ServeDir::new(ui_dir.join("phone")))
-        .fallback_service(ServeDir::new(ui_dir))
+        .fallback(get(ui::asset))
         .layer(axum::middleware::map_response(revalidate))
         .layer(axum::middleware::from_fn_with_state(auth, auth::guard))
         .with_state(state)
@@ -225,49 +228,15 @@ async fn revalidate(mut res: Response) -> Response {
     res
 }
 
-/// Serves the UI shell with the per-launch API token injected as a `<meta>` tag.
-/// Only same-origin loopback pages can read it: the auth guard refuses foreign
-/// `Host`/`Origin` headers and no CORS headers are ever sent.
-async fn serve_index(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
-    // The remote listener must never hand out this page: it carries the owner token.
-    if st.auth.is_remote() {
-        return axum::response::Redirect::temporary("/phone/").into_response();
-    }
-    // Nor may a frame load it (a sandboxed preview navigating itself here would read the token).
-    if headers.get("sec-fetch-dest").is_some_and(|v| v != "document") {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let path = st.ui_dir.join("index.html");
-    match tokio::fs::read_to_string(&path).await {
-        Ok(html) => {
-            let meta = format!(
-                "<meta name=\"oxide-token\" content=\"{}\">",
-                st.auth.token()
-            );
-            let html = html.replacen("<head>", &format!("<head>\n  {meta}"), 1);
-            (
-                [
-                    (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                    (axum::http::header::CACHE_CONTROL, "no-store"),
-                    (axum::http::header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
-                    (axum::http::header::X_FRAME_OPTIONS, "DENY"),
-                ],
-                html,
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::NOT_FOUND,
-            format!("OXIDE UI not found at {}: {e}", path.display()),
-        )
-            .into_response(),
-    }
+/// The data folder: `OXIDE_HOME`, or `~/.oxide`.
+pub fn home_dir() -> PathBuf {
+    default_oxide_home()
 }
 
 /// Starts the OXIDE daemon server on `addr` and returns the bound `SocketAddr` + server task handle.
 pub async fn spawn_daemon(
     addr: SocketAddr,
-    ui_dir: PathBuf,
+    ui_dir: Option<PathBuf>,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     spawn_daemon_with_role(addr, ui_dir, oxide_protocol::MachineRole::Pc).await
 }
@@ -275,7 +244,7 @@ pub async fn spawn_daemon(
 /// [`spawn_daemon`] for a given machine role (`OXIDE_ROLE=server` on the always-on server).
 pub async fn spawn_daemon_with_role(
     addr: SocketAddr,
-    ui_dir: PathBuf,
+    ui_dir: Option<PathBuf>,
     role: oxide_protocol::MachineRole,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let home = default_oxide_home();
@@ -371,6 +340,7 @@ async fn health(State(st): State<AppState>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION"),
         uptime_ms: st.started_at.elapsed().as_millis() as u64,
         pc_control_armed: st.engine.is_pc_control_armed().await,
+        has_window: instance::has_window(),
         cwd,
     })
 }
@@ -405,6 +375,25 @@ async fn set_group(
     Json(req): Json<SetGroupRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(st.engine.set_group(id, req.group).await?))
+}
+
+#[derive(Deserialize)]
+struct RenameRequest {
+    name: String,
+}
+
+async fn rename_session(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RenameRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(st.engine.rename_session(id, &req.name).await?))
+}
+
+/// `POST /api/window/show`: a second start of the app asks the first to come forward.
+async fn show_window(State(st): State<AppState>) -> StatusCode {
+    st.engine.emit(oxide_protocol::OxideEvent::ShowWindow);
+    StatusCode::NO_CONTENT
 }
 
 async fn import_scan(State(st): State<AppState>) -> impl IntoResponse {
@@ -1843,7 +1832,7 @@ mod tests {
             engine,
             started_at: Instant::now(),
             auth: auth.clone(),
-            ui_dir: PathBuf::from("ui"),
+            ui_dir: None,
             terms: Arc::default(),
             remote: hub,
             peer: Arc::new(peer::PeerHub::default()),
@@ -2521,7 +2510,7 @@ mod tests {
             engine,
             started_at: Instant::now(),
             auth: AuthConfig::new(TEST_TOKEN),
-            ui_dir: PathBuf::from("ui"),
+            ui_dir: None,
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
             peer: Arc::new(peer::PeerHub::default()),
@@ -2609,7 +2598,7 @@ mod tests {
             engine,
             started_at: Instant::now(),
             auth: AuthConfig::new(TEST_TOKEN),
-            ui_dir: PathBuf::from("ui"),
+            ui_dir: None,
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
             peer: Arc::new(peer::PeerHub::default()),
@@ -2744,7 +2733,7 @@ mod tests {
             engine,
             started_at: Instant::now(),
             auth: auth.clone(),
-            ui_dir: PathBuf::from("ui"),
+            ui_dir: None,
             terms: Arc::default(),
             remote: Arc::clone(&hub),
             peer: Arc::new(peer::PeerHub::default()),
@@ -2847,7 +2836,7 @@ mod tests {
             engine: Arc::clone(&engine),
             started_at: Instant::now(),
             auth: auth.clone(),
-            ui_dir: PathBuf::from("ui"),
+            ui_dir: None,
             terms: Arc::default(),
             remote: Arc::clone(&hub),
             peer: Arc::new(peer::PeerHub::default()),
@@ -2915,7 +2904,7 @@ mod tests {
         assert_eq!(r["result"]["isError"], true, "pc tools refuse while unarmed");
         // terminal_run opens the chat's own terminal, returns its output and shows in the timeline.
         let run = serde_json::json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-            "params": { "name": "terminal_run", "arguments": { "command": "echo oxide-mcp-ok", "wait_seconds": 10 } } });
+            "params": { "name": "terminal_run", "arguments": { "command": "echo oxide-mcp-ok", "wait_seconds": 60 } } });
         let r: serde_json::Value = rpc(run, token.clone()).await.unwrap().json().await.unwrap();
         let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("oxide-mcp-ok"), "terminal output: {text}");
@@ -2933,15 +2922,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serves_split_ui_assets() {
+    async fn serves_the_built_in_ui_with_a_strict_policy() {
         let store = OxideStore::open_in_memory().expect("store");
         let engine = OxideEngine::new(store, Some(test_home())).expect("engine");
-        let ui_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui");
         let state = AppState {
             engine,
             started_at: Instant::now(),
             auth: AuthConfig::new(TEST_TOKEN),
-            ui_dir,
+            ui_dir: None,
             terms: Arc::default(),
             remote: Arc::new(remote::RemoteHub::in_memory(&test_home())),
             peer: Arc::new(peer::PeerHub::default()),
@@ -2957,20 +2945,26 @@ mod tests {
 
         let idx = client.get(format!("{base}/")).send().await.expect("index");
         assert_eq!(idx.status(), StatusCode::OK);
+        let policy = idx.headers()["content-security-policy"].to_str().expect("csp").to_string();
+        assert!(policy.contains("script-src 'self';") && policy.contains("frame-ancestors 'none'"), "{policy}");
         let html = idx.text().await.expect("html");
         assert!(html.contains("<meta name=\"oxide-token\""));
-        assert!(html.contains("/styles.css"));
-        assert!(html.contains("/js/core.js"));
+        assert!(!html.contains("onclick=") && !html.contains("<script>"), "the policy would block inline scripts");
 
-        for asset in [
-            "/styles.css",
-            "/js/core.js",
-            "/js/panels.js",
-            "/js/views.js",
-            "/js/effects.js",
+        for (path, kind) in [
+            ("/app.css", "text/css"),
+            ("/js/main.js", "text/javascript"),
+            ("/vendor/mermaid/mermaid.min.js", "text/javascript"),
+            ("/phone/", "text/html"),
         ] {
-            let resp = client.get(format!("{base}{asset}")).send().await.expect(asset);
-            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {asset}");
+            let resp = client.get(format!("{base}{path}")).send().await.expect(path);
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert!(resp.headers()["content-type"].to_str().expect("type").starts_with(kind), "{path}");
+        }
+        // The page without its token, files outside the UI and unknown names are not served.
+        for path in ["/js/nope.js", "/package.json", "/js/%2e%2e/package.json"] {
+            let status = client.get(format!("{base}{path}")).send().await.expect(path).status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }
 
         server.abort();

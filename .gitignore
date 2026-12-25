@@ -4,3 +4,7 @@
 *.sqlite
 .env
 .DS_Store
+
+# Local scratch
+.superpowers/
+/dist/

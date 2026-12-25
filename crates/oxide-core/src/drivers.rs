@@ -1916,7 +1916,7 @@ pub async fn generate_session_title(
             "messages": [
                 {
                     "role": "system",
-                    "content": "Return ONLY a concise 2 to 5 word title (Title Case, no quotes, no punctuation) summarizing this coding chat."
+                    "content": "Return ONLY a concise 2 to 5 word title (sentence case, no quotes, no punctuation) summarizing this coding chat."
                 },
                 {
                     "role": "user",
@@ -1946,29 +1946,20 @@ pub async fn generate_session_title(
     smart_fallback_title(prompt)
 }
 
+/// The start of the first line of the prompt, cut at a word.
 fn smart_fallback_title(prompt: &str) -> String {
-    const STOP: &[&str] = &[
-        "the", "a", "an", "to", "for", "of", "in", "on", "at", "and", "or", "is", "are", "can",
-        "you", "please", "help", "me", "i", "we", "this", "that", "it", "my", "our", "with",
-    ];
-    let words: Vec<String> = prompt
-        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-        .filter(|w| w.len() >= 2 && !STOP.contains(&w.to_lowercase().as_str()))
-        .take(4)
-        .map(|w| {
-            let mut chars = w.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase()),
-                None => String::new(),
-            }
-        })
-        .collect();
-
-    if words.is_empty() {
-        "Workspace Task".into()
-    } else {
-        words.join(" ")
+    const MAX: usize = 48;
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = line.trim_start_matches(['#', '-', '*', '/', ' ']).trim_end_matches(['.', ':', ',', ' ']);
+    if line.is_empty() {
+        return "New chat".into();
     }
+    if line.chars().count() <= MAX {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(MAX).collect();
+    let cut = head.rfind(' ').filter(|i| *i > MAX / 2).unwrap_or(head.len());
+    format!("{}…", head[..cut].trim_end())
 }
 
 /// The most recent history that fits in `budget` characters, oldest first, each message
@@ -2128,6 +2119,14 @@ mod mcp_cli_tests {
             url: "http://127.0.0.1:4097/mcp/test-chat-id".into(),
             token: "oxm_super_secret_token_do_not_leak".into(),
         }
+    }
+
+    #[test]
+    fn a_chat_is_named_after_the_start_of_its_first_message() {
+        assert_eq!(smart_fallback_title("Look at README.md and tidy it.\nThanks"), "Look at README.md and tidy it");
+        assert_eq!(smart_fallback_title("\n\n"), "New chat");
+        let long = smart_fallback_title(&"çok uzun bir istek ".repeat(9));
+        assert!(long.ends_with('…') && long.chars().count() <= 49, "{long}");
     }
 
     #[test]

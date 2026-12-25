@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::net::SocketAddr;
 use tracing::info;
 
 #[tokio::main]
@@ -10,9 +10,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let ui_dir = std::env::var("OXIDE_UI_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("ui"));
+    let ui_dir = oxide_daemon::ui::dir_from_env();
 
     let port: u16 = std::env::var("OXIDE_PORT")
         .ok()

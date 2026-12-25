@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use oxide_protocol::{
-    DriverKind, McpServerConfig, McpTransport, MemoryEntry, SearchHit, Session, TimelineEntry,
+    DriverKind, McpServerConfig, MemoryEntry, SearchHit, Session, TimelineEntry,
     VoiceConfig, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -395,16 +395,7 @@ impl OxideStore {
                 out.push(cfg);
             }
         }
-        drop(stmt);
-        drop(conn);
-
-        if out.is_empty() {
-            let defaults = default_mcps();
-            for m in &defaults {
-                self.save_mcp(m)?;
-            }
-            return Ok(defaults);
-        }
+        out.retain(|m| !is_placeholder(m));
         Ok(out)
     }
 
@@ -521,39 +512,10 @@ impl OxideStore {
     }
 }
 
-fn default_mcps() -> Vec<McpServerConfig> {
-    vec![
-        McpServerConfig {
-            id: "github-mcp".into(),
-            name: "github-mcp".into(),
-            transport: McpTransport::Stdio,
-            endpoint: "npx".into(),
-            args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
-            enabled: true,
-            description: "PR creation, Actions logs, and issue tracking".into(),
-            tool_count: 14,
-        },
-        McpServerConfig {
-            id: "browser-mcp".into(),
-            name: "browser-mcp".into(),
-            transport: McpTransport::Http,
-            endpoint: "http://127.0.0.1:9222".into(),
-            args: vec![],
-            enabled: true,
-            description: "Embedded Chromium DevTools automation & DOM verification".into(),
-            tool_count: 9,
-        },
-        McpServerConfig {
-            id: "pc-control".into(),
-            name: "pc-control-skill".into(),
-            transport: McpTransport::Stdio,
-            endpoint: "oxide-pc-skill".into(),
-            args: vec!["--window-scoped".into()],
-            enabled: false,
-            description: "Opt-in gated desktop control with global kill switch".into(),
-            tool_count: 5,
-        },
-    ]
+/// Entries early versions added by themselves. They pointed at programs that never existed,
+/// so they are dropped unless the user has changed them.
+fn is_placeholder(m: &McpServerConfig) -> bool {
+    (m.id == "browser-mcp" && m.endpoint == "http://127.0.0.1:9222") || (m.id == "pc-control" && m.endpoint == "oxide-pc-skill")
 }
 
 #[cfg(test)]

@@ -293,6 +293,8 @@ pub enum OxideEvent {
     PeerStatus { pc_online: bool, queued: std::collections::HashMap<Uuid, u32> },
     /// The list of scheduled tasks changed (here or from the other machine).
     SchedulesChanged,
+    /// The app was started again: bring the open window to the front.
+    ShowWindow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

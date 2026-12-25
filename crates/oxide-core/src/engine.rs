@@ -750,7 +750,7 @@ impl OxideEngine {
         self.events_tx.subscribe()
     }
 
-    fn emit(&self, event: OxideEvent) {
+    pub fn emit(&self, event: OxideEvent) {
         let _ = self.events_tx.send(event);
     }
 
@@ -818,6 +818,28 @@ impl OxideEngine {
         let updated = sess.clone();
         drop(sessions);
 
+        self.store.save_session(&updated)?;
+        self.emit(OxideEvent::SessionUpdated {
+            session: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    /// Renames a chat. A name the user chose is never replaced by a generated title.
+    pub async fn rename_session(&self, id: Uuid, name: &str) -> OxideResult<Session> {
+        let name: String = name.trim().chars().take(120).collect();
+        if name.is_empty() {
+            return Err(OxideError::InvalidInput("the name cannot be empty".into()));
+        }
+        let mut sessions = self.sessions.write().await;
+        let sess = sessions
+            .get_mut(&id)
+            .ok_or(OxideError::SessionNotFound(id))?;
+        sess.name = name;
+        sess.title_generated = true;
+        sess.updated_at = Utc::now();
+        let updated = sess.clone();
+        drop(sessions);
         self.store.save_session(&updated)?;
         self.emit(OxideEvent::SessionUpdated {
             session: updated.clone(),

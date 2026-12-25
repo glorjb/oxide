@@ -1,4 +1,12 @@
-use std::{net::SocketAddr, path::PathBuf};
+//! The Oxide desktop app: a window and a tray icon around the engine in `oxide-daemon`.
+
+// No console window behind the app. Debug builds keep it for their log.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod icon;
+
+use oxide_daemon::instance;
+use std::{net::SocketAddr, path::Path};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -22,103 +30,111 @@ enum UserEvent {
     /// Page zoom from Settings → GENERAL → UI SIZE.
     Zoom(f64),
     TrayToggle,
+    /// The app was started again: come to the front.
+    Show,
     Menu(tray_icon::menu::MenuId),
-}
-
-fn resolve_ui_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("OXIDE_UI_DIR") {
-        return PathBuf::from(custom);
-    }
-    let cwd_ui = PathBuf::from("ui");
-    if cwd_ui.join("index.html").is_file() {
-        return cwd_ui;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1) {
-            let candidate = ancestor.join("ui");
-            if candidate.join("index.html").is_file() {
-                return candidate;
-            }
-        }
-    }
-    cwd_ui
-}
-
-/// A 32×32 ring in OXIDE's lime, drawn in code so there is no icon file to ship.
-fn tray_icon_image() -> anyhow::Result<tray_icon::Icon> {
-    const N: u32 = 32;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            let ring = (9.0..=14.5).contains(&d);
-            let dot = d <= 4.0;
-            if ring || dot {
-                rgba.extend_from_slice(&[0xc6, 0xff, 0x00, 0xff]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        }
-    }
-    Ok(tray_icon::Icon::from_rgba(rgba, N, N)?)
 }
 
 fn show_toast(title: &str, body: &str) {
     let mut n = notify_rust::Notification::new();
-    n.summary(title).body(body).appname("OXIDE");
+    n.summary(title).body(body).appname("Oxide");
     if let Err(e) = n.show() {
         tracing::warn!("notification failed: {e}");
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "oxide_desktop=info,oxide_daemon=info,oxide_core=info".into()),
-        )
-        .init();
+fn show(window: &tao::window::Window) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+}
 
-    let ui_dir = resolve_ui_dir();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+fn toggle(window: &tao::window::Window) {
+    if window.is_visible() && !window.is_minimized() {
+        window.set_visible(false);
+    } else {
+        show(window);
+    }
+}
 
-    let bound_addr = rt.block_on(async move {
-        let primary = SocketAddr::from(([127, 0, 0, 1], 4096));
-        match oxide_daemon::spawn_daemon(primary, ui_dir.clone()).await {
-            Ok((addr, _handle)) => Ok(addr),
-            Err(_) => {
-                let fallback = SocketAddr::from(([127, 0, 0, 1], 0));
-                let (addr, _handle) = oxide_daemon::spawn_daemon(fallback, ui_dir).await?;
-                Ok::<SocketAddr, anyhow::Error>(addr)
-            }
+/// Release builds have no console, so their log goes to `oxide.log` in the data folder.
+fn start_log(home: &Path) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "oxide=info,oxide_daemon=info,oxide_core=info".into());
+    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    match std::fs::File::create(home.join("oxide.log")) {
+        Ok(file) if !cfg!(debug_assertions) => log.with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
+        _ => log.init(),
+    }
+}
+
+/// Starts the engine and returns its address, or `None` when an Oxide that is already
+/// running came to the front instead.
+async fn engine_url(home: &Path) -> anyhow::Result<Option<String>> {
+    if let Some(running) = instance::find_running(home).await {
+        if running.has_window && running.show().await {
+            return Ok(None);
         }
-    })?;
+        // A headless daemon owns this data: open a window on it.
+        return Ok(Some(running.url));
+    }
+    let port = std::env::var("OXIDE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(4096);
+    let ui_dir = oxide_daemon::ui::dir_from_env();
+    let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = match oxide_daemon::spawn_daemon(local(port), ui_dir.clone()).await {
+        Ok((addr, _)) => addr,
+        Err(e) => {
+            // Another program has the port. Nothing depends on the number, so take a free one.
+            tracing::warn!("port {port}: {e}");
+            oxide_daemon::spawn_daemon(local(0), ui_dir).await?.0
+        }
+    };
+    Ok(Some(format!("http://{addr}")))
+}
 
-    let url = format!("http://{bound_addr}");
-    tracing::info!("Launching frameless native OXIDE desktop app -> {url}");
+fn main() {
+    let home = oxide_daemon::home_dir();
+    let _ = std::fs::create_dir_all(&home);
+    start_log(&home);
+    if let Err(e) = run(&home) {
+        tracing::error!("{e:#}");
+        // Without a console this is the only place the user can see what went wrong.
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Oxide could not start")
+            .set_description(format!("{e:#}\n\nOxide needs Microsoft Edge WebView2, which is part of Windows 11. The log is in {}.", home.join("oxide.log").display()))
+            .show();
+        std::process::exit(1);
+    }
+}
+
+fn run(home: &Path) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let Some(url) = rt.block_on(engine_url(home))? else {
+        return Ok(());
+    };
+    tracing::info!("opening the window on {url}");
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("OXIDE // Rust Multi-Agent Control Center")
+        .with_title("Oxide")
+        .with_window_icon(tao::window::Icon::from_rgba(icon::ring(64), 64, 64).ok())
         .with_decorations(false)
         .with_inner_size(LogicalSize::new(1380.0, 860.0))
-        .with_min_inner_size(LogicalSize::new(960.0, 620.0))
+        .with_min_inner_size(LogicalSize::new(640.0, 520.0))
         .build(&event_loop)?;
 
     // Tray: left click shows/hides; the menu can halt PC control or quit for real.
-    let show_item = MenuItem::new("Show / hide OXIDE", true, None);
-    let halt_item = MenuItem::new("■ Halt PC control", true, None);
-    let quit_item = MenuItem::new("Quit OXIDE (stops running agents)", true, None);
+    let show_item = MenuItem::new("Show or hide Oxide", true, None);
+    let halt_item = MenuItem::new("Stop PC control", true, None);
+    let quit_item = MenuItem::new("Quit (stops running agents)", true, None);
     let menu = Menu::new();
     menu.append_items(&[&show_item, &halt_item, &PredefinedMenuItem::separator(), &quit_item])?;
     let _tray = TrayIconBuilder::new()
-        .with_tooltip("OXIDE")
-        .with_icon(tray_icon_image()?)
+        .with_tooltip("Oxide")
+        .with_icon(tray_icon::Icon::from_rgba(icon::ring(32), 32, 32)?)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?;
@@ -138,6 +154,8 @@ fn main() -> anyhow::Result<()> {
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new()
         .with_url(&url)
+        // The default theme's background, so opening the window does not flash white.
+        .with_background_color((26, 31, 34, 255))
         .with_ipc_handler(move |req| {
             let msg = req.body().as_str();
             let ev = match msg {
@@ -145,6 +163,7 @@ fn main() -> anyhow::Result<()> {
                 "win:min" => Some(UserEvent::Minimize),
                 "win:max" => Some(UserEvent::ToggleMaximize),
                 "win:close" => Some(UserEvent::Close),
+                "win:show" => Some(UserEvent::Show),
                 // `zoom:1.15` from Settings → UI SIZE.
                 _ if msg.starts_with("zoom:") => msg["zoom:".len()..]
                     .parse::<f64>()
@@ -163,6 +182,7 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .build(&window)?;
+    instance::claim_window();
 
     let mut told_about_tray = false;
     event_loop.run(move |event, _, control_flow| {
@@ -172,7 +192,7 @@ fn main() -> anyhow::Result<()> {
                 window.set_visible(false);
                 if !told_about_tray {
                     told_about_tray = true;
-                    show_toast("OXIDE is still running", "Agents keep working in the background. Click the tray icon to come back; Quit is in its menu.");
+                    show_toast("Oxide is still running", "Agents keep working. Click the tray icon to come back. To close Oxide, right-click it and choose Quit.");
                 }
             }
             Event::UserEvent(UserEvent::DragWindow) => {
@@ -192,23 +212,11 @@ fn main() -> anyhow::Result<()> {
                     show_toast(&title, &body);
                 }
             }
-            Event::UserEvent(UserEvent::TrayToggle) => {
-                if window.is_visible() && !window.is_minimized() {
-                    window.set_visible(false);
-                } else {
-                    window.set_visible(true);
-                    window.set_minimized(false);
-                    window.set_focus();
-                }
-            }
+            Event::UserEvent(UserEvent::TrayToggle) => toggle(&window),
+            Event::UserEvent(UserEvent::Show) => show(&window),
             Event::UserEvent(UserEvent::Menu(id)) => {
                 if id == *show_item.id() {
-                    let visible = window.is_visible() && !window.is_minimized();
-                    window.set_visible(!visible);
-                    if !visible {
-                        window.set_minimized(false);
-                        window.set_focus();
-                    }
+                    toggle(&window);
                 } else if id == *halt_item.id() {
                     let _ = webview.evaluate_script("haltPcControl()");
                 } else if id == *quit_item.id() {

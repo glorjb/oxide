@@ -330,21 +330,24 @@ pub async fn open_default(Json(b): Json<OpenBody>) -> Response {
 /* ---------- Mermaid diagrams ---------- */
 
 /// `GET /preview/mermaid`: a sandboxed page that draws one Mermaid diagram sent to it with
-/// `postMessage`. Mermaid loads from a CDN inside this sandbox, so no third-party script ever
-/// runs in the page that holds the owner token.
-pub async fn mermaid_host() -> Response {
-    preview_response(MERMAID_HOST.as_bytes().to_vec(), "text/html; charset=utf-8")
+/// `postMessage`. Mermaid runs only inside this sandbox, never in the page that holds the
+/// owner token.
+///
+/// The library is written into the page rather than linked, so the frame needs no request of
+/// its own: some browsers refuse those from a sandboxed page.
+pub async fn mermaid_host(State(st): State<AppState>) -> Response {
+    let lib = crate::ui::find(st.ui_dir.as_deref(), "vendor/mermaid/mermaid.min.js").unwrap_or_default();
+    // Only a closing tag could end the inline script early.
+    let lib = String::from_utf8_lossy(&lib).replace("</script", "<\\/script");
+    let page = MERMAID_HOST.replacen("/*library*/", &lib, 1);
+    preview_response(page.into_bytes(), "text/html; charset=utf-8")
 }
 
 const MERMAID_HOST: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
-<script type="module">
+<script>/*library*/</script>
+<script>
 const post = (m) => parent.postMessage(Object.assign({ oxideMermaid: true }, m), '*');
-let mermaid;
-try {
-  mermaid = (await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs')).default;
-} catch (e) {
-  post({ ready: false, error: 'Mermaid could not load (offline?)' });
-}
+const mermaid = window.mermaid;
 let n = 0;
 window.addEventListener('message', async (ev) => {
   const m = ev.data || {};
@@ -366,7 +369,7 @@ window.addEventListener('message', async (ev) => {
     post({ id: m.id, error: String(err && err.message || err).slice(0, 400) });
   }
 });
-if (mermaid) post({ ready: true });
+post(mermaid ? { ready: true } : { ready: false, error: 'The diagram renderer did not load' });
 </script></body></html>"#;
 
 /* ---------- What this PC can preview and generate ---------- */

@@ -894,9 +894,11 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn first_line_title(text: &str) -> String {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Imported chat");
-    let line = line.trim_start_matches('#').trim();
-    truncate_chars(line, 60)
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
+    // Apps wrap some prompts in tags. A line that is only a tag says nothing about the chat.
+    let line = lines().find(|l| !(l.starts_with('<') && l.ends_with('>'))).or_else(|| lines().next());
+    let line = line.map(|l| l.trim_matches(|c| c == '#' || c == '<' || c == '>').trim()).filter(|l| !l.is_empty());
+    truncate_chars(line.unwrap_or("Imported chat"), 60)
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -970,6 +972,13 @@ fn file_uri_to_path(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_skips_lines_that_are_only_tags() {
+        assert_eq!(first_line_title("<routine name=\"Check in\">\n\n## See what changed\n</routine>"), "See what changed");
+        assert_eq!(first_line_title("<ping>"), "ping");
+        assert_eq!(first_line_title(" \n"), "Imported chat");
+    }
 
     #[test]
     fn claude_jsonl_keeps_real_turns_and_title() {

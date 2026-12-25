@@ -1,259 +1,50 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OXIDE // Rust Multi-Agent Control Center</title>
-  <link rel="stylesheet" href="/styles.css" />
-  <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
-  <script src="/vendor/xterm/xterm.js"></script>
-  <script src="/vendor/xterm/addon-fit.js"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Oxide</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/vendor/xterm/xterm.css">
+  <script type="module" src="/js/main.js"></script>
 </head>
-<body>
-<div id="app" data-theme="swiss_dark">
-  <canvas id="bg-canvas"></canvas>
-
-  <!-- THEME-INTEGRATED FRAMELESS WINDOW HEADER -->
-  <header class="mono" onmousedown="if(event.target.closest('button,select,input,a')) return; if(window.ipc) window.ipc.postMessage('win:drag');" ondblclick="if(event.target.closest('button,select,input,a')) return; if(window.ipc) window.ipc.postMessage('win:max');">
-    <div class="row">
-      <div class="brand-mark" id="brand-mark" title="connecting...">OX</div>
-      <strong>OXIDE</strong>
-      <div class="seg" id="mode-seg" title="Simple: just chat · Pro: full control center (Ctrl+\)">
-        <span class="seg-ind"></span>
-        <button data-mode="simple" class="cap" onclick="setUiMode('simple')">Simple</button>
-        <button data-mode="pro" class="cap" onclick="setUiMode('pro')">Pro</button>
-      </div>
-      <button class="pill pro-only" id="folder-pill" onclick="pickProjectFolder()" title="Pick local project folder">DIR: .</button>
-      <span id="daemon-status" class="muted pro-only">connecting...</span>
-      <div id="port-pills" class="row pro-only" style="gap:4px;"></div>
-    </div>
-
-    <div class="row">
-      <button class="pill" onclick="toggleUsagePopover(event)" id="top-quota-pill" title="Subscription usage & resets"><span class="pro-only">USAGE</span><span class="simple-only">Usage</span></button>
-      <button class="pill pro-only" onclick="openSettings('mcp')" id="top-mcp-pill">MCP:0</button>
-      <button class="pill pill-danger pro-only" id="pc-kill-btn" onclick="haltPcControl()" title="Global PC Control Emergency Kill Switch">■ HALT PC</button>
-
-      <select id="theme-select" onchange="setTheme(this.value)" class="pill pro-only">
-        <option value="swiss_dark">DARK SWISS</option>
-        <option value="swiss">SWISS LIGHT</option>
-        <option value="carbon">CARBON</option>
-        <option value="dither">1-BIT DITHER</option>
-        <option value="ascii">ASCII // TUI</option>
-        <option value="crt">PHOSPHOR CRT</option>
-        <option value="blueprint">BLUEPRINT</option>
-      </select>
-      <div id="top-swatches" class="row pro-only" style="gap:4px;"></div>
-
-      <button class="pill" id="cfg-btn" onclick="toggleSettings()" title="Settings"><span class="pro-only">[CFG]</span><span class="simple-only">⚙ Settings</span></button>
-
-      <!-- Native Frameless Window Controls (integrated with active theme) -->
-      <div id="win-controls" class="row" style="gap:3px; margin-left:4px; padding-left:8px; border-left:1px var(--border-style) var(--border);">
-        <button class="pill" style="padding:2px 7px;" onclick="winCmd('win:min')" title="Minimize">—</button>
-        <button class="pill" style="padding:2px 7px;" onclick="winCmd('win:max')" title="Maximize / Restore">□</button>
-        <button class="pill pill-danger" style="padding:2px 7px;" onclick="winCmd('win:close')" title="Close OXIDE">×</button>
-      </div>
-    </div>
-  </header>
-
-  <!-- BODY -->
-  <div class="workspace-shell">
-    <!-- LEFT FLEET & WORKSPACES -->
-    <aside class="left mono">
-      <div style="padding:10px; border-bottom:1px var(--border-style) var(--border); display:flex; flex-direction:column; gap:8px;">
-        <button class="pill pill-primary surface" style="width:100%; display:flex; justify-content:space-between; padding:7px 10px;" onclick="createNewSession()">
-          <span class="cap">+ New chat</span><span>^N</span>
-        </button>
-        <div class="side-extra" style="display:flex; justify-content:space-between; align-items:center; font-size:10px;">
-          <span class="muted">WORKSPACES</span>
-          <button class="pill" style="padding:1px 6px;" onclick="addWorkspaceFolder()" title="Add project folder">+ FOLDER</button>
-        </div>
-        <div id="workspace-list" class="side-extra" style="display:flex; flex-direction:column; gap:3px; max-height:110px; overflow-y:auto;"></div>
-        <div class="side-extra" style="display:flex; gap:4px; font-size:10px;">
-          <button class="pill" id="filter-active" style="flex:1; padding:3px;" onclick="state.showArchived=false; renderFleet();">ACTIVE</button>
-          <button class="pill" id="filter-archived" style="flex:1; padding:3px;" onclick="state.showArchived=true; renderFleet();">ARCHIVED</button>
-        </div>
-        <input id="fleet-search" class="search" placeholder="Search chats…  Ctrl+F" oninput="onFleetSearch(this.value)" onkeydown="if(event.key==='Escape'){this.value=''; onFleetSearch(''); this.blur();}" />
-        <div class="side-extra" style="display:flex; gap:4px; align-items:center;">
-          <div id="group-seg" class="group-seg" style="flex:1;" title="Group chats by"></div>
-          <button class="pill" style="padding:1px 6px; font-size:10px;" onclick="openImport()" title="Import chats from Claude Code, Codex, Antigravity, Gemini CLI, OpenCode">⇩ IMPORT</button>
-        </div>
-      </div>
-      <div id="fleet-list" class="scroll"></div>
-      <button id="more-btn" class="simple-only more-btn" onclick="toggleMoreMenu()" title="Workspaces, archive and import">⋯ More</button>
-      <button id="usage-dock" class="usage-btn mono" onclick="toggleUsagePopover(event)" title="Subscription usage & resets"></button>
-    </aside>
-
-    <!-- MAIN WORKSPACE -->
-    <div id="workspace-pane" style="flex:1; display:flex; min-width:0;">
-      <main class="center">
-        <div id="session-header" class="section-bar mono"></div>
-        <div id="timeline" class="timeline"></div>
-
-        <!-- COMPOSER -->
-        <div class="composer-wrap">
-          <div id="task-strip" class="task-strip mono" style="display:none;"></div>
-          <div class="composer-box surface">
-            <div id="attach-bar" class="mono" style="display:none; padding:6px 10px; border-bottom:1px var(--border-style) var(--border); gap:6px; flex-wrap:wrap; align-items:center;"></div>
-            <div id="slash-pop" class="slash-pop mono" style="display:none;"></div>
-            <textarea id="prompt-input" rows="2" placeholder="Enter instruction... (Enter to run, Shift+Enter for newline, / for commands, ^K palette)" onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!SLASH.open){event.preventDefault();sendPrompt();}"></textarea>
-            <div class="composer-foot mono">
-              <div class="row" style="gap:6px; flex-wrap:wrap;">
-                <select id="driver-select" onchange="switchDriver(this.value)" class="pill">
-                  <option value="auto" data-simple="Auto">AUTO (QUOTA-AWARE)</option>
-                  <option value="mock" data-simple="Offline sim">OXIDE SIM (OFFLINE)</option>
-                  <option value="claude_cli" data-simple="Claude">CLAUDE CODE (5h / WEEKLY)</option>
-                  <option value="codex_cli" data-simple="Codex">CODEX CLI (5h / WEEKLY)</option>
-                  <option value="gemini_cli" data-simple="Gemini">GEMINI CLI (ROLLING)</option>
-                  <option value="antigravity_cli" data-simple="Antigravity">ANTIGRAVITY CLI (agy)</option>
-                  <option value="open_code_cli" data-simple="OpenCode">OPENCODE CLI</option>
-                  <option value="groq_api" data-simple="Groq">GROQ API ($/TOK)</option>
-                  <option value="local_server" data-simple="Local">LOCAL GPU SERVER ($0)</option>
-                  <option value="open_ai_compatible" data-simple="Custom API">CUSTOM OPENAI API</option>
-                </select>
-                <select id="model-select" onchange="switchModel(this.value)" class="pill" title="Pick model for active service"></select>
-                <button class="pill" id="autonomy-btn" onclick="cycleAutonomy()">GATE: ASK</button>
-                <button class="pill" onclick="pickAttachmentFiles()" title="Attach local files to prompt"><span class="pro-only">+ FILE</span><span class="simple-only">📎</span></button>
-                <button class="pill" id="stt-btn" onclick="toggleSttMic()" title="Voice STT Push-to-Talk">◉ <span class="cap">Mic</span></button>
-                <button class="pill simple-only" id="composer-more-btn" onclick="toggleComposerMore(event)" title="Model, gate, race and more">⋯</button>
-                <div id="composer-more" class="composer-more simple-only" role="menu"></div>
-              </div>
-              <div class="row" style="gap:6px;">
-                <button class="pill" id="race-btn" onclick="toggleRaceMode()" title="Race 2–4 drivers side by side (/race)">⚔ <span class="cap">Race</span></button>
-                <button class="pill pro-only" id="compact-btn" onclick="compactActiveSession()" title="Compact conversation context (/compact)"><span class="pro-only">/COMPACT</span><span class="simple-only">Compact the chat</span></button>
-                <button class="pill pro-only" id="export-btn" onclick="exportReport()"><span class="pro-only">EXPORT MD</span><span class="simple-only">Export as Markdown</span></button>
-                <button class="pill pill-danger" id="stop-btn" style="display:none;" onclick="stopActiveSession()"><span class="pro-only">■ STOP</span><span class="simple-only">■ Stop</span></button>
-                <button class="pill pill-primary" onclick="sendPrompt()"><span class="pro-only">RUN ↵</span><span class="simple-only">Send ↵</span></button>
-              </div>
-            </div>
+<body data-theme="temper">
+  <aside id="sidebar" aria-label="Chats">
+    <div id="side-top"></div>
+    <div id="chat-list"></div>
+    <div id="usage"></div>
+    <div id="side-foot"></div>
+    <div id="side-grip" class="grip"></div>
+  </aside>
+  <main>
+    <header id="titlebar"></header>
+    <section id="chat-view">
+      <canvas id="backdrop" aria-hidden="true" hidden></canvas>
+      <div id="scroller"><div id="timeline" role="log" aria-live="off"></div></div>
+      <button id="jump" class="btn sm" data-act="chat.jump" hidden>Latest</button>
+      <div id="composer">
+        <div id="composer-top"></div>
+        <div id="slash" role="listbox" aria-label="Commands" hidden></div>
+        <div class="box">
+          <div id="attached"></div>
+          <textarea id="prompt" rows="1" data-input="prompt.input" aria-label="Message"></textarea>
+          <div class="bar">
+            <div id="composer-left"></div>
+            <span class="grow"></span>
+            <button id="mic" class="icon-btn" data-act="mic.toggle" aria-label="Dictate"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a3 3 0 013 3v5a3 3 0 01-6 0V6a3 3 0 013-3zM5.5 11a6.5 6.5 0 0013 0M12 17.5V21"/></svg></button>
+            <button id="send" data-act="chat.send" disabled></button>
           </div>
         </div>
-      </main>
-
-      <!-- SPLIT VIEW: a second chat beside the main one -->
-      <section id="preview-pane" class="preview-pane"></section>
-
-      <section id="split-pane" class="mono pro-only">
-        <div id="split-head" class="split-head"></div>
-        <div id="split-tl" class="split-tl"></div>
-        <div class="split-compose">
-          <textarea id="split-input" rows="2" placeholder="Message this chat… (Enter to send)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendSplit();}"></textarea>
-          <button class="pill pill-primary" onclick="sendSplit()">RUN ↵</button>
-        </div>
-      </section>
-
-      <!-- RIGHT INSPECTOR -->
-      <aside class="right mono">
-        <div class="section-bar" style="padding:0 8px;">
-          <div class="seg" id="inspector-tabs">
-            <span class="seg-ind"></span>
-            <button id="itab-files" onclick="setInspector('files')">FILES</button>
-            <button id="itab-diff" onclick="setInspector('diff')">DIFF</button>
-            <button id="itab-term" onclick="setInspector('term')">TERM</button>
-            <button id="itab-tasks" onclick="setInspector('tasks')">TASKS</button>
-            <button id="itab-web" onclick="setInspector('web')">WEB</button>
-            <button id="itab-mcp" onclick="setInspector('mcp')">MCP</button>
-            <button id="itab-memory" onclick="setInspector('memory')">MEM</button>
-            <button id="itab-preview" onclick="setInspector('preview')" title="Preview pages, images, PDFs and documents">VIEW</button>
-          </div>
-        </div>
-        <div id="inspector-body" class="scroll"></div>
-      </aside>
-    </div>
-
-    <!-- SETTINGS VIEW -->
-    <div id="settings-view" class="settings-view mono">
-      <div class="settings-nav">
-        <div class="muted" style="font-size:11px; padding:4px 8px 8px;"><span class="cap">Settings</span></div>
-        <button class="pill" id="stab-assistants" style="text-align:left;" onclick="setSettingsTab('assistants')"><span class="pro-only">★ / ASSISTANTS</span><span class="simple-only">Assistants</span></button>
-        <button class="pill" id="stab-api" style="text-align:left;" onclick="setSettingsTab('api')"><span class="pro-only">00 / API KEYS & MODELS</span><span class="simple-only">API keys & models</span></button>
-        <button class="pill" id="stab-themes" style="text-align:left;" onclick="setSettingsTab('themes')"><span class="pro-only">01 / THEMES & BACKDROP</span><span class="simple-only">Themes & backdrop</span></button>
-        <button class="pill" id="stab-usage" style="text-align:left;" onclick="setSettingsTab('usage')"><span class="pro-only">02 / QUOTA & SPEND</span><span class="simple-only">Quota & spend</span></button>
-        <button class="pill" id="stab-voice" style="text-align:left;" onclick="setSettingsTab('voice')"><span class="pro-only">03 / VOICE (STT & TTS)</span><span class="simple-only">Voice</span></button>
-        <button class="pill" id="stab-mcp" style="text-align:left;" onclick="setSettingsTab('mcp')"><span class="pro-only">04 / MCP & PC CONTROL</span><span class="simple-only">MCP & PC control</span></button>
-        <button class="pill" id="stab-ext" style="text-align:left;" onclick="setSettingsTab('ext')"><span class="pro-only">05 / ~/.oxide EXTENSIONS</span><span class="simple-only">Extensions</span></button>
-        <button class="pill" id="stab-general" style="text-align:left;" onclick="setSettingsTab('general')"><span class="pro-only">06 / GENERAL & UI</span><span class="simple-only">General & UI</span></button>
-        <button class="pill" id="stab-remote" style="text-align:left;" onclick="setSettingsTab('remote')"><span class="pro-only">07 / DEVICES & REMOTE</span><span class="simple-only">Devices & remote</span></button>
-        <div style="margin-top:auto; padding-top:12px;">
-          <button class="pill" style="width:100%;" onclick="toggleSettings()">← <span class="pro-only">BACK TO WORKSPACE</span><span class="simple-only">Back to chat</span></button>
-        </div>
       </div>
-      <div id="settings-body" class="settings-body"></div>
-    </div>
-  </div>
-
-  <div id="cmd-overlay" class="cmd-overlay mono" onclick="if(event.target===this) closeCmd()">
-    <div class="cmd-modal surface">
-      <div style="padding:10px 12px; border-bottom:1px var(--border-style) var(--border); display:flex; align-items:center; gap:8px;">
-        <span style="color:var(--primary); font-weight:700;">&gt;</span>
-        <input id="cmd-input" placeholder="Run command, switch theme, open folder..." oninput="renderCmdList(this.value)" style="flex:1; border:none; background:transparent; font-size:13px;" />
-        <span class="pill">ESC</span>
-      </div>
-      <div id="cmd-list" style="max-height:290px; overflow-y:auto; padding:6px;"></div>
-    </div>
-  </div>
-
-  <!-- DELETE CONFIRMATION MODAL -->
-  <div id="delete-overlay" class="cmd-overlay mono" onclick="if(event.target===this) closeDeleteModal()">
-    <div class="cmd-modal surface" style="max-width:400px; padding:16px; display:flex; flex-direction:column; gap:12px;">
-      <strong style="color:var(--error);">DELETE CHAT PERMANENTLY?</strong>
-      <div id="delete-modal-text" class="muted" style="font-size:12px; line-height:1.5;"></div>
-      <div style="display:flex; justify-content:flex-end; gap:8px;">
-        <button class="pill" onclick="closeDeleteModal()">CANCEL</button>
-        <button class="pill pill-danger" onclick="confirmDeleteSession()">DELETE</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- IMPORT CHATS MODAL -->
-  <div id="import-overlay" class="cmd-overlay mono" onclick="if(event.target===this) closeImport()">
-    <div class="cmd-modal surface imp-modal">
-      <div style="padding:12px; border-bottom:1px var(--border-style) var(--border); display:flex; flex-direction:column; gap:8px;">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <strong style="color:var(--primary);">⇩ IMPORT CHATS</strong>
-          <button class="pill" onclick="closeImport()">ESC</button>
-        </div>
-        <div class="muted" style="font-size:11px; line-height:1.5;">Read-only: OXIDE copies chats these apps saved on this PC and never changes them. Imported chats can be continued on any driver; importing again picks up new turns.</div>
-        <div id="imp-apps" class="imp-apps"></div>
-        <input id="imp-search" class="search" placeholder="Filter by title or folder…" oninput="state.importFilter=this.value; renderImport();" />
-      </div>
-      <div id="imp-list" class="imp-list"></div>
-      <div style="padding:10px 12px; border-top:1px var(--border-style) var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px;">
-        <div class="row" style="gap:6px;">
-          <button class="pill" onclick="importSelectShown(true)">SELECT SHOWN</button>
-          <button class="pill" onclick="importSelectShown(false)">CLEAR</button>
-          <span id="imp-count" class="muted"></span>
-        </div>
-        <div class="row" style="gap:6px;">
-          <button class="pill" onclick="runImport(true)" title="Import every chat not imported yet and refresh changed ones">IMPORT ALL NEW</button>
-          <button id="imp-go" class="pill pill-primary" onclick="runImport(false)">IMPORT SELECTED</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- CUSTOM GROUP MODAL -->
-  <div id="group-overlay" class="cmd-overlay mono" onclick="if(event.target===this) closeGroupModal()">
-    <div class="cmd-modal surface" style="max-width:380px; padding:16px; display:flex; flex-direction:column; gap:10px;">
-      <strong>MOVE TO GROUP</strong>
-      <input id="group-input" class="search" list="group-names" placeholder="Group name (empty = no group)" onkeydown="if(event.key==='Enter') saveGroup(); if(event.key==='Escape') closeGroupModal();" />
-      <datalist id="group-names"></datalist>
-      <div id="group-chips" style="display:flex; flex-wrap:wrap; gap:4px;"></div>
-      <div style="display:flex; justify-content:flex-end; gap:8px;">
-        <button class="pill" onclick="closeGroupModal()">CANCEL</button>
-        <button class="pill pill-primary" onclick="saveGroup()">SAVE</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="usage-popover" class="popover mono" role="dialog" aria-label="Subscription usage"></div>
-  <div id="toast" class="toast mono"></div>
-</div>
-
-<script src="/js/core.js"></script>
-<script src="/js/panels.js"></script>
-<script src="/js/views.js"></script>
-<script src="/js/effects.js"></script>
-  <script src="/js/assistants.js"></script>
-  <script src="/js/preview.js"></script>
+    </section>
+    <section id="settings-view" hidden></section>
+  </main>
+  <aside id="panel" aria-label="Side panel">
+    <div id="panel-grip" class="grip"></div>
+    <div id="panel-tabs" role="tablist"></div>
+    <div id="panel-body" class="panel-body"></div>
+  </aside>
+  <div id="toasts"></div>
 </body>
 </html>
